@@ -81,6 +81,7 @@ def test_single_checkpoint_releases_borrowed_store_before_publication_failure(
     from types import SimpleNamespace
 
     from gpuwm import prepared_single_domain_forecast as single
+    from gpuwm.ingest.lateral_bc import hydrometeor_ring_checkpoint
     from gpuwm.io import restart
 
     guards = []
@@ -117,7 +118,8 @@ def test_single_checkpoint_releases_borrowed_store_before_publication_failure(
         runtime=SimpleNamespace(
             _writing_progress=lambda *a, **k: contextlib.nullcontext(),
             _checkpoint_work_bytes=lambda tree: 1),
-        checkpoints=[], checkpoint_ticks={}, step_log=None, Path=Path)
+        checkpoints=[], checkpoint_ticks={}, step_log=None, Path=Path,
+        hydrometeor_ring_checkpoint=hydrometeor_ring_checkpoint)
     exec(compile(ast.Module(body=[hook], type_ignores=[]), str(source_path), "exec"), env)
     try:
         with pytest.raises((OSError, RuntimeError), match="injected .* failure"):
@@ -152,6 +154,7 @@ def test_the_writer_never_retires_the_set_the_heartbeat_is_reading(
     from types import SimpleNamespace
 
     from gpuwm import prepared_single_domain_forecast as single
+    from gpuwm.ingest.lateral_bc import hydrometeor_ring_checkpoint
     from gpuwm.resume import KEEP_CHECKPOINTS_ENV, discover_checkpoint_sets
     from gpuwm.supervisor import RuntimeHeartbeat
 
@@ -183,7 +186,8 @@ def test_the_writer_never_retires_the_set_the_heartbeat_is_reading(
             _writing_progress=lambda *a, **k: contextlib.nullcontext(),
             _checkpoint_work_bytes=lambda tree: 1),
         checkpoints=[], checkpoint_ticks={},
-        step_log=SimpleNamespace(restart_written=lambda **_: None), Path=Path)
+        step_log=SimpleNamespace(restart_written=lambda **_: None), Path=Path,
+        hydrometeor_ring_checkpoint=hydrometeor_ring_checkpoint)
     exec(compile(ast.Module(body=[hook], type_ignores=[]), str(source_path),
                  "exec"), env)
     handler = env["restart_handler"]

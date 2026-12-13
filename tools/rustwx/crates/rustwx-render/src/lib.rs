@@ -29,6 +29,8 @@ mod request;
 mod text;
 pub mod sink;
 pub mod theme;
+pub mod threads;
+pub mod thumb;
 pub mod weather;
 
 pub use contour_fill::{
@@ -94,6 +96,31 @@ pub use weather::{
 };
 
 pub use crate::color::Rgba;
+
+impl LeveledColormap {
+    /// Show only the domain's interval on the legend. Keep the full raster
+    /// transfer function, including any theme and fill densification.
+    pub fn crop_legend_to_field(&mut self, values: &[f32], step: f64) -> bool {
+        if self.categories || self.equal_bands || self.levels.len() < 2
+            || self.colors.is_empty() || !step.is_finite() || step <= 0.0 {
+            return false;
+        }
+        let (min, max) = values.iter().copied().map(f64::from)
+            .filter(|x| x.is_finite() && self.mask_below.is_none_or(|threshold| *x >= threshold))
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x), hi.max(x)));
+        let low = (min / step).floor() * step;
+        let high = ((max / step).ceil() * step).max(low + step);
+        if !(low.is_finite() && high.is_finite() && high > low) {
+            return false;
+        }
+        let mut edges = vec![low];
+        edges.extend(self.levels.iter().copied().filter(|x| *x > low && *x < high));
+        edges.push(high);
+        self.legend_colors = edges.windows(2).map(|edge| self.map((edge[0] + edge[1]) * 0.5)).collect();
+        self.legend_levels = edges;
+        true
+    }
+}
 pub use crate::radar_tables::{
     RADAR_COLORS_ENV, RadarColorSet, RadarTable, active_radar_color_set,
     install_radar_color_set, radar_color_set_from_env,
@@ -798,6 +825,9 @@ impl RustRenderer {
                 let trimmed = composed.unwrap_or(trimmed);
                 image_timing.image_w = trimmed.width();
                 image_timing.image_h = trimmed.height();
+                // Experimental, off unless RUSTWX_THUMBS is set (thumb.rs): the small JPEG of this
+                // finished picture, written before its PNG.
+                thumb::write_beside(&trimmed, output_path);
                 let (bytes, png_encode_ms) =
                     encode_rgba_png_profile_with_options(&trimmed, png_options);
                 Ok((
@@ -1023,6 +1053,8 @@ pub fn save_rgba_png_profile_with_options<P: AsRef<Path>>(
     let total_start = Instant::now();
     let (bytes, png_encode_ms) = encode_rgba_png_profile_with_options(image, png_options);
     let path = output_path.as_ref();
+    // Experimental, off unless RUSTWX_THUMBS is set (thumb.rs).
+    thumb::write_beside(image, path);
     let write_start = Instant::now();
     std::fs::write(path, bytes).map_err(|source| RustwxRenderError::WriteFile {
         path: path.display().to_string(),
@@ -1094,7 +1126,7 @@ fn with_render_state_profile_with_style<T>(
     // levels, extend mode and mask, only the colours are replaced.
     let themed_scale =
         theme::active_theme().product_scale_override(&request.field.product, &request.scale);
-    let cmap = if overlay_only {
+    let mut cmap = if overlay_only {
         blank_fill_colormap()
     } else {
         build_colormap(
@@ -1118,6 +1150,9 @@ fn with_render_state_profile_with_style<T>(
             },
         )
     };
+    let cropped = request.legend_crop_step.is_some_and(|step| {
+        !overlay_only && cmap.crop_legend_to_field(&request.field.values, step)
+    });
     let category_map = cmap.categories;
     let cell_sharp = planned_cells_draw_sharp(request, cmap.mask_below.is_some());
     let projected_domain = request.projected_domain.as_ref();
@@ -1363,8 +1398,8 @@ fn with_render_state_profile_with_style<T>(
             // that carries none stays bare.
             subtitle_right: theme::active_theme()
                 .source_subtitle(request.subtitle_right.clone()),
-            cbar_tick_step: request.cbar_tick_step,
-            colorbar_mode: request.legend.mode,
+            cbar_tick_step: if cropped { request.legend_crop_step } else { request.cbar_tick_step },
+            colorbar_mode: if cropped { LegendMode::Cropped } else { request.legend.mode },
             chrome_scale: request.chrome_scale,
             // A category map draws each grid value's own code. Interpolating
             // codes paints values no cell holds, and averaging a supersampled

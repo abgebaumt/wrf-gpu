@@ -69,6 +69,9 @@ def test_hail_default_leaves_native_inactive_radii_untouched():
     from gpuwm.core.microphysics_aerosol import _apply_thompson_aerosol
     state, cfg, dt, *_ = _build_case(cp, "aero-warm-overlap")
     cfg.mp_physics = 38
+    # microphysics_init reads the MAD-WRF switches since 13a5a66c5b; RunConfig's defaults (off).
+    cfg.madwrf_opt = 0
+    cfg.madwrf_cldinit = 0
     state.ng = cp.zeros_like(state.qg)
     state.qvolg = cp.zeros_like(state.qg)
     for field in ("effc", "effi", "effs"):

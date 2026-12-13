@@ -485,6 +485,43 @@ def _module_name(module_key: str) -> str:
     return key.split("+", 1)[0]
 
 
+# Module-qualified output-only launches.  Keep the arity and every writable
+# pointer together.  A new signature or a live output must fail closed.
+DIAGNOSTIC_OUTPUTS = {
+    "gsd_diagnostics::gsd_prepare": (22, (13, 14, 15, 16, 17)),
+    "gsd_diagnostics::gsd_columns": (58, tuple(range(28, 51))),
+    "gsd_diagnostics::gsd_lightning3": (6, (2,)),
+    "gsd_diagnostics::gsd_reflectivity": (12, (0, 5, 6, 7)),
+    "gsd_diagnostics::gsd_hail_probe": (3, (1,)),
+    "gsd_helicity::gsd_vorticity": (20, (16,)),
+    "gsd_helicity::gsd_uh_columns": (13, (6, 7)),
+    "gsd_helicity::gsd_uh_fold": (6, (2, 3)),
+    "gsd_helicity::gsd_vorticity_fold": (12, (5, 6, 7)),
+    "uh_diag::uh_columns": (23, (18, 19)),
+    "uh_diag::uh_smooth_max": (5, (2,)),
+    "output_diagnostics::precipitation_buckets": (11, (5, 6, 7, 8)),
+    "output_diagnostics::native_precipitation_buckets": (13, (5, 6, 7, 8)),
+    "refl::refl10cm_morrison_column": (20, (16,)),
+    "refl::refl10cm_thompson_column": (18, (14,)),
+    "refl::refl10cm_kessler_cell": (6, (4,)),
+    "refl::refl10cm_wsm6_column": (18, (14,)),
+    "nssl2_diagnostics::nssl2_radardd02": (17, (14,)),
+    "nssl2_diagnostics_default::nssl2_radardd02": (17, (14,)),
+    "lin_refl::refl10cm_lin_column": (18, (14,)),
+    "gsfcgce_refl::gsfcgce_refl_column": (30, (26,)),
+    "wdm6_refl::refl10cm_wdm6_column": (14, (10,)),
+    "morrison_aero_refl::refl10cm_morrison_aero_column": (20, (16,)),
+    "nwp_windows::nwp_windows": (20, (10,)),
+    "nwp_windows::nwp_window_resident": (30, tuple(range(12, 21))),
+    "nwp_windows::nwp_prepare": (13, (7, 8, 9)),
+    "nwp_windows::nwp_prepare_resident": (15, (9, 10, 11)),
+    "nwp_hail::nwp_hail": (28, (8, 9)),
+    "lightning::lightning_levels": (10, (9,)),
+    "lightning::lightning_patch": (15, (14,)),
+    "lightning::lightning_columns": (43, (37, 38, 39, 40, 41, 42)),
+}
+
+
 class Recorder:
     """Records a window of engine steps and runs its adjoint.
 
@@ -987,7 +1024,14 @@ class Recorder:
                 return
             self._in_hook = True
             try:
-                self._pending.append(self._before(kernel, args, kwargs))
+                module = _module_name(getattr(kernel, "module_key", ""))
+                name = f"{module}::{kernel.name}"
+                if name in DIAGNOSTIC_OUTPUTS and name not in self.handlers and kernel.name not in self.handlers:
+                    launch = args[2] if len(args) > 2 else kwargs.get("args", ())
+                    pending = self._diagnostic(kernel.name, name, launch)
+                else:
+                    pending = self._before(kernel, args, kwargs)
+                self._pending.append(pending)
             except BaseException:
                 self._in_hook = False
                 raise
@@ -996,9 +1040,45 @@ class Recorder:
         if pending is None:
             return
         try:
-            self._after(pending)
+            if pending[0] == "diagnostic":
+                _, name, outputs, guard = pending
+                for output in outputs:
+                    self.mark_written(output)
+                self.record_custom_op(name, guard)
+            else:
+                self._after(pending)
         finally:
             self._in_hook = False
+
+    def _diagnostic(self, func, name, launch):
+        arity, indices = DIAGNOSTIC_OUTPUTS[name]
+        if len(launch) != arity:
+            raise RefusedKernel(f"{name} expected {arity} arguments, got {len(launch)}")
+        self._cur_func = func
+        self.kernel_counts[func] = self.kernel_counts.get(func, 0) + 1
+        outputs = [launch[i] for i in indices]
+        refs = {i: self.ref(launch[i]) for i in indices}
+        # Integer health status and the optional packed pressure mask
+        # have no real-valued tangent. Keep invalidating their write versions.
+        for key, idx, dtype in (("lightning::lightning_columns", 42, cp.int32),
+                                ("nwp_windows::nwp_prepare_resident", 10, cp.uint32)):
+            if name == key and isinstance(launch[idx], cp.ndarray) and launch[idx].dtype == dtype:
+                del refs[idx]
+        if None in refs.values():
+            raise RefusedKernel(f"{name} requires floating point output arrays")
+
+        def guard():
+            # No input snapshots or gradient allocations. Check the specific
+            # view, including aliases and the in-place reflectivity update.
+            for i, ref in refs.items():
+                gradient = self._gview(ref, create=False)
+                if gradient is not None and bool(gradient.any()):
+                    raise RefusedKernel(
+                        f"{name} output {i} has a live derivative. "
+                        "A cost or state update using this diagnostic needs an adjoint."
+                    )
+
+        return ("diagnostic", name, outputs, guard)
 
     def _before(self, kernel, args, kwargs):
         func_name = kernel.name

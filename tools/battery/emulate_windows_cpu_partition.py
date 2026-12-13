@@ -40,8 +40,9 @@ What it does, in order:
    directory exists in the clone.
 
 It is not a Stage 1 entry: Stage 1 running it would run Stage 1 again.
-The integrator runs it on the release candidate on a Linux box, beside
-the Stage 1 leg, from the candidate checkout:
+The release cut runs it on its host as the ``windows-partition`` stage
+(tools/release/cut/stages.py), which the packet waits for; by hand, on a
+Linux box, from the candidate checkout:
 
     python tools/battery/emulate_windows_cpu_partition.py --work-dir <scratch>/winpart
 
@@ -111,6 +112,21 @@ def emulated_environment(environ: dict[str, str], home: pathlib.Path,
     bin_dir = venv / ("Scripts" if os.name == "nt" else "bin")
     path = [entry for entry in environ.get("PATH", "").split(os.pathsep)
             if entry and entry not in old_bins]
+    # The hosted runner has rustup's cargo on PATH, and gpuwm builds a bridge the job did not build from the
+    # checkout with it: public ci 48251380541 (3.0.14) passed tests/test_soil_smcdry_floor.py,
+    # tests/test_island_soil_column.py, tests/test_domain_wizard_forcing.py and five more tests that way, which an
+    # emulation with no cargo reachable called native-only. The caller's toolchain stays reachable under the
+    # empty HOME, as the runner's is.
+    real_home = environ.get("HOME") or environ.get("USERPROFILE")
+    cargo_home = environ.get("CARGO_HOME") or (str(pathlib.Path(real_home) / ".cargo") if real_home else None)
+    cargo_home = pathlib.Path(cargo_home) if cargo_home else None
+    toolchain = {}
+    if cargo_home is not None and (cargo_home / "bin").is_dir():
+        if str(cargo_home / "bin") not in path:
+            path.append(str(cargo_home / "bin"))
+        toolchain = {"CARGO_HOME": str(cargo_home),
+                     "RUSTUP_HOME": environ.get("RUSTUP_HOME") or str(pathlib.Path(real_home or cargo_home.parent) / ".rustup")}
+    env.update(toolchain)
     env.update({
         "HOME": str(home),
         "USERPROFILE": str(home),

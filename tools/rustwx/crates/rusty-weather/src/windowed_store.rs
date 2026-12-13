@@ -460,7 +460,7 @@ pub fn compute_windowed_products(
                 continue;
             }
         };
-        let footprint_swath = matches!(product, HrrrWindowedProduct::Wind10mRunMax | HrrrWindowedProduct::QpfTotal)
+        let footprint_swath = reduces_the_nest_track(slug)
             && manifest.hours.get(&anchor_slot).and_then(|entry| HourReader::open(&run_dir.join(&entry.file)).ok())
                 .is_some_and(|reader| reader.variable("nest_sample_coverage").is_some());
         if footprint_swath && product == HrrrWindowedProduct::QpfTotal {
@@ -652,6 +652,17 @@ pub fn compute_windowed_products(
         blockers,
         anchor_hour,
     })
+}
+
+/// The windowed products that, over a moving nest, reduce every place the
+/// nest has visited (its run-total swaths, folded over each frame's
+/// footprint): their picture is the nest's track so far, and it is framed
+/// on that track, not on the anchor frame's place.
+pub fn reduces_the_nest_track(slug: &str) -> bool {
+    matches!(
+        HrrrWindowedProduct::from_slug(slug),
+        Some(HrrrWindowedProduct::Wind10mRunMax | HrrrWindowedProduct::QpfTotal)
+    )
 }
 
 /// How a message names one stored frame: `hour F001` on the whole-hour

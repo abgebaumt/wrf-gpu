@@ -239,6 +239,67 @@ def test_a_tile_buffer_handed_between_footprints_keeps_the_full_grid():
     assert device._COMPACT_CACHE not in params.__dict__
 
 
+def _split_rank(with_ice):
+    """One [devices] rank buffer of a Noah-MP domain, built by the factory the
+    ranked and streamed roads use (gpuwm.core.streaming.prepared_tile_state_factory)."""
+    import cupy as cp
+    from gpuwm.core import streaming
+    from gpuwm.ocean import seaice
+    from tilestream import harness
+    from tilestream import test_gate as gate
+
+    cfg = harness.make_config(24, 16, 12, **gate.PHYSICS_RUNGS["full+MYNN+Noah-MP"])
+    geography = harness.make_geography(cfg, terrain=False, periodic_faces=False)
+    state, driver = harness.make_physics_state(cfg, geography=geography)
+    assert driver.noahmp_params.static_surface_identity is True
+    if with_ice:
+        # The carriers prognostic sea ice gives a domain holding ocean ice
+        # (seaice.initialize); prime_like hands them to every rank buffer.
+        for key in seaice.COLD_SEEDED:
+            driver.fields[key] = cp.zeros_like(driver.fields["tsk"])
+    factory = streaming.prepared_tile_state_factory(state, cfg)
+    return factory(harness.tile_config(cfg, 24, 8))
+
+
+@requires_gpu
+def test_a_split_rank_of_an_ice_domain_keeps_the_full_grid():
+    """A rank buffer that takes its domain's sea ice carriers has a step-loop
+    writer of xice, so its Noah-MP layout is not compacted.
+
+    Breakage it prevents: the buffer was judged static on its neutral, ice-free
+    geography before the ice carriers arrived, compacted its land layout, the
+    ice model then moved xice, and the identity check stopped every [devices]
+    split of a Noah-MP domain holding ocean ice at step 2 ("Noah-MP static
+    surface identity changed after its compacted layout was built"; the
+    6 km CONUS 1130 x 800 case on 4 and 8 cards and 2 slabs on one card,
+    gpuwm 3.0.14, 9 Dec 2026).
+    """
+    from gpuwm.core import noahmp_surface_device as device
+
+    tile = _split_rank(with_ice=True)
+    assert "ice_volume" in tile.physics.fields
+    params = tile.physics.noahmp_params
+    assert params.static_surface_identity is False
+    assert not device.compacts(params)
+
+
+@requires_gpu
+def test_a_split_rank_without_ice_still_compacts_and_still_refuses_an_edit():
+    """The guard stays: a rank with no ice model keeps the compacted layout,
+    and an in-place identity edit on it still refuses."""
+    from gpuwm.core import noahmp_surface_device as device
+
+    tile = _split_rank(with_ice=False)
+    assert "ice_volume" not in tile.physics.fields
+    params = tile.physics.noahmp_params
+    assert params.static_surface_identity is True and device.compacts(params)
+    _, compact = _pair(nx=8, ny=6, water_columns=2, opt_btr=2, opt_rsf=2)
+    _step((compact,), 1)
+    compact[2].fields["xice"][0, -1] = np.float32(0.25)
+    with pytest.raises(RuntimeError, match="static surface identity changed"):
+        _step((compact,), 1)
+
+
 @requires_gpu
 def test_compacted_step_captures_without_host_reads(monkeypatch):
     import cupy as cp

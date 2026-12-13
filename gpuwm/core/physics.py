@@ -8999,7 +8999,10 @@ def initialize_physics(
     for name in diagnostic_boundary_flux_names(cfg):
         f[name] = cp.zeros(shape,dtype=DTYPE)
         f["ac"+name] = cp.zeros(shape,dtype=DTYPE)
-    if "swupt" in radiation_boundary_flux_names(cfg) and "coszen" not in f:
+    # Dudhia supplies its solar angle independently of the boundary fluxes.
+    # Keep the value from the last radiation call between updates.
+    if "coszen" not in f and (
+            ra_sw_physics == 1 or "swupt" in radiation_boundary_flux_names(cfg)):
         f["coszen"] = cp.zeros(shape,dtype=DTYPE)
     if 3 in radiation_scheme_ids(cfg):
         from gpuwm.core.cam3_memory import CAM_FIELDS_2D, CAM_FIELDS_3D

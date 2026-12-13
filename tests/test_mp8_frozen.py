@@ -1526,8 +1526,17 @@ FROZEN_MODULE_DIGESTS = {
         # sm_89 unchanged (the compute_89 PTX with __fdiv_rn spelled '/' is
         # identical to the base's); Blackwell cards now round these quotients
         # IEEE-correctly.  Previously 224e22e7/311068aa.
+        # Re-pinned for 3.0.15 (r1micro, 6f696e4b55): the fast default path
+        # (nssl2_nucond_default.cu, composed into this unit's compile string;
+        # nssl2_nucond.cu itself unchanged) applies the minimum graupel
+        # intercept stock WRF applies before radar.  Reading: against stock
+        # CPU WRF 4.6.1 on identical columns, false echoes 198 -> 0 (960 m
+        # root) and 62 -> 0 (July 3 km), largest 1 km error 5.85 / 6.26 dBZ
+        # -> below 1e-4; only graupel number and reflectivity move in the
+        # step.  Rounding audit: PTX rows unchanged, native sites unchanged
+        # (sm_100 66 / 19).  Previously 10856006/c02e9add.
         '10856006ed3932b7fe67ac0732db72231bf98991cc973917d63f152fd737214d',
-        'c02e9addd1b72172d2a00512c2330177a2beee26cd0a8609a067ca143da54938'),
+        'd06ecc741a053a7cb118d6722e3339eeb38b1754a01c72254b328e9e9852b520'),
     'nssl2_qvexcess': (
         '6906dcd9f8822d73d87ff3cb6e545a1b1ddef567c16c658435d4f669f1f369dc',
         '89d27036499b7f57d780c594308766b83ef711fbc9d9c5d0ece2e79c270f6626'),

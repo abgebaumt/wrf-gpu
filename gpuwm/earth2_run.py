@@ -13,11 +13,10 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-import threading
 
 # netCDF4's HDF5 build is not thread-safe; the ensemble door prepares members on threads of one
-# process, and concurrent opens failed with "NetCDF: Can't open HDF5 attribute".
-_HDF5_LOCK = threading.Lock()
+# process, and concurrent opens failed with "NetCDF: Can't open HDF5 attribute". The process lock, not one of its own.
+from gpuwm.io.netcdf_serialization import NETCDF4_IO_LOCK as _HDF5_LOCK  # noqa: E402
 
 TABLE = Path(__file__).with_name("authorities") / "earth2-models.v1.json"
 PYTHON_ENV = "GPUWM_EARTH2_PYTHON"
@@ -289,7 +288,7 @@ def _donor(*, table, row, cycle, area, out, force):
         candidates = list(analysis.glob(recipe["output"]))
         if not candidates and not recipe.get("inputs"):
             # The fetch's own list of the payloads it delivered (inputs.txt), when the table's name is not
-            # the one this transport wrote. Named breakage (WOOF run_6b3482bc3f8d1785, 2026-10-26): under
+            # the one this transport wrote. Named breakage (a recorded run, 2026-10-26): under
             # GPUWM_FETCH_POLICY=aws the GDAS analysis arrives whole from S3 as gdas.tHHz.pgrb2.0p25.f000,
             # not as the NOMADS subset (gdas.*.subset.grib2) the table names, so every Earth-2 run from a
             # recent GFS cycle stopped at 'donor recipe expected one gdas.*.subset.grib2, found 0'.

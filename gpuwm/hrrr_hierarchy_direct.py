@@ -496,6 +496,30 @@ def _require_raw_stock_delta(
             "carries to the stock arm unchanged), "
             "stock-only ghg_input=0, and stock-only do_radar_ref=1")
     normalized_stock = deepcopy(stock)
+    # Stock 4.6.1 rejects unknown keys even when their values are zero.
+    # Validate each omitted control before allowing the raw comparison.
+    fork_deltas = {}
+    for section, key in (("physics", "prec_acc_dt1"),
+                         ("physics", "bl_mynn_tkebudget"),
+                         ("dynamics", "diff_6th_factor2")):
+        if key in stock[section]:
+            raise ValueError(f"stock-WRF namelist must omit {key}")
+        if key not in native[section]:
+            continue
+        values = native[section][key]
+        if key == "bl_mynn_tkebudget":
+            valid = _same_typed_values(values, [0])
+        else:
+            valid = len(values) == max_dom and all(
+                type(v) in (int, float) and np.isfinite(v) and v >= 0
+                for v in values)
+        if not valid:
+            raise ValueError(f"invalid native {key} values {values}")
+        normalized_stock[section][key] = list(values)
+        fork_deltas[f"{section}.{key}"] = {
+            "native": list(values), "stock": None,
+            "reason": "Stock WRF 4.6.1 has no such namelist key.",
+        }
     normalized_stock["physics"]["ra_lw_physics"] = list(native_lw)
     normalized_stock["physics"].pop("ghg_input")
     normalized_stock["physics"].pop("do_radar_ref")
@@ -533,6 +557,7 @@ def _require_raw_stock_delta(
         "max_dom": max_dom,
         "certified_native_runtime": observed_pins,
         "allowed_deltas": {
+            **fork_deltas,
             "physics.ra_lw_physics": {
                 "native": list(native_lw), "stock": stock_lw_expected},
             "physics.ghg_input": {"native": None, "stock": [0]},
@@ -559,6 +584,10 @@ def _require_raw_stock_delta(
                 "The native arm applies sun-angle land albedo and the "
                 "stock WRF 4.6.1 arm does not. This comparison cannot "
                 "qualify identical land shortwave forcing."]
+    if "dynamics.diff_6th_factor2" in fork_deltas:
+        receipt.setdefault("comparison_limitations", []).append(
+            "Stock WRF has no second sixth-order filter coefficient. "
+            "The namelist comparison cannot certify identical diffusion.")
     return receipt
 
 

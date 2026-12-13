@@ -603,6 +603,7 @@ def test_which_chains_prepare_beside_the_fetch(change, beside):
     assert go_cli.posts_beside_preparation(plan) is beside
 
 
+@pytest.mark.usefixtures("_posted_gfs_cycle")
 def test_the_dry_run_shows_the_as_posted_order(tmp_path, capsys, monkeypatch,
                                                 gfs_config):
     monkeypatch.setattr(go_cli, "resolve_bridge", lambda: Path("bridge"))

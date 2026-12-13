@@ -83,6 +83,46 @@ For example, `StochasticModelProvider.from_mapping({"sppt": True, "skebs": True,
 
 These are not interchangeable one-shot callbacks: SPPT/SKEBS/SPP run at the model's stochastic timestep seams. Normal surface initialization skips advanced states, and normal stochastic resume validates the original member, seed, configuration and spectra. A warm-checkpoint launcher must explicitly own branch-time surface application and any new stochastic owner; relabelling a checkpoint does not re-key its saved stochastic state. This WoFS door's measured fill remains at model time zero.
 
+## Member rosters (experimental, opt-in)
+
+`gpuwm go CONFIG --roster ROSTER.json` runs the regional rows of a `gpuwm.roster.v1` roster as this ensemble's members,
+on CONFIG's one domain. Without `--roster` nothing here runs.
+
+```sh
+gpuwm domain --point 35.5,-97.5 --root-dx 3 --grid 518x380 --hours 3 --cycle 2026-11-18T06 --source gfs-pressure
+gpuwm go domain.toml --roster storm-scale-8
+```
+
+`storm-scale-8` and `storm-scale-16` are the two tables shipped in `gpuwm/data/roster-<name>.json`. A shipped table is
+stamped with CONFIG's start, area and length and written beside CONFIG (`CONFIG-STEM.storm-scale-8-YYYYMMDDHH.json`);
+a roster file is used as written. Each row names:
+
+- its start: `centre` (the roster's centre start, for the shipped tables an HRRR analysis blended into GFS outside
+  HRRR's grid), an `initialSource` row (`rrfs-gfs`, `hrrr-gfs`) or another model's start (`ifs`), at the cycle `C` or
+  6 or 12 h earlier (`C-6`, `C-12`); a row that starts earlier runs on to the same end;
+- its physics arm (`hrrr`, `thompson-ysu`, `thompson-myj`, `nssl2m-mynn`, `morrison-ysu`, ...), its lower boundary
+  (wetter soil, warmer sea) or stochastic physics;
+- or a perturbation: a plus or minus pattern of the GEFS spread (`eof1` to `eof3`) added to the start and to every
+  edge before real initialization, with humidity kept between zero and saturation.
+
+`--roster-rows m1,m2` runs only those rows; `--roster-donor donor.json` uses a prepared GEFS donor store instead of
+fetching one beside CONFIG. Rows at several starts, or with and without stochastic physics, run as one child run each,
+side by side on their own cards; `--cards` and `--members-per-card` (default two a card) place them. Every member keeps
+its fields in a pool folder (`members/<row>/pool/`), and one set of ensemble maps is drawn over every member:
+`gpuwm ensemble-products --members LIST.json --out DIR` pools members of earlier runs by valid time.
+This experimental form accepts a list of pool folders or records with a `pool` path. Add
+`--lattice ROSTER.json` to set the start and length, `--remove-engine-bias BIAS.json` to subtract per-field offsets,
+or `--source-label WORDS` to label the maps. With no `--hour`, the collector processes the full window.
+Repeat `--hour` to select valid times. For example, to add an hour to existing output, run
+`gpuwm ensemble-products --members LIST.json --out DIR --hour 2026-11-18T09:00:00`.
+
+Start-up: the forecast runner starts once member 0 is prepared, and each member waits only for its own preparation;
+each source object is downloaded once per machine; member kernels are compiled beside the preparation. With
+`--prepare-only --prepared-store DIR` each prepared member is published into DIR once per preparation binding, and an
+order with the same `--prepared-store DIR` restores its members from it (experimental, opt-in).
+`GPUWM_SHARED_HORIZONTAL=1` lets the members of one start share each forcing time's horizontal step (experimental,
+opt-in; the prepared arrays are byte for byte each member's own).
+
 ## Products
 
 This door enables `nwp_diagnostics = 1` by default, retains member histories and diagnostics, and generates in-run mean/spread, exceedance probability, paintball, spaghetti and postage maps. Reflectivity and total precipitation also have a probability-matched mean (PMM), with equal mean ranks sharing their matched intensities. Reductions and plots run through the parallel Rust product engine. UH uses the model's `UP_HELI_MAX` diagnostic with the ensemble product threshold 75 m² s⁻². Explicit config settings remain selectable. A rolling QPF window appears once the run has accumulated that duration; unavailable fields are listed in the receipt. A postage stamp of a member whose grid has more points than the stamp has pixels (a 3 km CONUS member in a 480 x 360 stamp) still shows an echo of a few points: a lone point that takes a colour keeps one pixel. A stamp with nothing on its colour scale carries "No values to plot".

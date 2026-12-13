@@ -781,7 +781,7 @@ impl RenderTheme {
     ///
     /// THE BREAKAGE THIS PREVENTS: WOOF draws every map with woof-light, whose
     /// 10 m wind scale stops at 60 kt and whose isobars stop at 960 hPa, so a
-    /// typhoon core (WOOF owner canary run_303354e41cb59dc8, Typhoon In-fa,
+    /// typhoon core (WOOF owner a trial run, Typhoon In-fa,
     /// 942 hPa, 1 km core grid, 2026-10-27) was one colour inside a blank
     /// 960 hPa ring.  WOOF's worker names this theme for a tropical cyclone run.
     fn woof_light_tc_theme_file() -> RenderThemeFile {
@@ -1683,7 +1683,7 @@ mod tests {
 
     #[test]
     fn woof_light_tc_is_the_woof_look_with_the_tc_ladders_and_isobars() {
-        // WOOF owner canary run_303354e41cb59dc8 (Typhoon In-fa, 942 hPa): woof-light's
+        // WOOF owner a trial run (Typhoon In-fa, 942 hPa): woof-light's
         // 60 kt wind scale and 960 hPa isobar floor drew the core as one colour.
         let woof = RenderTheme::builtin("woof-light").expect("built in");
         let tc = RenderTheme::builtin("tc").expect("built in");

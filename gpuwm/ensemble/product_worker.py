@@ -246,6 +246,11 @@ def execute_request(request):
     if source_label is not None and not isinstance(source_label, str):
         raise ValueError("product worker source_label must be text")
     spool.source_label = source_label
+    totals_since = request.get("totals_since")
+    if totals_since is not None and not isinstance(totals_since, str):
+        raise ValueError("product worker totals_since must be text")
+    # The run's totals' start, as the parent's spool holds it: the maps name their period from it.
+    spool.totals_since = totals_since
     spool._lock, spool._processing = threading.RLock(), set()
     spool.frames, spool.deleted, spool.member_files = {valid: frame}, [], []
     spool.keep_member_files, spool.unavailable_products = True, ()

@@ -266,6 +266,15 @@ _TOP_LEVEL_EXCLUDES = {
     "offline_child_geography.py",
     "offline_child_run.py",
     "offline_child_smoke.py",
+    # The offline child's edge planning and its perimeter strips (3.0.15):
+    # offline_edge.py reads gpuwm.offline_child at import, and parent_strip.py
+    # is written by a forecasting parent and read by the downscale door; both
+    # belong to the forecast routes excluded above.  tile_budget_scope.py
+    # carries a declared card from the run and go doors (gpuwm.cli, excluded)
+    # and reads gpuwm.domain_wizard.  A preprocessing wheel runs none of them.
+    "offline_edge.py",
+    "parent_strip.py",
+    "tile_budget_scope.py",
     # Moving nest-downs (`gpuwm downscale --follow`, `--warm-from`): the
     # moving child orchestrator, its warm start from a parent restart and the
     # follow-target detector.  Their only importers are downscale.py and
@@ -1181,6 +1190,11 @@ _OPTIONAL_STAGED_IMPORTS = {
         "inside price_child, reached only by the downscale door's plan "
         "review and the offline child runner, both forecast routes; the "
         "preparation wheel prices no child",
+    ("gpuwm/downscale_pricing.py", "gpuwm.domain_wizard"):
+        "declared_card bounds the child's card by the capacity a downscale "
+        "run declares (--vram-gib, --card), read from the wizard's card "
+        "table; reached only by the downscale door and the offline child "
+        "runner, both forecast routes; the preparation wheel prices no child",
     ("gpuwm/core/streaming.py", "gpuwm.core.cam_ozone"):
         "live tile physics initialization; pure ozone config dependencies "
         "are staged separately in ozone_contract",

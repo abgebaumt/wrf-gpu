@@ -419,9 +419,36 @@ pub const NAMED_ONLY_ROWS: &[&str] = &[
     "2m_temperature_mslp_isobars",
 ];
 
-/// Whether a row is drawn only when named ([`NAMED_ONLY_ROWS`]).
+/// The experimental rows (3.0.15, opt-in): the single run's winter maps by precipitation type, the 24 h snowfalls and
+/// the NBM-ratio snowfall. Drawn only when named ([`row_is_named_only`]) or with the `experimental` product keyword
+/// ([`EXPERIMENTAL_KEYWORD`]); `all` draws what 3.0.14 drew.
+/// WHAT BREAKAGE THIS PREVENTS: a new capability on by default. With these rows in `all`, `gpuwm render --products
+/// all` drew 170 maps where 3.0.14 drew 165, and the event recipes priced with the larger picture count wrote their
+/// histories at a coarser interval (13 of 84 rows).
+pub const EXPERIMENTAL_ROWS: &[&str] = &[
+    "snow_nbm_window",
+    "snowfall_10to1_24h",
+    "snowfall_kuchera_24h",
+    "snowfall_explicit_24h",
+    "snowfall_nbm_24h",
+    "snow_liquid_accumulation",
+    "ice_pellets_accumulation",
+    "freezing_rain_accumulation",
+    "rain_accumulation",
+];
+
+/// The product keyword that draws [`EXPERIMENTAL_ROWS`] (`--products experimental`, or `--products all,experimental`
+/// for everything `all` draws and the experimental rows).
+pub const EXPERIMENTAL_KEYWORD: &str = "experimental";
+
+/// Whether a row is one of the experimental rows ([`EXPERIMENTAL_ROWS`]).
+pub fn row_is_experimental(slug: &str) -> bool {
+    EXPERIMENTAL_ROWS.contains(&slug)
+}
+
+/// Whether a row is drawn only when named ([`NAMED_ONLY_ROWS`], [`EXPERIMENTAL_ROWS`]).
 pub fn row_is_named_only(slug: &str) -> bool {
-    NAMED_ONLY_ROWS.contains(&slug)
+    NAMED_ONLY_ROWS.contains(&slug) || row_is_experimental(slug)
 }
 
 /// A row's own contour drawing, where it differs from the field's operational one
@@ -834,8 +861,10 @@ pub fn operational_fill_scale_for_recipe_in(
                 Color::rgba(220,62,42,255), Color::rgba(142,45,144,255)],
             extend: ExtendMode::Max, mask_below: None,
         },
+        RenderStyle::WeatherQpf if crate::qpf::is_total_qpf_recipe(recipe.slug) => crate::qpf::qpf_total_inches_scale(),
         RenderStyle::WeatherQpf => crate::qpf::qpf_inches_scale(),
         RenderStyle::WeatherSnowfall => crate::qpf::snowfall_inches_scale(),
+        RenderStyle::WeatherIceLiquid => crate::qpf::ice_liquid_inches_scale(),
         RenderStyle::WeatherSnowDepthChange => {
             let mut scale = rustwx_render::difference::difference_scale(rustwx_render::difference::DifferenceTable::builtin(), 24.0);
             // Preserve sub-inch melt/settling without losing the storm-depth tails.
@@ -1702,7 +1731,7 @@ pub fn fit_scale_to_field(scale: DiscreteColorScale, values: &[f32], row: &Fitte
 ///   `full_bands` or more keeps the fixed ladder byte for byte; in between, each end of the ladder slides smoothly
 ///   from the narrow ladder's to the fixed ladder's (a smoothstep in the spread), on the fixed ladder's step.
 ///
-/// WHAT BREAKAGE THIS PREVENTS (WOOF 26 Nov 2026, canary regional-follow-sea-333m, run_205684e57086506f): the
+/// WHAT BREAKAGE THIS PREVENTS (WOOF 26 Nov 2026, canary regional-follow-sea-333m, the recorded run): the
 /// choice between the narrow and the fixed ladder was made frame by frame at `min_bands` (6 F of spread), and a 1 km
 /// moving grid whose spread wandered from 5.9 to 7.3 F drew 05:30 on a 64-77 F ladder and 05:15, 05:45 and 06:00 on
 /// the whole -60..120 F ladder, flat dark red, in production on both 2 m temperature maps.
@@ -1781,7 +1810,7 @@ pub fn fit_scale_to_field_on(
 /// the field's middle, so a field that drifts or breathes a few degrees from
 /// frame to frame keeps the same range until it crosses a whole multiple of S.
 /// WHAT BREAKAGE THIS PREVENTS (WOOF live gate7, 26 Nov 2026, canary
-/// regional-follow-sea-333m run_2bb0eb85f3228b27): the range was cut at 1.6
+/// a moving 333 m grid): the range was cut at 1.6
 /// times the spread about the field's middle every frame, so it re-centred
 /// every frame (d02 1 km among 66-79 F, d03 333 m from 71-74 to 68-72.5 to
 /// 69-70.8 F) and a 72 F patch was white in one frame and purple or teal in
@@ -1836,7 +1865,7 @@ fn cut_ladder(scale: DiscreteColorScale, start: f64, stop: f64, step: f64) -> Di
 /// latitude, across the date line when the grid straddles it).  Every
 /// finite cell counts, not only the corners: a moving grid's frame drawn on
 /// its previous position's view has cells without a position at its edges
-/// (WOOF run_205684e57086506f d02 05:45).  None for a grid without two cells
+/// (a recorded run d02 05:45).  None for a grid without two cells
 /// a side or without two finite cells.
 pub fn grid_longer_side_km(lat_deg: &[f32], lon_deg: &[f32], nx: usize, ny: usize) -> Option<f64> {
     if nx < 2 || ny < 2 || lat_deg.len() < nx * ny || lon_deg.len() < nx * ny {
@@ -2570,7 +2599,7 @@ mod fitted_scale_table_tests {
         scale.levels.last().unwrap() - scale.levels[0]
     }
 
-    /// The canary's d02 (1 km moving grid, run_205684e57086506f) 05:00-06:00:
+    /// The canary's d02 (1 km moving grid, the recorded run) 05:00-06:00:
     /// 2nd-98th percentile spreads of its 2 m temperature, F, about 72.7 F.
     const D02_SPREADS: [f32; 5] = [6.51, 6.29, 5.94, 7.27, 7.17];
 
@@ -2702,8 +2731,8 @@ mod fitted_scale_table_tests {
     }
 
     /// 2nd and 98th percentiles of 2 m temperature, F, of the ten frames (05:00-07:15 UTC) the live gate7 drew for the
-    /// canary regional-follow-sea-333m (run_2bb0eb85f3228b27: d02 1 km, d03 333 m) and regional-follow-low
-    /// (run_e2499875a1bb4480: its 1 km moving grid), read from each run's own stored frames.
+    /// canary regional-follow-sea-333m (the recorded run: d02 1 km, d03 333 m) and regional-follow-low
+    /// (the recorded run: its 1 km moving grid), read from each run's own stored frames.
     const GATE7_SEA_D02: [(f32, f32); 10] = [(69.47, 75.98), (69.53, 75.82), (69.61, 75.55), (69.33, 76.60), (69.31, 76.49),
         (69.02, 76.33), (68.90, 75.87), (68.53, 74.07), (68.41, 73.79), (68.32, 73.37)];
     const GATE7_SEA_D03: [(f32, f32); 10] = [(71.71, 73.42), (71.37, 72.99), (71.24, 73.16), (71.05, 72.98), (71.51, 73.60),
@@ -3768,7 +3797,7 @@ mod held_scale_tests {
         let scales: Vec<DiscreteColorScale> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..8).map(|i| {
                 let (race, fixed) = (race.clone(), fixed.clone());
-                scope.spawn(move || ScaleHold::new(Some(race)).hold("k", || {
+                rustwx_render::threads::spawn_scoped(scope, move || ScaleHold::new(Some(race)).hold("k", || {
                     run_narrow_scale(fixed, &frame(30.0 + 3.0 * i as f32, 36.0 + 3.0 * i as f32), row_2m())
                 }))
             }).collect();

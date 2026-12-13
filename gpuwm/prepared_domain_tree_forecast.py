@@ -1874,6 +1874,7 @@ def preflight_prepared_tree(
     devices: int | None = None,
     devices_options=None,
     simulated_radar=None,
+    edge_hold: float | None = None,
 ) -> PreparedTreeInputs:
     """Verify the complete hierarchy and resolve a runnable CPU-only plan.
 
@@ -1932,7 +1933,7 @@ def preflight_prepared_tree(
         # the sealed tree, which reads the manifest the seal wrote.
         # Breakage it prevents: every nested run on a mapped source
         # started while its cycle posted failed at its head with "mapped
-        # input manifest does not exist" (WOOF run_f530d559497471b8,
+        # input manifest does not exist" (a recorded run,
         # 2026-10-29).
         manifest_digest = prepared_single._as_posted_head_binding(
             prepared_source, as_posted, None)
@@ -2506,6 +2507,13 @@ def preflight_prepared_tree(
                         "head_sha256"))
     head_children = (None if head is not None else _as_posted_head_children(
         prepared_root, preparation, bundles))
+    if edge_hold is not None:
+        # The preparation proof binds the original experiment. Reuse the
+        # single-domain identity check for the specified root alone.
+        from gpuwm.prepared_single_domain_forecast import _apply_runtime_run_overrides
+        root, _ = _apply_runtime_run_overrides(
+            exp, {"lbc_hydrometeor_envelope_km": edge_hold})
+        exp = replace(exp, domains=(root.root, *exp.domains[1:]))
     # THE ACOUSTIC SUBSTEPS EACH DOMAIN'S OWN GROUND NEEDS, on the inputs
     # every later reader takes its experiment from.
     return _with_terrain_acoustics(PreparedTreeInputs(
@@ -3255,6 +3263,7 @@ def _root_ring_hydrometeor_record(nodes):
 
 @_hydro_forecast_scope
 @_skips_lake_analysis_on_resume
+@streaming.tile_pool_scope()
 def run_prepared_tree(
     inputs: PreparedTreeInputs,
     *,
@@ -3492,7 +3501,8 @@ def run_prepared_tree(
         # use_adaptive_time_step is Registry scope 1 -- one scalar for
         # the whole run, not a per-domain choice.
         adaptive_dt=bool(exp.root.run.use_adaptive_time_step),
-        resume=_warm_start_resume(initialization, exp.start_time))
+        resume=(_warm_start_resume(initialization, exp.start_time)
+                or progress_log.StepLogResume.from_checkpoint(restart)))
     # The kernel cache as this run INHERITED it, before a single kernel
     # of this run's own is written into it.  Pure filesystem; asking
     # later reads a cache this run has already been filling, which is
@@ -3584,6 +3594,9 @@ def run_prepared_tree(
             if int(dc.grid_id) in split_ids:
                 cold_decisions[dc.grid_id] = streaming.ranked_decision(
                     dc.run, exp.devices)
+    # What this run fell back to when the card refused it resident (receipt
+    # field ``resident_fallback``); None, and no field, on every other run.
+    resident_fallback = None
     if cold_tree is None and not split_ids:
         # NOTHING STREAMS, SO THE WHOLE TREE IS RESIDENT, and it is admitted
         # before the shared workspaces and the first restore allocate: with
@@ -3600,27 +3613,60 @@ def run_prepared_tree(
             admission_machine = prepared_single._stream_reserved_machine(
                 admission_machine, stream_head, identity=admission_identity)
         from gpuwm.boundary_fields import source_boundary_species
-        from gpuwm.core.resident_admission import ResidentMemoryRefused
-        try:
-            streaming.admit_resident_road(
-                exp, None, machine=admission_machine,
-                estimate=(None if admission_machine is None else
+        from gpuwm.core.resident_admission import (
+            ResidentMemoryRefused, admit_resident_retrying,
+            resident_fallback_receipt)
+        resident_what = "this prepared domain tree, held resident on the card"
+
+        def admit_resident(machine):
+            return streaming.admit_resident_road(
+                exp, None, machine=machine,
+                estimate=(None if machine is None else
                           estimate_experiment(
                               exp,
                               forcing_interval_seconds=(
                                   inputs.boundary_interval_seconds),
                               forcing_intervals=retained_intervals,
                               lateral_boundaries=external_boundaries,
-                              profile=getattr(admission_machine,
+                              profile=getattr(machine,
                                               "device_profile", None),
                               boundary_species=source_boundary_species(
                                   priced_boundary),
                               urban_columns=urban_columns)),
-                what="this prepared domain tree, held resident on the card")
+                what=resident_what)
+
+        def reread_card():
+            # A fresh reading of the same card, reserved for the stream
+            # producer as the first reading was.
+            return prepared_single._stream_reserved_machine(
+                streaming.cold_admission_machine(
+                    options=getattr(exp, "tiles", None)),
+                stream_head, identity=admission_identity)
+
+        try:
+            # One try unless the door shares its card on purpose
+            # (--allow-shared-gpu) or overrides the envelope: then a
+            # transient shortfall is asked again over about a minute before
+            # the whole run leaves the resident road
+            # (gpuwm.core.resident_admission.admit_resident_retrying).
+            admit_resident_retrying(
+                admit_resident, admission_machine, reread_card,
+                what=resident_what,
+                log=lambda text: print(f"prepared tree: {text}", flush=True))
         except ResidentMemoryRefused as refusal:
             streamed_exp = _external_door_streams(exp, initialization, refusal)
             if streamed_exp is None:
                 raise
+            # LOUD, ONCE, BEFORE THE FIRST STEP, AND IN THE RECEIPT.  The
+            # streamed road runs the same bytes several times slower a step,
+            # and a run that took it said so only in a "[tiles] mode='auto'"
+            # line among the preparation lines (a 256 x 256 x 50 member ran
+            # at 700 to 850 ms a step for a whole forecast with nobody told).
+            fallback_line, resident_fallback = resident_fallback_receipt(
+                refusal,
+                road="streamed through host memory in tiles ([tiles] mode = 'auto')",
+                tile_budget_bytes=streamed_exp.tiles.vram_budget_bytes)
+            print(fallback_line, flush=True)
             exp = streamed_exp
             inputs = replace(inputs, experiment=exp)
             planning_machine = streaming.cold_planning_machine(exp)
@@ -4606,6 +4652,7 @@ def run_prepared_tree(
             pending = write_tree_restart(
                 outdir, tree, valid,
                 sealed_forcing_extension=sealed_forcing_extension,
+                hydrometeor_ring=hydrometeor_ring_checkpoint(),
                 defer_publish=True)
         # Capture this valid time's history targets on the model thread.
         # Later frames must not lengthen this checkpoint's history fence.
@@ -4887,10 +4934,12 @@ def run_prepared_tree(
                 and clock.ticks == model.schedule.clock.run_ticks
                 and not clock.restart_due()):
             restart_handler(model,clock.ticks)
-    # What the root's ring serves is recorded as each interval is held
-    # (lateral_bc._held_host_sides); this run's record starts empty.
-    from gpuwm.ingest.lateral_bc import reset_hydrometeor_ring_ledger
-    reset_hydrometeor_ring_ledger()
+    # A resume continues the root's interval-weighted boundary diagnostic.
+    from gpuwm.ingest.lateral_bc import (
+        hydrometeor_ring_checkpoint, reset_hydrometeor_ring_ledger)
+    reset_hydrometeor_ring_ledger(
+        None if restart_info is None else
+        restart_info.headers_by_grid_id[int(model.root.cfg.grid_id)].get("hydrometeor_ring"))
     try:
         memory_watch.start()
         if already_complete:
@@ -5318,6 +5367,11 @@ def run_prepared_tree(
     if snow_domains:
         from gpuwm.core.snow_papers import identity as snow_identity
         report["snow_papers"] = dict(snow_identity(), domains=snow_domains)
+    # A forecast the card refused resident names what it fell back to and why
+    # (the price, the free memory, every try); absent on every other run, so
+    # their receipts are the ones written before the field existed.
+    if resident_fallback is not None:
+        report["resident_fallback"] = resident_fallback
     # Join the existing daemon render before a standalone process can exit.
     # Absent/none leaves the previous receipt unchanged, as on the single arm.
     if first_products is not None:
@@ -5715,6 +5769,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--sealed-forcing-extension", action="store_true",
         help=("write/restore checkpoints using the explicit append-only "
               "forcing-prefix contract"))
+    from gpuwm.cli_numbers import nonnegative_float
+    parser.add_argument("--edge-hold", type=nonnegative_float, metavar="KM",
+                        help="Specified root hydrometeor envelope in km. Zero keeps the linear table.")
     parser.add_argument("--health-debug", action="store_true")
     parser.add_argument("--outdir", type=Path, required=True)
     parser.add_argument("--render-products", default=None, metavar="SPEC",
@@ -5858,6 +5915,8 @@ def main(argv=None, *, observer=None) -> int:
            {"physics_profile": args.physics_profile}),
     }
     try:
+        if args.edge_hold is not None:
+            binding["edge_hold"] = args.edge_hold
         if args.devices is not None:
             binding["devices"] = args.devices
         if args.devices_table is not None:
@@ -5928,7 +5987,7 @@ def main(argv=None, *, observer=None) -> int:
     first_products = prepared_single._route_owned_first_products(
         args, outdir=outdir, observer=observer, started=started)
     columns = prepared_single._route_owned_columns(
-        outdir=outdir, observer=observer,
+        outdir=outdir, observer=observer, restart=args.restart,
         experiment=getattr(inputs, "experiment", None))
     run_finished = False
     interrupted = False
@@ -6025,7 +6084,7 @@ def main(argv=None, *, observer=None) -> int:
                     rerun_args, outdir=outdir, observer=observer,
                     started=started)
             columns = prepared_single._route_owned_columns(
-                outdir=outdir, observer=observer,
+                outdir=outdir, observer=observer, restart=rerun_args.restart,
                 experiment=getattr(inputs, "experiment", None))
             report = run(inputs, first_products, rerun_args.restart)
         run_finished = True

@@ -51,39 +51,79 @@ DEFAULT_THRESHOLDS = {
     "ice_accretion_horizontal": ("mm", (2.54, 6.35, 12.7)),
 }
 
+#: The experimental ensemble winter types (3.0.15, opt-in): drawn only when a request names the field in its
+#: ``thresholds`` or the products carry the ``experimental`` keyword (gpuwm.ensemble.production.products_experimental).
+#: WHAT BREAKAGE THIS PREVENTS: a new capability on by default; with these in DEFAULT_THRESHOLDS every ensemble run drew
+#: the winter-type maps and kept their member histories, where 3.0.14 drew DEFAULT_THRESHOLDS alone.
+EXPERIMENTAL_THRESHOLDS = {
+    # Snow, sleet and rain by type (ensemble/precip_type.py; 23 Nov 2026: an ensemble showed freezing rain and no
+    # snow or sleet). Snow depths are mm of snow at 1, 2, 4, 6, 8 and 12 in, the advisory and warning
+    # amounts forecasters brief (the hex route's snow fields use 1, 4, 8 and 12 in: rustwx-calc EXCEEDANCE_MM);
+    # liquid amounts at 0.1, 0.25, 0.5 and 1 in; sleet (liquid) from a trace (0.01 in) to 0.5 in, the ice-accretion
+    # ladder's 0.1/0.25/0.5 in; a type's chance is its members' share at the valid time (flag 0/1, >= 0.5).
+    "snow_10to1_total": ("mm", (25.4, 50.8, 101.6, 152.4, 203.2, 304.8)),
+    "snow_kuchera_total": ("mm", (25.4, 50.8, 101.6, 152.4, 203.2, 304.8)),
+    "snow_nbm_total": ("mm", (25.4, 50.8, 101.6, 152.4, 203.2, 304.8)),
+    "snow_liquid_total": ("mm", (2.54, 6.35, 12.7, 25.4)),
+    "ice_pellets_total": ("mm", (0.254, 2.54, 6.35, 12.7)),
+    "rain_liquid_total": ("mm", (2.54, 12.7, 25.4)),
+    "ptype_snow": ("1", (0.5,)),
+    "ptype_ice_pellets": ("1", (0.5,)),
+    "ptype_freezing_rain": ("1", (0.5,)),
+    "ptype_rain": ("1", (0.5,)),
+    # The land model's own snowfall (RUC SNOWFALLAC) on the snow ladder, and standing snow depth at 1, 6 and 12 in.
+    "snow_model_total": ("mm", (25.4, 50.8, 101.6, 152.4, 203.2, 304.8)),
+    "snow_depth": ("mm", (25.4, 152.4, 304.8)),
+    # The single run's 24 h snowfalls and snow depth change (ens-ptype check r3, defect 6), on the same ladders.
+    "snow_10to1_24h": ("mm", (25.4, 50.8, 101.6, 152.4, 203.2, 304.8)),
+    "snow_kuchera_24h": ("mm", (25.4, 50.8, 101.6, 152.4, 203.2, 304.8)),
+    "snow_nbm_24h": ("mm", (25.4, 50.8, 101.6, 152.4, 203.2, 304.8)),
+    "snow_model_24h": ("mm", (25.4, 50.8, 101.6, 152.4, 203.2, 304.8)),
+    "snow_depth_change": ("mm", (25.4, 152.4, 304.8)),
+}
+
+#: Every field a request may name: the default set and the experimental winter types.
+PRODUCT_THRESHOLDS = {**DEFAULT_THRESHOLDS, **EXPERIMENTAL_THRESHOLDS}
+
 DEFAULT_COMPARISONS = {"visibility": "lt", "temperature2_below_freezing": "lt", "ice_accretion": "gt", "ice_accretion_horizontal": "gt"}
 
-def default_product_requests(available_fields, *, thresholds=None, comparison=None, postage_stamp=True):
+def default_product_requests(available_fields, *, thresholds=None, comparison=None, postage_stamp=True,
+                             experimental=False):
     """Resolve the headline threshold table without changing diagnostic units.
 
     The production viewer and ensemble field catalog own the field identities.
     Threshold overrides are float32 values in the declared stored units. This
     function returns both requests and unavailable headline identities so the
     manifest can state what a physics option or incomplete time window lacks.
+
+    The table is DEFAULT_THRESHOLDS; an experimental field (EXPERIMENTAL_THRESHOLDS) joins it when ``experimental``
+    is true or ``thresholds`` names it.
     """
     available = set(available_fields)
     overrides = dict(thresholds or {})
-    unknown = set(overrides) - set(DEFAULT_THRESHOLDS)
+    unknown = set(overrides) - set(PRODUCT_THRESHOLDS)
     if unknown:
         raise ValueError(f"threshold overrides name unknown diagnostics: {sorted(unknown)}")
     if comparison is None:
         comparisons = {}
     elif isinstance(comparison, str):
-        comparisons = dict.fromkeys(DEFAULT_THRESHOLDS, comparison)
+        comparisons = dict.fromkeys(PRODUCT_THRESHOLDS, comparison)
     elif isinstance(comparison, dict):
         comparisons = dict(comparison)
     else:
         raise ValueError("ensemble comparison must be ge, gt, le, lt or a field-to-comparison table")
-    if set(comparisons) - set(DEFAULT_THRESHOLDS):
-        raise ValueError(f"comparison overrides name unknown diagnostics: {sorted(set(comparisons) - set(DEFAULT_THRESHOLDS))}")
+    if set(comparisons) - set(PRODUCT_THRESHOLDS):
+        raise ValueError(f"comparison overrides name unknown diagnostics: {sorted(set(comparisons) - set(PRODUCT_THRESHOLDS))}")
     if any(value not in ("ge", "gt", "le", "lt") for value in comparisons.values()):
         raise ValueError("ensemble comparison values must be ge, gt, le or lt")
+    table = {field: row for field, row in PRODUCT_THRESHOLDS.items()
+             if field in DEFAULT_THRESHOLDS or experimental or field in overrides}
     requests = tuple(FieldProducts(field, units, tuple(overrides.get(field, values)),
                                    comparison=comparisons.get(field, DEFAULT_COMPARISONS.get(field, "ge")),
                                    paintball=True, spaghetti=True, postage_stamp=postage_stamp)
-                     for field, (units, values) in DEFAULT_THRESHOLDS.items()
+                     for field, (units, values) in table.items()
                      if field in available)
-    unavailable = tuple(field for field in DEFAULT_THRESHOLDS if field not in available)
+    unavailable = tuple(field for field in table if field not in available)
     return requests, unavailable
 
 
@@ -1228,13 +1268,25 @@ def write_product_frame(path, products, *, valid_time, latitude, longitude,
 
 
 def _member_stamp_metadata(products):
-    """Extract optional per-member postage-stamp labels and parent families."""
+    """Per-member postage-stamp labels and family lines, or (None, None) when the products name no members.
+
+    A stamp's label stands in its title where "Member N" stood and its family leads the subtitle line. Both are built
+    from what a member record says about the member, never copied from the record: a lineage record's own "label" is
+    its canonical JSON identity, and its "parent_family" ("ai" or "physics") sorts members for family products.
+    Breakage this prevents (36-member wofs ladder, GFS 2026-12-08 00Z, 3 km, 300 x 300 km): every stamp was titled
+    with that JSON ('{"cycle":"2026-12-08T00","donor"...', '{"branch":{"kind":"initialized-che...') under the
+    subtitle "physics". Each member is now "Member N", N its number in the run's order (see _stamp_order_numbers);
+    a record's own plain label is kept. The family line names what tells the members apart: the member's family (its
+    named family, else its start source) where families differ, its source member where those differ, and its start
+    cycle where cycles differ ("Init 7 Dec 18Z" on a one-source time-lagged ladder: "Init" and the day first, as a valid
+    time is written beside it). With nothing to tell apart it is left off.
+    """
     count = int(products.members)
     explicit_labels = getattr(products, "member_labels", None)
     explicit_families = getattr(products, "member_families", None)
     if explicit_labels is not None or explicit_families is not None:
-        labels = [str(v).strip() if v is not None else "" for v in (explicit_labels or [""] * count)]
-        families = [str(v).strip() if v is not None else "" for v in (explicit_families or [""] * count)]
+        labels = [_stamp_text(v) for v in (explicit_labels or [""] * count)]
+        families = [_stamp_family(v) for v in (explicit_families or [""] * count)]
         if len(labels) != count or len(families) != count:
             raise ValueError("member_labels and member_families must match ensemble member count")
         if any(labels) or any(families):
@@ -1243,74 +1295,103 @@ def _member_stamp_metadata(products):
     metadata = getattr(products, "member_metadata", None)
     if not metadata or len(metadata) != count:
         return None, None
-    from gpuwm.ensemble.lineage import READABLE_SCHEMAS
-    records = [_provenance_record(row, READABLE_SCHEMAS) for row in metadata]
-    days = {_cycle_text(record)[:10] for record in records if record and _cycle_text(record)}
-    labels, families = [], []
-    for row, record in zip(metadata, records):
-        if not isinstance(row, dict):
-            labels.append("")
-            families.append("")
-            continue
-        prov = row.get("provenance") if isinstance(row.get("provenance"), dict) else {}
-        # A provenance record's own "label" is its canonical JSON identity, not a title.
-        label = next((str(row[k]).strip() for k in ("label", "member_label", "key", "member_tag", "run_id")
-                      if isinstance(row.get(k), str) and row.get(k).strip()
-                      and not row.get(k).lstrip().startswith("{")), "")
-        if not label and record is not None:
-            label, family = _provenance_stamp_words(row, record, several_days=len(days) > 1)
-        else:
-            family = next((str(val).strip() for val in (
-                prov.get("parent_family"), row.get("parent_family"), row.get("family"), prov.get("family"))
-                if isinstance(val, str) and val.strip()), "")
-        labels.append(label)
-        families.append(family)
-    if any(labels) or any(families):
-        return labels, families
-    return None, None
+    rows = [row if isinstance(row, dict) else {} for row in metadata]
+    numbers = _stamp_order_numbers(rows)
+    labels = []
+    for number, row in zip(numbers, rows):
+        label = next((text for text in (_stamp_text(row.get(k)) for k in ("member_label", "label", "key", "member_tag"))
+                      if text), "")
+        labels.append(label or f"Member {number}")
+    named = []
+    for row in rows:
+        provenance = _stamp_provenance(row)
+        named.append(next((text for text in (_stamp_family(v) for v in (
+            row.get("family"), provenance.get("family"), row.get("parent_family"), provenance.get("parent_family")))
+            if text), ""))
+    starts = [(name or source, source_member, cycle)
+              for name, (source, source_member, cycle) in zip(named, (_stamp_start(row) for row in rows))]
+    differ = [len({start[i] for start in starts}) > 1 for i in range(3)]
+    # The family line shares a 480 px stamp's row with the valid time, and a line too long for it falls back to the
+    # bare valid time on every stamp of the frame (a source with a dated cycle, "GFS 7 Dec 18Z | 2026-12-08_01:00:00",
+    # did on a 300 km grid). So the line names only what tells members apart, and the cycle's day only when nothing
+    # else is on the line.
+    whole_date = len({start[2][:10] for start in starts}) > 1 and not (differ[0] or differ[1])
+    families = []
+    for family, source_member, cycle in starts:
+        parts = [family if differ[0] else ""]
+        if differ[1] and source_member:
+            parts.append(source_member)
+        if differ[2] and cycle:
+            text = _stamp_cycle(cycle, whole_date=whole_date)
+            # Alone on the line the cycle says what it is, as a map's own subtitle does ("Init 7 Dec 18Z").
+            parts.append(text if any(parts) else f"Init {text}")
+        families.append(" ".join(part for part in parts if part))
+    return labels, (families if any(families) else None)
 
 
-def _provenance_record(row, schemas):
-    """The member provenance record a metadata row carries (merged into the row or under "provenance")."""
-    if not isinstance(row, dict):
-        return None
-    if row.get("schema") in schemas:
-        return row
-    prov = row.get("provenance")
-    return prov if isinstance(prov, dict) and prov.get("schema") in schemas else None
+#: Member-record words for the kind of parent model (lineage.FAMILIES): they group members for family products and
+#: name nothing a reader of a stamp would know.
+_STAMP_INTERNAL_FAMILIES = frozenset(("ai", "physics"))
+#: A ladder member's variant is named "m<order index, 4 digits>-<physics arm>" (wofs_recipe.ensemble_table); a roster
+#: built again from part of those variants carries each name as the member's physics arm.
+_STAMP_VARIANT_MEMBER = re.compile(r"m(\d{4})-")
+_STAMP_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
 
-def _cycle_text(record):
-    """``YYYY-MM-DDTHH`` of a record's cycle (written as ``...T12``, ``... 12:00:00`` or ISO), else ''."""
-    text = str(record.get("cycle") or "").strip()
-    if len(text) >= 13 and text[4] == "-" and text[7] == "-" and text[10] in "T " and text[11:13].isdigit():
-        return text[:10] + "T" + text[11:13]
-    return ""
+def _stamp_text(value):
+    """A label as a stamp draws it, or "" for a value that is not one line of display text. A string that is a JSON
+    object or array (a member record's canonical identity, whole or cut) is never a label."""
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if not text or text[0] in "{[" or "\n" in text or "\r" in text:
+        return ""
+    return text
 
 
-def _provenance_stamp_words(row, record, *, several_days=False):
-    """(title label, subtitle recipe) of one postage stamp from the member's provenance record.
+def _stamp_family(value):
+    """A family as a stamp's subtitle draws it: a source id in capitals (gfs -> GFS); "" for an internal word."""
+    text = _stamp_text(value)
+    if text.lower() in _STAMP_INTERNAL_FAMILIES:
+        return ""
+    return text.upper() if re.fullmatch(r"[a-z][a-z0-9.-]*", text) else text
 
-    The title names the member as the run names it (``m03``); the subtitle carries its short recipe:
-    source and source member, the cycle it started from (``12Z``, or ``07/18Z`` when the members start
-    on more than one day), the physics arm when it is not the base, and a perturbation.
-    Breakage it prevents: the stamp title was the record's canonical JSON label, the whole provenance."""
-    member = row.get("member_id", record.get("member"))
-    label = f"m{member:02d}" if isinstance(member, int) and not isinstance(member, bool) else ""
-    words = []
-    source = str(record.get("source") or "").strip()
-    if source:
-        source_member = record.get("source_member")
-        words.append(source if source_member in (None, "") else f"{source} {source_member}")
-    cycle = _cycle_text(record)
-    if cycle:
-        words.append(f"{cycle[8:10]}/{cycle[11:13]}Z" if several_days else f"{cycle[11:13]}Z")
-    arm = str(record.get("physics_arm") or "").strip()
-    if arm and arm != "base":
-        words.append(arm)
-    perturbation = record.get("perturbation")
-    if isinstance(perturbation, dict) and perturbation.get("kind"):
-        amplitude = perturbation.get("amplitude_m_s")
-        words.append(f"wind {amplitude:g} m/s" if perturbation["kind"] == "uniform-wind"
-                     and isinstance(amplitude, (int, float)) else str(perturbation["kind"]))
-    return label, " ".join(words)
+
+def _stamp_provenance(row):
+    return row.get("provenance") if isinstance(row.get("provenance"), dict) else {}
+
+
+def _stamp_start(row):
+    """(source, source member, cycle) a member started from, each "" when its record does not say."""
+    provenance = _stamp_provenance(row)
+    source = _stamp_family(row.get("source")) or _stamp_family(provenance.get("source"))
+    member = _stamp_text(row.get("source_member")) or _stamp_text(provenance.get("source_member"))
+    cycle = _stamp_text(row.get("cycle")) or _stamp_text(provenance.get("cycle"))
+    if not re.match(r"\d{4}-\d{2}-\d{2}[T ]\d{2}", cycle):
+        cycle = ""
+    return source, member, cycle[:13]
+
+
+def _stamp_cycle(cycle, *, whole_date):
+    """A start cycle as "18Z", or "7 Dec 18Z" when the members' cycles fall on more than one day: day, month, hour,
+    the order the valid time beside it is written in ("Valid Tue 8 Dec 01Z")."""
+    hour = f"{cycle[11:13]}Z"
+    if not whole_date:
+        return hour
+    return f"{int(cycle[8:10])} {_STAMP_MONTHS[int(cycle[5:7]) - 1]} {hour}"
+
+
+def _stamp_order_numbers(rows):
+    """Each member's number from 1 as the run's order counts it: its place in this roster, unless every member's
+    physics arm names a distinct ladder variant (m0003-base is the order's member 4). Breakage this prevents: an
+    ensemble that went on without the members whose start could not be built runs the kept members as a roster of
+    their own, numbered from 0, and its stamps called the order's member 4 "Member 2"."""
+    numbers = []
+    for row in rows:
+        recipe = row.get("perturbation_recipe") if isinstance(row.get("perturbation_recipe"), dict) else {}
+        arm = row.get("physics_arm", recipe.get("physics_arm"))
+        found = _STAMP_VARIANT_MEMBER.match(arm) if isinstance(arm, str) else None
+        if found is None:
+            return list(range(1, len(rows) + 1))
+        numbers.append(int(found.group(1)) + 1)
+    return numbers if len(set(numbers)) == len(numbers) else list(range(1, len(rows) + 1))

@@ -1225,7 +1225,7 @@ def test_child_publishes_the_manifest_every_other_run_publishes(tmp_path):
     assert all(event["schema_version"] == runplan.EVENT_SCHEMA
                for event in events)
     assert events[0]["config_source"] == str(config.resolve())
-    assert events[0]["config_sha256"] == events[0]["config_sha256"]
+    assert events[0]["config_sha256"] == manifest["plan_sha256"]
 
 
 def test_a_child_that_dies_says_so_in_its_own_stream(tmp_path, monkeypatch):

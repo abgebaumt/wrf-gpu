@@ -109,6 +109,7 @@ fn sample_canvas_request(product: &str, title: &str, colorbar: bool) -> MapRende
         subtitle_left: None,
         subtitle_center: None,
         subtitle_right: None,
+        legend_crop_step: None,
         cbar_tick_step: Some(500.0),
         render_density: RenderDensity::default(),
         legend: LegendControls::default(),
@@ -990,4 +991,36 @@ fn render_scratch_survives_nested_rayon_render_and_unwind() {
             assert_eq!(scratch.fill_f64_constant(3, 7.0), vec![7.0; 3]);
         });
     });
+}
+
+#[test]
+fn cropped_legend_preserves_the_standard_map() {
+    let request = MapRenderRequest::for_weather_product(sample_field("sbcape"), WeatherProduct::Sbecape);
+    let style = StaticPlotStyle::OperationalBudget30s;
+    let cm = |values: [f32; 2], crop: bool| {
+        colormap_for(&request, style, values, crop)
+    };
+    fn colormap_for(base: &MapRenderRequest, style: StaticPlotStyle, pair: [f32; 2], crop: bool) -> LeveledColormap {
+        let mut data = serde_json::to_value(base).unwrap();
+        if crop { data["legend_crop_step"] = serde_json::json!(5.0); }
+        let mut request: MapRenderRequest = serde_json::from_value(data).unwrap();
+        for (i, value) in request.field.values.iter_mut().enumerate() { *value = pair[i % 2]; }
+        with_render_state_with_style(&request, style, |_, _, _, opts| Ok(opts.cmap.clone())).unwrap()
+    }
+    let fixed = cm([44.1, 65.9], false);
+    let a = cm([44.1, 65.9], true);
+    let b = cm([24.6, 88.2], true);
+    assert_eq!(a.map(55.), b.map(55.));
+    for cm in [&a, &b] {
+        for rel in [0., 0.25, 0.5, 0.75, 1.] {
+            let value = cm.legend_value_at(rel).unwrap();
+            assert_eq!(crate::colorbar::legend_color_at_rel(cm, LegendMode::Cropped, rel), fixed.map(value));
+        }
+    }
+    assert_eq!(a.colors, fixed.colors);
+    assert_eq!(b.colors, fixed.colors);
+    assert_eq!(a.levels, fixed.levels);
+    assert_eq!(b.levels, fixed.levels);
+    assert_eq!((a.legend_levels[0], *a.legend_levels.last().unwrap()), (40., 70.));
+    assert_eq!((b.legend_levels[0], *b.legend_levels.last().unwrap()), (20., 90.));
 }

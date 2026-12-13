@@ -16,6 +16,8 @@
 //! | wspd80_ms, wdir80_deg, wspd100_ms, wdir100_deg | rustwx-calc `hubwind::interpolate` (the hub-height products' interpolation) |
 //! | visibility_m | rustwx-calc `visibility::compute_visibility` |
 //! | refl_comp_dbz | rustwx-calc `surface::composite_reflectivity_from_dbz` on REFL_10CM, else the model's REFC |
+//! | ptype_rain, ptype_freezing_rain, ptype_ice_pellets, ptype_snow, warm_layer_aloft | rustwx-calc `ptype::classify` and `ptype::warm_layer_aloft` (the renderer's `precipitation_type` and `categorical_*` maps) |
+//! | snow_ratio_kuchera | rustwx-calc `snow::kuchera_slr` of `snow::column_max` (the renderer's `snow_kuchera_window` ratio) |
 //! | snow_mm, graupel_mm, hail_mm, snow_depth_m, swdown_wm2, pblh_m, wind10_max_ms, gust_max_ms | the history's SNOWNC, GRAUPELNC, HAILNC, SNOWH, SWDOWN, PBLH, WSPD10MAX, GUST_EST_MAX |
 //! | uh25_max_m2s2, uh01_max_m2s2, uh02_max_m2s2, uh03_max_m2s2 | the history's UP_HELI_MAX, UP_HELI_MAX01, UP_HELI_MAX02, UP_HELI_MAX03 |
 //!
@@ -118,6 +120,12 @@ fn notes_table() -> Map<String, Value> {
         ("wdir100_deg", "wind direction 100 m above ground, degrees the wind blows from"),
         ("visibility_m", "visibility at the surface (Stoelinga-Warner hydrometeor extinction with the RUC humidity limit, capped at 90 km)"),
         ("refl_comp_dbz", "composite (column maximum) reflectivity"),
+        ("ptype_rain", "1 where the map's precipitation type at this time is rain (a rain-snow mix sets rain and snow), else 0: the lowest level's fall flux of rain, snow and graupel at least 0.1 mm/h, frozen share at most 0.3 (0.3 to 0.7: the mix), 2 m air above 0 C"),
+        ("ptype_freezing_rain", "1 where the map's precipitation type at this time is freezing rain (frozen share of the fall flux at most 0.3, 2 m air at or below 0 C), else 0"),
+        ("ptype_ice_pellets", "1 where the map's precipitation type at this time is ice pellets (sleet: frozen share at least 0.7, more graupel than snow, a melting layer within 3 km above a sub-freezing 2 m), else 0"),
+        ("ptype_snow", "1 where the map's precipitation type at this time is snow (frozen share at least 0.7 and not ice pellets; or the rain-snow mix), else 0"),
+        ("warm_layer_aloft", "1 where 2 m air is at or below 0 C and some model level within 3 km above the ground is warmer than 0 C (the melting layer the ice-pellet rule needs), else 0"),
+        ("snow_ratio_kuchera", "the Kuchera snow-to-liquid ratio at this time: 12 + (271.16 K - Tmax), or 12 + 2 (271.16 K - Tmax) when Tmax is warmer, floored at 0, where Tmax is the warmest model level from the ground up to 500 hPa (the snow_kuchera_window map's ratio)"),
         ("swdown_wm2", "downward shortwave radiation at the surface at the hour"),
         ("pblh_m", "boundary-layer height (the PBL scheme's PBLH)"),
         ("wind10_max_ms", "largest 10 m wind since the previous history time (WSPD10MAX)"),
@@ -161,8 +169,13 @@ pub fn compute(f: &WrfFile, path: &Path, ti: usize, g: Kept<'_>) -> Res<Surface>
     let names2 = [
         "RAINC", "RAINNC", "RAINSH", "SNOWNC", "GRAUPELNC", "HAILNC", "SNOWH", "SWDOWN", "PBLH", "REFC", "WSPD10MAX",
         "GUST_EST_MAX", "COSALPHA", "SINALPHA", "UP_HELI_MAX", "UP_HELI_MAX01", "UP_HELI_MAX02", "UP_HELI_MAX03",
+        "NAM_CRAIN", "NAM_CFRZR", "NAM_CICEP", "NAM_CSNOW",
     ];
     let mut two = input::read_whole(f, path, ti, &names2)?;
+    // The run's own categorical type, when the frame carries all four planes (the NAM route's column copy: its NCEP-style
+    // dominant type, the planes of its GRIB2 CRAIN, CFRZR, CICEP and CSNOW records): [rain, freezing rain, ice pellets,
+    // snow], 0/1, NaN where a plane is missing.
+    let route_type = route_type_planes(["NAM_CRAIN", "NAM_CFRZR", "NAM_CICEP", "NAM_CSNOW"].map(|k| two.get(k).map(|v| v.as_slice())), n);
     let precip_parts: Vec<&[f64]> = ["RAINC", "RAINNC", "RAINSH"].iter().filter_map(|k| two.get(k).map(Vec::as_slice)).collect();
     match sfc::total_precip(&precip_parts, n) {
         Some(v) => planes.push(Plane { name: "precip_mm", units: "mm", data: v }),
@@ -296,6 +309,8 @@ pub fn compute(f: &WrfFile, path: &Path, ti: usize, g: Kept<'_>) -> Res<Surface>
     // 6. Winds above the ground: the gust and the hub heights. Keep what the later stages need, clear the rest.
     let hagl_vec = f.height_agl(ti).map_err(|e| e.to_string())?.to_vec();
     let (tk_arc, qv_arc) = (f.temperature(ti).map_err(|e| e.to_string())?, f.qvapor(ti).map_err(|e| e.to_string())?);
+    // The melting-layer test of the precipitation type (stage 8), while the heights above ground are held.
+    let warm_aloft = rustwx_calc::ptype::warm_layer_aloft(&tk_arc, &hagl_vec, t2, nz, n);
     f.clear_cache();
     f.prepare_cache_for_time(ti);
     let hagl = f.store_cached_field(format!("height_agl_{ti}"), hagl_vec);
@@ -382,7 +397,7 @@ pub fn compute(f: &WrfFile, path: &Path, ti: usize, g: Kept<'_>) -> Res<Surface>
     let mut q = input::read_whole(f, path, ti, &["QCLOUD", "QRAIN", "QICE", "QSNOW", "QGRAUP"])?;
     if let (Some(c), true, true) = (q.remove("QCLOUD"), q.contains_key("QRAIN"), q.contains_key("QSNOW")) {
         let shape = rustwx_calc::GridShape::new(nx, ny).map_err(|e| e.to_string())?;
-        let pressure = pressure; // the grid's own P+PB (kept by Arc)
+        // `pressure`: the grid's own P+PB (kept by Arc; the Kuchera ratio below reads it too)
         let vis = isolate("visibility", || {
             rustwx_calc::visibility::compute_visibility(rustwx_calc::visibility::VisibilityInputs {
                 grid: shape,
@@ -405,12 +420,107 @@ pub fn compute(f: &WrfFile, path: &Path, ti: usize, g: Kept<'_>) -> Res<Surface>
     } else {
         miss(&mut absent, &["visibility_m"], "the frame carries no QCLOUD, QRAIN or QSNOW".into());
     }
-    drop(q);
     lap(&mut stages, "visibility_ms");
 
+    // 8. Precipitation type at the ground (the map's), from the lowest level's rain, snow and graupel. Without rain
+    // and snow mixing ratios it cannot be told, so the planes are left out; without graupel it can never be ice
+    // pellets, so that one plane is left out and the others kept. A frame carrying the run's own categorical type
+    // (route_type) stores that instead, ice pellets included: the type the run's own map and amounts by type use.
+    // WHAT BREAKAGE THIS PREVENTS: the NAM route's point text could never say sleet (its Ferrier-Aligo frames carry no
+    // graupel), though the run diagnoses ice pellets every hour and its sleet map draws them.
+    let routed = route_type.is_some();
+    if let Some(rt) = route_type {
+        for (name, data) in ["ptype_rain", "ptype_freezing_rain", "ptype_ice_pellets", "ptype_snow"].into_iter().zip(rt) {
+            planes.push(Plane { name, units: "0/1", data });
+        }
+        let warm: Vec<f32> = (0..n)
+            .map(|i| if t2[i].is_finite() && t2[i] > 0.0 { if warm_aloft[i] { 1.0 } else { 0.0 } } else { f32::NAN })
+            .collect();
+        planes.push(Plane { name: "warm_layer_aloft", units: "0/1", data: warm });
+    } else {
+    match (q.get("QRAIN"), q.get("QSNOW")) {
+        (Some(qr), Some(qs)) if qr.len() >= n && qs.len() >= n => {
+            let qg = q.get("QGRAUP").filter(|g| g.len() >= n).map(Vec::as_slice);
+            let [rain, fzra, pellets, snow] = rustwx_calc::ptype::classify(qr, qs, qg, t2, ps, &warm_aloft, n);
+            planes.push(Plane { name: "ptype_rain", units: "0/1", data: rain });
+            planes.push(Plane { name: "ptype_freezing_rain", units: "0/1", data: fzra });
+            if qg.is_some() {
+                planes.push(Plane { name: "ptype_ice_pellets", units: "0/1", data: pellets });
+            } else {
+                miss(&mut absent, &["ptype_ice_pellets"], "the frame carries no QGRAUP, so ice pellets cannot be told from snow".into());
+            }
+            planes.push(Plane { name: "ptype_snow", units: "0/1", data: snow });
+            let warm: Vec<f32> = (0..n)
+                .map(|i| if t2[i].is_finite() && t2[i] > 0.0 { if warm_aloft[i] { 1.0 } else { 0.0 } } else { f32::NAN })
+                .collect();
+            planes.push(Plane { name: "warm_layer_aloft", units: "0/1", data: warm });
+        }
+        _ => miss(
+            &mut absent,
+            &["ptype_rain", "ptype_freezing_rain", "ptype_ice_pellets", "ptype_snow", "warm_layer_aloft"],
+            "the frame carries no QRAIN or QSNOW".into(),
+        ),
+    }
+    }
+    drop(q);
+    drop(warm_aloft);
+    // The Kuchera ratio at this time, from the warmest level up to 500 hPa (the snow_kuchera_window map's ratio).
+    match rustwx_calc::snow::column_max(&tk_arc, &pressure, nz, n) {
+        Ok(tmax) => planes.push(Plane {
+            name: "snow_ratio_kuchera",
+            units: "1",
+            data: tmax.iter().map(|t| rustwx_calc::snow::kuchera_slr(*t)).collect(),
+        }),
+        Err(e) => miss(&mut absent, &["snow_ratio_kuchera"], e),
+    }
+    lap(&mut stages, "ptype_ms");
+
     let mut notes = notes_table();
+    if routed {
+        for (name, what) in [("ptype_rain", "rain"), ("ptype_freezing_rain", "freezing rain"), ("ptype_ice_pellets", "ice pellets"), ("ptype_snow", "snow")] {
+            notes.insert(name.into(), json!(format!("1 where the run's own precipitation type at this time is {what} (its NCEP-style dominant type, the planes of its CRAIN, CFRZR, CICEP and CSNOW records; the run's type map), else 0")));
+        }
+    }
     let held: std::collections::HashSet<&str> = planes.iter().map(|p| p.name).collect();
     notes.retain(|k, _| held.contains(k.as_str()) || ["psfc_hpa", "orog_m", "t2_c", "td2_c", "u10_ms", "v10_ms"].contains(&k.as_str()));
     notes.insert("absent".into(), Value::Object(absent));
     Ok(Surface { planes, notes: Value::Object(notes), stages })
+}
+
+/// The run's own categorical type from its four planes (rain, freezing rain, ice pellets, snow; the NAM route's NAM_CRAIN,
+/// NAM_CFRZR, NAM_CICEP, NAM_CSNOW): 0/1, NaN where a value is missing; None unless all four are there.
+fn route_type_planes(planes: [Option<&[f64]>; 4], n: usize) -> Option<Vec<Vec<f32>>> {
+    let got: Vec<Vec<f32>> = planes.into_iter().flatten().filter(|v| v.len() >= n)
+        .map(|v| v[..n].iter().map(|x| if !x.is_finite() || x.abs() > 1.0e30 { f32::NAN } else if *x >= 0.5 { 1.0 } else { 0.0 }).collect())
+        .collect();
+    (got.len() == 4).then_some(got)
+}
+
+#[cfg(test)]
+mod route_type_tests {
+    use super::route_type_planes;
+
+    #[test]
+    fn the_runs_own_type_is_stored_only_whole() {
+        let (ra, zr, ip, sn) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, f64::NAN]);
+        let got = route_type_planes([Some(&ra[..]), Some(&zr[..]), Some(&ip[..]), Some(&sn[..])], 3).unwrap();
+        assert_eq!(got[2], vec![0.0, 0.0, 1.0]);          // ice pellets where the run says so
+        assert_eq!(got[0][..2], [1.0, 0.0]);
+        assert!(got[3][2].is_nan());                          // missing stays missing, never 0
+        assert!(route_type_planes([Some(&ra[..]), Some(&zr[..]), None, Some(&sn[..])], 3).is_none());
+    }
+}
+
+#[cfg(test)]
+mod type_plane_notes_tests {
+    /// Every plane the precipitation-type stage stores is described in the column file's notes: a reader that finds
+    /// ptype_*, warm_layer_aloft or snow_ratio_kuchera finds what it is. Fails where the stage is missing.
+    #[test]
+    fn every_type_plane_has_its_note() {
+        let notes = super::notes_table();
+        for name in ["ptype_rain", "ptype_freezing_rain", "ptype_ice_pellets", "ptype_snow", "warm_layer_aloft",
+                     "snow_ratio_kuchera"] {
+            assert!(notes.get(name).and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty()), "no note for {name}");
+        }
+    }
 }

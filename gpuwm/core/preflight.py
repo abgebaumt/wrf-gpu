@@ -2584,6 +2584,9 @@ KERNEL_MAX_LOCAL_SIZE_BYTES: dict[str, int] = {
     # saved_frame_ice 0 B on sm_120 at NVRTC 13.4.92 (read 2026-10-20,
     # lab box RTX 5090, its own --std=c++17 site and the loader alike).
     "ice_accretion": 0,
+    # The saved-frame precipitation-type unit: saved_frame_precip_type 0 B on sm_89 at NVRTC 13.3.33 (read
+    # 2026-12-08, RTX 4090, its own --std=c++17 --fmad=false site).
+    "precip_type": 0,
     "chem_seasalt": 0,
     "chem_settling": 0,
     "chem_sulfur": 32,
@@ -2689,7 +2692,10 @@ KERNEL_MAX_LOCAL_SIZE_BYTES: dict[str, int] = {
     # Old KF: global column workspace, measured local frame 240 B on
     # RTX PRO 6000 Blackwell (sm_120, NVRTC 12.9.86). Diagnostic probe 0 B.
     # Receipt: kf-old-frames.log; workspace priced separately below.
-    "kf_old": 240,
+    # 264 B since 2026-12-12: the strict (GPUWM_NUMERICS=strict) image read on
+    # test host B's RTX 5090 (sm_120, NVRTC 13.4.92); its fast image reads 0 B
+    # (kernel_frame_recordings.E3_STANDALONE_FRAMES).
+    "kf_old": 264,
     "kf_validation": 0,
     "lbc_flow": 0,
     "lbc_state": 0,
@@ -3108,8 +3114,18 @@ KERNEL_MAX_LOCAL_SIZE_BYTES: dict[str, int] = {
     # Seal-4 production reads, RTX 5090, sm_120 / NVRTC 13.4.92, fast and
     # strict identical (kernel_frame_recordings, 2026-11-03).
     "afwa_buoyancy": 0, "afwa_severe": 0, "fogdes": 0, "misc_diag_print": 0,
-    "snow_papers": 1136, "tc_exchange": 0, "tc_mixing": 0, "tc_spray": 0,
+    # snow_papers: 1,984 B since 2026-12-12 (snow_papers_albedo_layers, the
+    # layered SNICAR solver folded 2026-11-09 after Seal-4 read 1,136 B), read
+    # through snow_papers.frame_module on test host B, fast and strict.
+    "snow_papers": 1984, "tc_exchange": 0, "tc_mixing": 0, "tc_spray": 0,
     "tc_waves": 0, "vortex_init": 40,
+    # Standalone census, test host B RTX 5090, sm_120 / NVRTC 13.4.92,
+    # 2026-12-12, fast and strict identical: modules that left
+    # UNMEASURED_KERNEL_MODULES (kernel_frame_recordings.E3_STANDALONE_FRAMES).
+    "dycore_slow_fast": 0, "eos_fast": 0, "gfs_mp_post": 0, "gfs_photochem": 0,
+    "gfs_rrtmgp": 13760, "gfs_rrtmgp_fast": 2560, "gfs_sice_ocean": 0,
+    "gfs_surface": 0, "samf_post": 144, "samf_shal": 0, "smag2d_wfaces": 0,
+    "ugwpv1_gsldrag": 160,
 }
 
 #: The readings the ceiling above is made of, each naming its box, its
@@ -3470,7 +3486,10 @@ UNMEASURED_KERNEL_MODULES = frozenset({
     # test host B (NVRTC 13.4.92) at 184 B, mynnsfc_wrf_columns.  The SNICAR
     # LAP unit is appended to snow_papers.cu (snow_papers._lap_module); read
     # through it at 1,360 B, snow_lap_albedo.
-    "mynnsfc_b66187f", "snow_lap", "smag2d_wfaces",  # 3.0.8 opt-in unit composed after smag2d: its two kernels read 0 B (sm_89, NVRTC 13.4)
+    "mynnsfc_b66187f", "snow_lap",
+    # smag2d_wfaces (3.0.8 opt-in) is composed after smag2d by kernels.module_source,
+    # so the generic loader compiles the launched image; it left this set on
+    # 2026-12-12 with its 0 B row.
     # New Goddard (golden/ports-rad) sat here while its standalone compile
     # failed; it compiles alone now (read 2026-10-17 on test host B's RTX
     # 5090, sm_120, NVRTC 13.4.92: 43,664 B, its source default
@@ -3491,19 +3510,13 @@ UNMEASURED_KERNEL_MODULES = frozenset({
     # price nothing; the unit that does launch is noah_mosaic_unit in
     # CHAINED_TRANSLATION_UNIT_FRAMES below.
     "noah_mosaic",
-    # GFS v17 sea ice / open-water fluxes (suite gfs_v17, opt-in) launch only
-    # through gpuwm/core/gfs_sice_ocean.py's own RawModule pair (binary64
-    # with --fmad=false, float32 fast), one thread a column, no local arrays.
-    "gfs_sice_ocean",
-    # The rest of the GFS v17 group (physics_order = "gfs_v17_group", experimental, opt-in), 3.0.8:
-    # radiation and its inputs, the surface group, photochemistry, the drag, SAMF's shallow and post
-    # units, the interstitials after TEMPO and the start fields.  They launch only on the MPAS column
-    # seam through their own modules, which this WRF-domain frame census never prices; a gfs_v17
-    # run is priced from its measured whole-run card peaks instead.
-    "gfs_mp_post", "gfs_photochem", "gfs_radiation_inputs", "gfs_rrtmgp", "gfs_surface",
-    "gfs_v17_start", "samf_post", "samf_shal", "ugwpv1_gsldrag",
-    # GPUWM_FWD_SPEED=1's binary32 RRTMGP (opt-in): launched only by the binary32 gfs_v17 pool.
-    "gfs_rrtmgp_fast",
+    # GFS v17 group (physics_order = "gfs_v17_group", experimental, opt-in): the
+    # radiation inputs and the start fields each redeclare the preamble's "real"
+    # typedef and cannot compile alone.  The rest of the group (gfs_sice_ocean,
+    # gfs_mp_post, gfs_photochem, gfs_rrtmgp, gfs_rrtmgp_fast, gfs_surface, samf_post,
+    # samf_shal, ugwpv1_gsldrag) compiles alone and left this set on 2026-12-12 with
+    # rows test host B's RTX 5090 read (kernel_frame_recordings, E3_STANDALONE_FRAMES).
+    "gfs_radiation_inputs", "gfs_v17_start",
     # The fork Thompson unit (thompson_version = "wrf_39_noaa") launches
     # only through gpuwm/core/thompson_fork.py's own NVRTC compile
     # (its MODULE_OPTIONS).  The loader's default-option standalone
@@ -3552,10 +3565,8 @@ UNMEASURED_KERNEL_MODULES = frozenset({
     # and the FORCE's device-step boundary kernel only appended to nest.cu
     # (nest_interp.force_module_source); none compiles alone.
     "lbc_nest", "nest_force",
-    # GPUWM_DYCORE_FAST_SLOW (3.0.12, experimental, opt-in): its two fragments compile only
-    # appended to the dycore and diagnostics units (dycore_fast.unit_source); a default
-    # forecast never builds them.
-    "dycore_slow_fast", "eos_fast",
+    # GPUWM_DYCORE_FAST_SLOW's two fragments (dycore_slow_fast, eos_fast) compile alone
+    # and left this set on 2026-12-12 with the 0 B rows the standalone census read.
     # BEP+BEM's column kernel needs urban_bem.cuh and the glibc headers
     # gpuwm/core/urban_bem.py composes; priced as urban_bem_composed.
     "urban_bep_bem",
@@ -3614,6 +3625,13 @@ PRODUCTION_LOADED_KERNEL_UNITS = {
     # the default launches 512 B (gpuwm.core.mskf.frame_module).
     "mskf": "gpuwm.core.mskf:frame_module",
     "mskf_aerosol": "gpuwm.core.mskf:aerosol_frame_module",
+    # Both compile raw through their own RawModule, with none of the generic
+    # loader's preamble: the preamble's "#define G 9.81f" breaks snow_papers.cu's
+    # "double G" and vortex_init.cu fails the same way, so the generic census
+    # read neither image the run launches.  Seal-4 read them through these
+    # loaders by hand (2026-11-03); the census now does too.
+    "snow_papers": "gpuwm.core.snow_papers:frame_module",
+    "vortex_init": "gpuwm.tc.vortex:frame_module",
 }
 
 
@@ -6188,7 +6206,7 @@ def physics_field_names_2d(cfg: RunConfig | None = None) -> tuple[str, ...]:
             union.update(dict.fromkeys(CAM_FIELDS_2D))
         for name in (*diagnostic_boundary_flux_names(cfg), *radiation_boundary_flux_names(cfg)):
             union[name] = union["ac"+name] = None
-        if "swupt" in radiation_boundary_flux_names(cfg):
+        if radiation_scheme_ids(cfg)[1] == 1 or "swupt" in radiation_boundary_flux_names(cfg):
             union["coszen"] = None
     if cfg is not None:
         from gpuwm.core.noah_fractional_seaice import active, carrier_names

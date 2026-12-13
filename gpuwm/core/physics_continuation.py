@@ -294,8 +294,8 @@ def shift_continuation(captured: dict[str, np.ndarray],
     ground takes its archived nest-only total, or zero if unvisited).  For those slots the cells of the
     old footprint's ``ring``-wide specified ring that land inside the new
     footprint take ``strip`` too: the nest never accumulated there.  A
-    disjoint plan (nothing shared) yields all-cold arrays, which is
-    exactly what a brand-new domain would carry.
+    disjoint plan (nothing shared) cold-starts spatial fields. Domain
+    clocks and calendars follow the nest even when it moves off its old grid.
     """
     from gpuwm.avgflx_contract import PERSISTENT as AVGFLX_PERSISTENT
 
@@ -308,9 +308,8 @@ def shift_continuation(captured: dict[str, np.ndarray],
         if name in AVGFLX_PERSISTENT:
             shifted[name] = xp.zeros_like(value)
             continue
-        if name in ("fields/nday", "fields/nyear"):
-            # Domain clocks are independent of the placement and cannot be
-            # shifted or donor-filled as horizontal fields.
+        if value.ndim < 2:
+            # Domain clocks and calendars have no horizontal axes.
             shifted[name] = xp.array(value, copy=True)
             continue
         cold = np.float32(PHYSICS_CONTINUATION_COLD_VALUES.get(name, 0.0))

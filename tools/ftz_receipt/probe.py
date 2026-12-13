@@ -429,7 +429,7 @@ def build_routes(inventory: dict, capture: NvrtcCapture) -> dict:
     # element as dynamic and this arm supplies it the same way the site does.
     r3_site = ri.find_site(
         inventory, file="gpuwm/core/rrtmg_lw.py",
-        constructor_kind="cupy.cuda.compiler.compile_using_nvrtc")
+        constructor_kind="cupy.cuda.compiler.compile_using_nvrtc", enclosing="_gpu_module")
     arch = cc._get_arch()
     r3_options = [item if item is not None else f"-arch=compute_{arch}"
                   for item in r3_site["options"]]

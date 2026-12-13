@@ -1663,6 +1663,31 @@ def _first(raw: Mapping[str, np.ndarray], names: Sequence[str], *,
     return None
 
 
+def _close_morrison_input(state, cfg, hn):
+    """Use the preparation closure on device, bounding the active-cell work arrays."""
+    pairs = hn.MORRISON_HANDOVER_NUMBERS
+    nz, ny, nx = state.qv.shape
+    depth = max(1, (1 << 20) // (ny * nx))
+    theta = None
+
+    def temperature(idx):
+        nonlocal theta
+        if theta is None:
+            theta = state.total_theta()
+        return hn.temperature_from_theta(theta[levels][idx], state.p[levels][idx])
+
+    def density(idx):
+        return hn.density_from_state(state.p[levels][idx], temperature(idx),
+                                     state.qv[levels][idx])
+
+    for start in range(0, nz, depth):
+        levels = slice(start, start + depth)
+        hn.close_numbers(10, {m: getattr(state, m)[levels] for m, _ in pairs},
+                         {n: getattr(state, n)[levels] for _, n in pairs},
+                         rho=density, temperature=temperature,
+                         rimed=int(getattr(cfg, "morr_rimed_ice", 1)))
+
+
 def _restore_active_moisture(state, raw: Mapping[str, np.ndarray], cfg,
                              array_module, *, warm: bool = False) -> None:
     """Restore the scheme-native moisture fields and their RK ``*0`` copies.
@@ -1722,6 +1747,14 @@ def _restore_active_moisture(state, raw: Mapping[str, np.ndarray], cfg,
         # file restore, before saving the RK-beginning copies. Checkpoint
         # restoration has its separate transport and does not enter here.
         state.nn[...] = array_module.float32(cfg.wdm6_ccn_conc)
+
+    if not warm and cfg is not None and int(cfg.mp_physics) == 10:
+        # A supplied analysis can add condensate after preparation without
+        # adding its particle number. Close the restored state before both
+        # the RK copies and the first history. Leave the input words intact.
+        from gpuwm.ingest import handover_numbers as hn
+        if hn.closure_active(cfg):
+            _close_morrison_input(state, cfg, hn)
 
     # DomainState owns RK-beginning copies only for prognostic fields.  Sync
     # every active one that exists, including all ten NSSL-only fields.
@@ -2845,12 +2878,71 @@ def _check_boundary_identity(dataset, restored):
         raise ConfigurationRefused("wrfbdy USE_THETA_M must identify dry (0) or moist (1) theta")
 
 
+def _morrison_boundary_numbers(restored, tables, side, width, seconds,
+                               weights, target_weights, missing, cfg):
+    """Seed absent number tables from a linear export at one forcing knot.
+
+    The producer can carry snow and graupel as single moments. Use the
+    same handover as the initial state, with this knot's dry density.
+    The WRF variables are still coupled here. Only the returned numbers
+    use the destination's mass order.
+    """
+    from gpuwm.ingest import handover_numbers
+
+    def endpoint(name):
+        value, tendency = tables[name][side]
+        return np.asarray(value + np.float32(seconds) * tendency, np.float64)
+
+    mass = _boundary_strip(weights["qv"], side, width)
+    full = _boundary_strip(weights["phi"], side, width)
+    ph = endpoint("phi") / full + _boundary_strip(restored.raw["PHB"], side, width)
+    # Hydrostatic dry mass per area is -DNW * mass / g. The geopotential
+    # difference is g times the physical layer thickness.
+    thickness = np.diff(ph, axis=0)
+    if not np.isfinite(thickness).all() or np.any(thickness <= 0):
+        raise ValueError(f"wrfbdy {side} has invalid layer thickness for number closure")
+    rho = -np.asarray(restored.raw["DNW"])[:, None, None] * mass / thickness
+    if not np.isfinite(rho).all() or np.any(rho <= 0):
+        raise ValueError(f"wrfbdy {side} has invalid dry density for number closure")
+
+    factor = 1. + float(_WRF_RVOVRD) * endpoint("qv") / mass
+    theta = 300. + endpoint("theta") / mass
+    if int(restored.global_attributes["USE_THETA_M"]):
+        theta = theta / factor
+    pressure = 1.e5 * (rho * 287. * theta * factor / 1.e5) ** 1.4
+    masses = {key: endpoint(key) / mass for key in missing}
+    numbers = {key: np.zeros_like(mass) for key in missing.values()}
+    handover_numbers.close_numbers(
+        10, masses, numbers, rho=rho,
+        temperature=handover_numbers.temperature_from_theta(theta, pressure),
+        rimed=cfg.morr_rimed_ice)
+    target = _boundary_strip(target_weights["qv"], side, width)
+    return {key: (value * target).astype(np.float64) for key, value in numbers.items()}
+
+
+def _linear_export_fields(statement, by_state):
+    """Opt in only to declared tables. Ordinary wrfbdy files can have zero placeholders."""
+    from gpuwm.ingest.lateral_bc import _HYDROMETEOR_RING_FIELDS
+
+    prefix = "hydrometeor LBC arrays "
+    if not statement.startswith(prefix) or statement.startswith(prefix + "are not carried"):
+        return []
+    names, sep, rule = statement[len(prefix):].partition(" carry ")
+    if not sep or "the linear table as prepared (lbc_hydrometeor_envelope_km = 0)" not in rule:
+        raise ValueError("wrfbdy hydrometeors already held or unrecognized. "
+                         "Prepare with lbc_hydrometeor_envelope_km = 0 before --edge-hold.")
+    supplied = set(names.split())
+    return [name for name, wrf in by_state.items()
+            if name in _HYDROMETEOR_RING_FIELDS and wrf in supplied]
+
+
 def read_wrfbdy(path: str | Path, *, run_seconds: float,
                 restored: RestoredDomain,
                 forcing_interval_seconds: float,
                 spec_bdy_width: int = 5,
-                first_interval_only: bool = False, cfg=None,
-                pair_restored: RestoredDomain | None = None):
+                first_interval_only: bool = False, cfg=None, use_linear_export=False,
+                pair_restored: RestoredDomain | None = None,
+                derived_numbers: set[str] | None = None):
     """Build coupled gpuwm d01 boundary intervals from real.exe tables.
 
     ``restored`` normally initializes the run at wrfbdy's first record, and
@@ -2908,8 +3000,22 @@ def read_wrfbdy(path: str | Path, *, run_seconds: float,
         for name in external_scalar_fields(cfg):
             layouts[name] = (by_state[name], "bottom_top", "south_north", "west_east")
     field_names = {name: layout[0] for name, layout in layouts.items()}
+    missing = {}
     with netcdf_bridge.open_dataset(path) as dataset:
         _check_boundary_identity(dataset, restored)
+        if cfg is not None and use_linear_export:
+            from gpuwm.wrf_direct import WRFBDY_HYDROMETEOR_ATTRIBUTE as attr
+            statement = dataset.getncattr(attr) if attr in dataset.ncattrs() else ""
+            # Scheme conversions can leave optional number tables on the
+            # boundary without the matching moment in the initial state.
+            by_state = {key: wrf for key, wrf in by_state.items() if wrf in restored.raw}
+            for name in _linear_export_fields(statement, by_state):
+                layouts[name] = (by_state[name], "bottom_top", "south_north", "west_east")
+                field_names[name] = by_state[name]
+            if int(cfg.mp_physics) == 10 and not WRF_EXACT:
+                from gpuwm.ingest.handover_numbers import handover_number_pairs
+                missing = {q: n for q, n in handover_number_pairs(10, cfg)
+                           if q in field_names and n not in field_names}
         if (cfg is not None and cfg.bl_pbl_physics == 5 and cfg.bl_mynn_tkeadvect
                 and any(name.upper().startswith("QKE_ADV_B") for name in dataset.variables)):
             prefix = ("qke_adv" if any(name.startswith("qke_adv_B")
@@ -3125,11 +3231,21 @@ def read_wrfbdy(path: str | Path, *, run_seconds: float,
                         - normalized.astype(np.float64)) / duration
                     side_tables[gpu_name][side_name] = SideBoundary(
                         normalized.astype(np.float64), target_tendency)
-            fields = {
-                gpu_name: FieldBoundary(**side_tables[gpu_name])
-                for gpu_name in field_names
-            }
+            if missing:
+                # Keep the file identity check and the supplied moments
+                # intact. Derive numbers before any optional spatial hold.
+                side_tables.update({key: {} for key in missing.values()})
+                for side in raw_tables["mu"]:
+                    first = _morrison_boundary_numbers(
+                        restored, raw_tables, side, width, 0., wrf_start, gpuwm_start, missing, cfg)
+                    last = _morrison_boundary_numbers(
+                        restored, raw_tables, side, width, duration, wrf_end, gpuwm_end, missing, cfg)
+                    for key, value in first.items():
+                        side_tables[key][side] = SideBoundary(value, (last[key] - value) / duration)
+            fields = {name: FieldBoundary(**sides) for name, sides in side_tables.items()}
             intervals.append(BoundaryInterval(start, end, fields))
+    if derived_numbers is not None:
+        derived_numbers.update(missing.values())
     return LateralBoundaries(tuple(intervals), width, 1, width - 1)
 
 

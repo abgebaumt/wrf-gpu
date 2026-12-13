@@ -689,6 +689,63 @@ corner `[lat, lon]` pairs read from the parent's own grid, beside
 `parent_domain` and `child_grid_id`, so a front end draws exactly what
 will run.
 
+### Perimeter strips for fixed nests
+
+A new fixed-step `run --met-em` or `go --met-em` saves the parent columns
+needed for the four edges of each active direct child of d01. This uses
+`max_dom` in the producing namelist. A single-domain run writes no strip
+unless you declare an offline child. Use `--child-strip off` to disable
+writing. Explicit box, point or namelist declarations replace discovery.
+
+Keep regular full histories at the usual interval. They initialize the
+child, provide static fields and define the archive window. If the parent
+has only d01 metgrid files, leave its producing namelist at `max_dom = 1`.
+Declare the offline child before the parent starts. For example, these
+commands use a box that starts with the parent.
+
+```bash
+gpuwm run --met-em MET --outdir OUTER --child-strip 25,25,240,240,3 --strip-steps 15
+gpuwm downscale OUTER --parent-restart latest --child-config child.toml \
+  --ratio 3 --i-parent-start 25 --j-parent-start 25 --out INNER
+```
+
+The five numbers are the one-based start column and row on the parent,
+the two child mass-cell counts and the ratio. The optional sixth number
+sets the covered width in child cells. It must cover the child's entire
+specified and relaxation zone. The default is the larger of five and
+twice the ratio plus one. A WRF `e_we` of 241 means 240 mass cells.
+Repeat the flag for siblings. Use `--child-strip namelist` for the direct
+children of d01 in the input directory's `namelist.input`, or give the
+path to a separate WRF namelist. Delayed starts follow the namelist.
+`--strip-start-seconds 7200` overrides the delay for all children.
+
+For point placement, pair `--strip-point 39,-98,240,240,3` on the parent
+with `--point 39,-98 --child-size 240,240 --ratio 3` on the child. The
+same output flags work on `gpuwm go` with a prepared root and on
+`gpuwm downscale` when the child will feed a finer grid. Declare each
+placement relative to the immediate parent. A streamed or multi-device
+child reads the same archive as a resident child.
+
+The default cadence is approximately one minute, shortened to a whole
+number of parent steps that divides the remaining forecast. With a 4 s
+parent step, 15 steps give 60 s. Use `--strip-steps 30` for 120 s on that
+clock to reduce storage, or `--strip-steps 1` for every step.
+Use a fixed parent time step and align the start with a full history.
+Allow the last record to bracket the child's end time. Each interval
+must contain a whole number of child steps.
+
+Keep the completed `perimeter-*.gstrip` beside the regular histories.
+`--parent-strip auto` looks there for the requested box. The child
+announces the interval and uses linear interpolation with no hold.
+If there is no matching file the usual frame hold policy applies.
+`--parent-strip FILE` requires a particular archive. A corrupt archive,
+incompatible clock, or mismatch with the initial history stops replay.
+A matching strip ignores the frame hold in the configuration and the
+`--edge-hold` and `--child-transport` flags. Use `--parent-strip off` to
+force the frame path. Sub-hourly frames default to linear interpolation.
+Coarse hourly frames retain their hold. Experimental `--child-transport
+steering` requires zero hold on the frame path.
+
 ### A downscaled run is itself a parent
 
 The child honours its configuration's `restart_interval_s` (inherited from

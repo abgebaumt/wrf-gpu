@@ -1633,7 +1633,7 @@ pub fn spawn_import_paths(paths: Vec<PathBuf>, store_root: PathBuf) -> LocalImpo
     };
     let (tx, rx) = channel();
     let worker_tx = tx.clone();
-    let spawn_result = std::thread::Builder::new()
+    let spawn_result = rustwx_render::threads::builder()
         .name("rw-ui-local-import".to_string())
         .spawn(move || {
             let result = crate::wrf_process::isolate_panics("local model import worker", || {

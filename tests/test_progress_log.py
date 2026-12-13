@@ -1568,3 +1568,30 @@ def test_the_worker_doors_publish_markers_with_no_flags_at_all(tmp_path, monkeyp
     # None is the runner's own spelling of "the defaults", which are on.
     assert recorded["options"] is None
     assert ProgressOptions().frame_markers is True
+
+
+def test_a_resume_into_the_same_folder_keeps_the_log_readable(tmp_path):
+    """`gpuwm run --restart` into its own --outdir appends a second attempt.
+
+    The first attempt was killed between checkpoints, mid-line. The file
+    must stay one dense stream: the torn line is no record, and the new
+    attempt continues the sequence instead of starting again at 1.
+    """
+    first, _ = make_log(tmp_path)
+    for step in (1, 2, 3):
+        first.domain_step(grid_id=1, step_count=step, model_seconds=4.0 * step,
+                          step_wall_seconds=0.1)
+    first.close(status="FAIL", error="killed")
+    path = tmp_path / STEP_LOG_FILENAME
+    count = len(read_step_log(path))
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write("{\"schema\": \"%s\", \"seq" % STEP_LOG_SCHEMA)
+    second, _ = make_log(tmp_path)
+    second.domain_step(grid_id=1, step_count=2, model_seconds=8.0,
+                       step_wall_seconds=0.1)
+    second.close(status="SUCCESS")
+    records = read_step_log(path)
+    assert [r["sequence"] for r in records] == list(range(1, len(records) + 1))
+    assert len(records) > count
+    assert [r["event"] for r in records].count("run_start") == 2
+    assert records[-1]["event"] == "run_end" and records[-1]["status"] == "SUCCESS"

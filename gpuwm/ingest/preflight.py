@@ -1728,7 +1728,8 @@ def _check_tables(case_data, exp=None) -> tuple[list[PreflightIssue], list[str]]
             if path is None or not present.get(path):
                 continue
             try:
-                with netCDF4.Dataset(path) as dataset:
+                from gpuwm.io.netcdf_serialization import netcdf4_session  # one thread in HDF5 at a time
+                with netcdf4_session(), netCDF4.Dataset(path) as dataset:
                     for dim, size in dimensions.items():
                         actual = (len(dataset.dimensions[dim])
                                   if dim in dataset.dimensions else None)

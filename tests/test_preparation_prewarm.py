@@ -50,7 +50,7 @@ with ThreadPoolExecutor(4) as pool:
 def test_preparation_prewarm_needs_no_wif_dataset_for_an_mp28_hrrr_run(tmp_path, monkeypatch):
     """The pre-warm runs before fetch stages the WIF climatology.
 
-    woof-1.1:r11 run_62bd631d2ba8284c: every preparation job of an mp28
+    woof-1.1:r11 the recorded run: every preparation job of an mp28
     HRRR run (aer_init_opt=1, wif_input_opt=1, specified) refused with the
     mp28 lateral-forcing precondition on a fresh container.
     """

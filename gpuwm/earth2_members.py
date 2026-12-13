@@ -417,7 +417,8 @@ def verify_handoff(hints, handoff, *, out):
     from netCDF4 import Dataset
     index = batch["identity"]["members"].index(member)
     for frame in expected:
-        with Dataset(frame["path"]) as data:
+        from gpuwm.io.netcdf_serialization import netcdf4_session  # one thread in HDF5 at a time
+        with netcdf4_session(), Dataset(frame["path"]) as data:
             if (int(data.getncattr("earth2_member")) != index or
                     int(data.getncattr("earth2_generation_seed")) != selected["seed"]):
                 refuse("Generated frame member/seed differs from the selected trajectory")

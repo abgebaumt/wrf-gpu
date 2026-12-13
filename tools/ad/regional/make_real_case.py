@@ -6,7 +6,8 @@
 runs ``gpuwm go real_cases/storm48.toml --prepare-only`` (it fetches the HRRR
 analysis and forecasts of 18Z 21 May 2024 from NOAA's public archive and runs
 the engine's own WPS / real path), then writes ``OUT_ROOT/storm48/`` with
-``wrfinput_d01``, ``wrfbdy_d01`` and ``namelist.input``.  Point
+``wrfinput_d01``, ``wrfbdy_d01`` and ``namelist.input``.  The namelist's
+``interval_seconds`` is the cadence of the ``wrfbdy_d01`` beside it.  Point
 ``GPUWM_AD_REAL_CASES`` at OUT_ROOT and ``gpuwm adjoint-test storm48-real``
 builds the case from it (``gpuwm.ad.regional.cases.real_case_folder``).
 
@@ -56,8 +57,9 @@ def make(name: str, out_root, geog_root=None, python=sys.executable) -> pathlib.
         shutil.copyfile(src / f, dst / f)
     code = ("import sys; from gpuwm.experiment import load_experiment; "
             "from gpuwm.hrrr_route_inputs import render_namelist_input; "
-            "sys.stdout.write(render_namelist_input(load_experiment(sys.argv[1])))")
-    nl = subprocess.run([python, "-c", code, str(work / f"{name}.toml")], check=True, capture_output=True, text=True)
+            "sys.stdout.write(render_namelist_input(load_experiment(sys.argv[1]), boundary=sys.argv[2]))")
+    nl = subprocess.run([python, "-c", code, str(work / f"{name}.toml"), str(dst / "wrfbdy_d01")], check=True,
+                        capture_output=True, text=True)
     (dst / "namelist.input").write_text(nl.stdout, encoding="utf-8")
     for f, want in EXPECTED.get(name, {}).items():
         got = hashlib.sha256((dst / f).read_bytes()).hexdigest()

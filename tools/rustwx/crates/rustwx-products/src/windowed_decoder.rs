@@ -371,7 +371,7 @@ pub(crate) fn compute_qpf_product(
             contributing_forecast_hours: contributing_hours,
             window_hours,
         },
-        scale: ColorScale::Discrete(qpf_scale()),
+        scale: windowed_product_scale(product),
     })
 }
 
@@ -1204,7 +1204,9 @@ fn min_window_fields(grid: rustwx_core::GridShape, fields: &[&[f64]]) -> Result<
 /// `WeatherProduct::Uh` preset the kernel does; the render-request builder
 /// routes them through `for_core_weather_product` either way.
 pub(crate) fn windowed_product_scale(product: HrrrWindowedProduct) -> ColorScale {
-    if product.is_qpf() {
+    if matches!(product, HrrrWindowedProduct::QpfTotal) {
+        ColorScale::Discrete(crate::qpf::qpf_total_inches_scale())
+    } else if product.is_qpf() {
         ColorScale::Discrete(qpf_scale())
     } else if product.is_wind10m() {
         ColorScale::Discrete(wind10m_scale())

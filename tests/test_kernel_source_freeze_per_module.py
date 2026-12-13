@@ -1350,7 +1350,8 @@ BASELINE_PINNED: dict[str, str] = {
     "nssl2_diagnostics_default": "a95ae9e0bc3dd20a13865cfa6d1148d2a78ee5d7c17c9c1bca9a0c8dbdf19868",
     "nssl2_driver_support_default": "5f0c1fa888b7d350fa6c8274d932f3f5721c08e59f9ee06d93312d62dbdcf4bb",
     "nssl2_fused_gs_default": "07dff4bf34509e89b75683a83d356c4691b6eab1aa96140af3e6fa5b00fe429b",
-    "nssl2_nucond_default": "45a31a20d2e957a70607189a63ebbad1500dcf6f10399dccba969da59383f38a",
+    # Fast graupel intercept bound for calls with frozen fields.
+    "nssl2_nucond_default": "ee7af417f2d1c11dc05bbc81f79c51cb81e13558982349c85afe88a630a22a93",
     "physics_exner": "14d8847f39847e9637efc83b63dbf323eddfe4d3f21675210b6398ffe85c3636",
     "rrtmgp_gas_default": '057bb354209bf2f4c901e0f9d0d1e6158023c89cc9c727b9b15f19ba64dc43e2',
     "rrtmgp_rte_default": '8828f3a98e34c56a1d11959a816ada11ee3033445a1a617dc53e68e5afbba318',

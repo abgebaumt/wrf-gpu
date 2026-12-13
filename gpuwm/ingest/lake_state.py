@@ -204,7 +204,8 @@ def sample_field(latitude, longitude, values, target_latitude, target_longitude,
 
 def decode_field(path, row, field, valid_time, lat, lon):
     from gpuwm.netcdf_bridge import Dataset
-    with Dataset(path) as ds:
+    from gpuwm.io.netcdf_serialization import netcdf4_session  # one thread in HDF5 at a time
+    with netcdf4_session(), Dataset(path) as ds:
         times = tuple(utc(v) for v in ds.variables[row['time']].times())
         admitted = [(t, i) for i, t in enumerate(times) if t <= utc(valid_time)]
         if not admitted:

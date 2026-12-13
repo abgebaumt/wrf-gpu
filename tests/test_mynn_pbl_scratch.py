@@ -320,8 +320,12 @@ def test_the_registry_prices_exactly_the_slots_the_solver_asks_for():
 
     from test_mynn_pbl_runtime import _build
 
+    from gpuwm.core.mynn_pbl_scratch import MynnPblScratch, SLOT_ZERO_FACE
+
     requested: dict[str, tuple[int, ...]] = {}
+    zero_views: set[str] = set()
     original = DomainState.scratch
+    original_from_state = MynnPblScratch.__dict__["from_state"]
 
     def recording(self, shape, slot, dtype=None):
         buffer = original(self, shape, slot, dtype=dtype)
@@ -329,17 +333,39 @@ def test_the_registry_prices_exactly_the_slots_the_solver_asks_for():
             requested[slot] = tuple(buffer.shape)
         return buffer
 
+    def binding(cls, state, chunk, nz, **options):
+        # A borrowing domain binds its write-before-read slots from the
+        # transient block and its constant-zero feeds to the zero face;
+        # neither passes through DomainState.scratch, so the slot set the
+        # solver binds is read here.
+        work = original_from_state.__func__(cls, state, chunk, nz, **options)
+        shared = getattr(work, "_shared_zero_slots", frozenset())
+        for slot, buffer in work._buffers.items():
+            if slot in shared and slot != SLOT_ZERO_FACE:
+                assert buffer is work._buffers[SLOT_ZERO_FACE], slot
+                zero_views.add(slot)
+            else:
+                requested[slot] = tuple(buffer.shape)
+        return work
+
     DomainState.scratch = recording
+    MynnPblScratch.from_state = classmethod(binding)
     try:
         state, cfg, driver = _build(nx=24, ny=18)
         for _ in range(2):
             step(state, cfg)
     finally:
         DomainState.scratch = original
+        MynnPblScratch.from_state = original_from_state
 
     priced = {name: tuple(shape)
               for name, shape in pf.mynn_pbl_scratch_slots(cfg).items()}
     assert requested, "no MYNN slot was drawn from DomainState.scratch"
+    # Each shared zero feed is a registry row (priced at its declared
+    # shape; the estimate credits the sharing: mynn_pbl_shared_zero_saving).
+    for slot in zero_views:
+        assert slot in priced, slot
+        requested[slot] = priced[slot]
     assert set(requested) == set(priced), (
         f"unpriced: {sorted(set(requested) - set(priced))}; "
         f"stale registry rows: {sorted(set(priced) - set(requested))}")

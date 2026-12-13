@@ -54,18 +54,14 @@ def test_every_microphysics_selector_has_its_nest_kinds_audited():
     from gpuwm.core.preflight import scratch_slot_lifetime
     from gpuwm.microphysics_schemes import NAMED_MP_IDS
     missing = {}
-    walked = 0
+    # nest_field_kinds classifies even an unnamed numeric selector.
+    # An exception in the classifier must fail this coverage check.
     for mp_physics in sorted(set(range(130)) | {int(i) for i in NAMED_MP_IDS}):
-        try:
-            kinds = nest_field_kinds(replace(config(), mp_physics=mp_physics))
-        except Exception:  # a selector this configuration does not accept
-            continue
-        walked += 1
+        kinds = nest_field_kinds(replace(config(), mp_physics=mp_physics))
         bad = [kind for kind in kinds
                if scratch_slot_lifetime(f"nest_{kind}_bxs") is None]
         if bad:
             missing[mp_physics] = bad
-    assert walked > 30
     assert 900 in NAMED_MP_IDS and "volg" in nest_field_kinds(replace(config(), mp_physics=900))
     assert missing == {}
 
@@ -82,7 +78,7 @@ def test_dry_scalar_prices_the_existing_pd_and_mass_flux_slots():
 @pytest.mark.parametrize("prefix", ("qke_adv", "QKE_ADV"))
 def test_native_lateral_tables_transport_supplied_qke(tmp_path, prefix):
     import netCDF4
-    from test_n5s_toolchain import _real_shaped_d01_wrfinput, _small_wrfbdy
+    from wrf_input_fixtures import _real_shaped_d01_wrfinput, _small_wrfbdy
     from gpuwm.ingest.wrfinput import read_wrfinput, read_wrfbdy
     from dataclasses import replace as change
     input_path, boundary_path = tmp_path / "input", tmp_path / "boundary"

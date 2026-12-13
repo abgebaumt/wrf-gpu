@@ -592,7 +592,7 @@ def test_a_slowdown_answer_keeps_its_code_after_the_governor_closes_it(
         monkeypatch, isolated_state):
     """The governor closes an HTTPError before re-raising it; S3's
     ``<Code>SlowDown</Code>`` must still match the host's throttle row
-    (WOOF run_19793057ff2979e3, ECMWF's AWS mirror, 2026-10-29)."""
+    (a recorded run, ECMWF's AWS mirror, 2026-10-29)."""
     import io
 
     from gpuwm import fetch_endpoints

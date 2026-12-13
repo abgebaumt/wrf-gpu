@@ -3,6 +3,7 @@
 from __future__ import annotations
 from gpuwm.core.ad_seams import seam as _ad_seam
 
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache
@@ -244,6 +245,8 @@ class BoundaryInterval:
     start_seconds: float
     end_seconds: float
     fields: Mapping[str, FieldBoundary]
+    # An offline child can arrive with its scheme's whole ring already held.
+    ring_prepared: bool = field(default=False, kw_only=True, compare=False)
     #: The digest of the frame this interval's tendency was built toward
     #: (:func:`gpuwm.state_serialization_contract.boundary_frame_sha256`),
     #: recorded by the builder that differenced the two frames
@@ -1119,10 +1122,11 @@ def _outermost_row(table, side):
     return table[..., 0] if side in ("west", "east") else table[..., 0, :]
 
 
-def hold_ring_tables(tables, names, duration, radius):
+def hold_ring_tables(tables, names, duration, radius, *, include_sides=False):
     """Hold ``tables`` (``{(name, side, item): float32 array}``, the
     linear ring tables of one interval) in place, as the forecast serves
-    them, and return ``{mass: (served, parent)}``.
+    them, and return ``{mass: (served, parent)}``. The ledger additionally
+    requests the same pairs keyed by ``(mass, side)``.
 
     The one entry point every holder uses -- the run's ring
     (:func:`_held_host_sides`), an ensemble member's
@@ -1140,6 +1144,7 @@ def hold_ring_tables(tables, names, duration, radius):
 
     span = np.float32(duration)
     parent = {}
+    source_rows = {}
     for mass in BOUNDARY_HYDROMETEOR_MASSES:
         if mass not in names:
             continue
@@ -1147,8 +1152,10 @@ def hold_ring_tables(tables, names, duration, radius):
         for side in ("west", "east", "south", "north"):
             value = _outermost_row(tables[(mass, side, "value")], side)
             end = value + _outermost_row(tables[(mass, side, "tendency")], side) * span
-            total += 0.5 * float(np.maximum(value, 0).sum(dtype=np.float64)
-                                 + np.maximum(end, 0).sum(dtype=np.float64))
+            source_rows[mass, side] = 0.5 * float(
+                np.maximum(value, 0).sum(dtype=np.float64)
+                + np.maximum(end, 0).sum(dtype=np.float64))
+            total += source_rows[mass, side]
         parent[mass] = total
     if int(radius) > 0:
         hold_hydrometeor_ring_envelope(
@@ -1158,28 +1165,104 @@ def hold_ring_tables(tables, names, duration, radius):
     for mass, source in parent.items():
         served = 0.0
         for side in ("west", "east", "south", "north"):
-            value = _outermost_row(tables[(mass, side, "value")], side)
+            row = source_rows[mass, side]
             if int(radius) > 0:
-                served += float(np.maximum(value, 0).sum(dtype=np.float64))
-            else:
-                end = value + _outermost_row(tables[(mass, side, "tendency")], side) * span
-                served += 0.5 * float(np.maximum(value, 0).sum(dtype=np.float64)
-                                      + np.maximum(end, 0).sum(dtype=np.float64))
+                value = _outermost_row(tables[(mass, side, "value")], side)
+                row = float(np.maximum(value, 0).sum(dtype=np.float64))
+            if include_sides:
+                result[mass, side] = (row, source_rows[mass, side])
+            served += row
         result[mass] = (served, source)
     return result
 
 
-#: What the ring served this process, interval by interval:
+#: What the ring served this forecast, interval by interval:
 #: ``{(start_seconds, end_seconds): {mass: (served, parent)}}``, written by
 #: :func:`_held_host_sides` (every tile and rank of one domain holds the same
 #: domain interval, so one entry per interval) and read into the run record
 #: by :func:`hydrometeor_ring_receipt`.  A forecast clears it before it steps
 #: (:func:`reset_hydrometeor_ring_ledger`).
-_RING_LEDGER: dict = {}
+_RING_LEDGER: ContextVar[dict] = ContextVar("hydrometeor_ring_ledger")
 
 
-def reset_hydrometeor_ring_ledger() -> None:
-    _RING_LEDGER.clear()
+def hydrometeor_ring_checkpoint() -> list:
+    """Snapshot each served interval before handing a restart to the writer.
+
+    Keeping rows, not a running sum, lets a resume inside an interval
+    replace its contribution and preserves the receipt's summation order.
+    """
+    return [[start, end, {_ring_row_name(name): list(pair)
+                          for name, pair in sorted(row.items(), key=_ring_row_order)}]
+            for (start, end), row in sorted(_RING_LEDGER.get({}).items())]
+
+
+#: The ring's four edges, as a ledger row keys a mass on one of them.
+_RING_SIDES = ("west", "east", "south", "north")
+
+
+def _ring_row_name(name) -> str:
+    """A ledger row key as a restart header writes it: a mass is its own name,
+    a mass on one edge (``(mass, side)``, the row the receipt's by-side
+    fractions read) is ``"mass/side"``, the receipt's own spelling."""
+    return name if isinstance(name, str) else "/".join(name)
+
+
+def _ring_row_order(item):
+    """Masses and per-edge rows hold different key types; order by spelling."""
+    return _ring_row_name(item[0])
+
+
+def _ring_row_key(name):
+    """:func:`_ring_row_name` read back; ``ValueError`` for anything else."""
+    from gpuwm.boundary_fields import BOUNDARY_HYDROMETEOR_MASSES
+
+    if not isinstance(name, str):
+        raise ValueError
+    mass, slash, side = name.partition("/")
+    if mass not in BOUNDARY_HYDROMETEOR_MASSES or (slash and side not in _RING_SIDES):
+        raise ValueError
+    return (mass, side) if slash else mass
+
+
+def reset_hydrometeor_ring_ledger(checkpoint=None) -> None:
+    """Start empty on a cold start or an older checkpoint without a ledger.
+
+    Concurrent ordinary ensemble members share a process and interval
+    clocks, so the ledger is rebound in this context even when it inherited
+    a previous forecast's, never cleared in place.
+    """
+    restored = {}
+    if checkpoint is not None:
+        try:
+            for start, end, row in checkpoint:
+                if not (np.isfinite(start) and np.isfinite(end) and start < end
+                        and (start, end) not in restored and isinstance(row, dict)):
+                    raise ValueError
+                masses = {}
+                for name, (served, parent) in row.items():
+                    if not (np.isfinite(served) and served >= 0
+                            and np.isfinite(parent) and parent >= 0):
+                        raise ValueError
+                    masses[_ring_row_key(name)] = (served, parent)
+                restored[start, end] = masses
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid hydrometeor ring checkpoint") from exc
+    _RING_LEDGER.set(restored)
+
+
+def _record_ring_interval(interval, served):
+    ledger = _RING_LEDGER.get(None)
+    if ledger is None:
+        ledger = {}
+        _RING_LEDGER.set(ledger)
+    if not ledger:
+        lost = [f"{key[0]}/{key[1]}" for key, (total, source) in served.items()
+                if isinstance(key, tuple) and source > 0 and total < .05 * source]
+        if lost:
+            import sys
+            print("WARNING: first boundary interval serves less than 5% of the source for "
+                  + ", ".join(lost), file=sys.stderr, flush=True)
+    ledger[(float(interval.start_seconds), float(interval.end_seconds))] = served
 
 
 def hydrometeor_ring_receipt(cfg, boundary_fields=(), *, ledger=None) -> dict | None:
@@ -1192,7 +1275,7 @@ def hydrometeor_ring_receipt(cfg, boundary_fields=(), *, ledger=None) -> dict | 
     :data:`_RING_LEDGER`), per mass and for the masses together, so a reader
     sees how much of the parent's cloud and precipitation came in.
     ``ledger`` is one member's own ``{interval: served}`` in place of the
-    process ledger (:func:`ensemble_hydrometeor_ring_receipt`).
+    forecast ledger (:func:`ensemble_hydrometeor_ring_receipt`).
 
     The masses are those ``boundary_fields`` names and those the ring
     actually held (the ledger's rows): a prepared forecast restores its
@@ -1202,7 +1285,7 @@ def hydrometeor_ring_receipt(cfg, boundary_fields=(), *, ledger=None) -> dict | 
     """
     from gpuwm.boundary_fields import BOUNDARY_HYDROMETEOR_MASSES
 
-    rows = sorted((_RING_LEDGER if ledger is None else ledger).items())
+    rows = sorted((_RING_LEDGER.get({}) if ledger is None else ledger).items())
     held = {mass for _, entry in rows for mass in (entry or {})}
     masses = [name for name in BOUNDARY_HYDROMETEOR_MASSES
               if name in set(boundary_fields) or name in held]
@@ -1211,12 +1294,20 @@ def hydrometeor_ring_receipt(cfg, boundary_fields=(), *, ledger=None) -> dict | 
     km = ring_envelope_km(cfg)
     radius = ring_cell_radius(cfg)
     sums = {mass: [0.0, 0.0] for mass in masses}
+    sides = ("west", "east", "south", "north")
+    side_sums = {(m, s): [0., 0.] for m in masses for s in sides}
     for (start, end), entry in rows:
         weight = float(end) - float(start)
         for mass, (served, parent) in entry.items():
             if mass in sums:
                 sums[mass][0] += weight * served
                 sums[mass][1] += weight * parent
+            elif mass in side_sums:
+                side_sums[mass][0] += weight * served
+                side_sums[mass][1] += weight * parent
+    fractions = {m: {} for m in masses}
+    for (m, s), (total, source) in side_sums.items():
+        fractions[m][s] = total / source if source else None
     served_total = sum(value[0] for value in sums.values())
     parent_total = sum(value[1] for value in sums.values())
     return {
@@ -1228,6 +1319,9 @@ def hydrometeor_ring_receipt(cfg, boundary_fields=(), *, ledger=None) -> dict | 
                  f"{radius} columns either way along the edge, zero tendency"),
         "masses": masses,
         "intervals_served": len(rows),
+        "served_fraction_of_source_by_side": fractions,
+        "near_zero": [f"{m}/{s}" for m, values in fractions.items()
+                      for s, f in values.items() if f is not None and f < .05],
         "served_fraction_of_source": {
             mass: (None if parent == 0.0 else served / parent)
             for mass, (served, parent) in sums.items()},
@@ -1242,6 +1336,7 @@ def hydrometeor_ring_receipt(cfg, boundary_fields=(), *, ledger=None) -> dict | 
 #: The members' share of :func:`hydrometeor_ring_receipt`: the rest of
 #: the block is the same for every member of one batch.
 _MEMBER_RING_KEYS = ("intervals_served", "served_fraction_of_source",
+                     "served_fraction_of_source_by_side", "near_zero",
                      "served_fraction_of_source_all_masses")
 
 
@@ -1332,8 +1427,7 @@ def _held_host_sides_served(interval, radius):
     if entry is not None and entry[0] == key and entry[1] is interval:
         # A forecast that cleared the ledger and meets the interval it held
         # last still records what it serves.
-        _RING_LEDGER[(float(interval.start_seconds),
-                      float(interval.end_seconds))] = entry[3]
+        _record_ring_interval(interval, entry[3])
         return entry[2], entry[3]
     names = [name for name in interval.fields if name in _HYDROMETEOR_RING_FIELDS]
     if any(getattr(interval.fields[name], side).time_law is not None
@@ -1349,8 +1443,8 @@ def _held_host_sides_served(interval, radius):
               for item in ("value", "tendency")}
     served = hold_ring_tables(
         tables, names,
-        float(interval.end_seconds) - float(interval.start_seconds), radius)
-    _RING_LEDGER[(float(interval.start_seconds), float(interval.end_seconds))] = served
+        float(interval.end_seconds) - float(interval.start_seconds), radius, include_sides=True)
+    _record_ring_interval(interval, served)
     _HELD_HOST_CACHE["entry"] = (key, interval, tables, served)
     return tables, served
 
@@ -1373,6 +1467,8 @@ def _held_resident_interval(state, cfg, interval):
         return device
     window = getattr(interval, "ring_window", None)
     source, owned = (interval, None) if window is None else window
+    if getattr(source, "ring_prepared", False):
+        return device
     radius = ring_cell_radius(cfg)
     held = _held_host_sides(source, radius)
     if radius == 0:
@@ -2796,10 +2892,10 @@ def attach_streaming_lateral_boundaries(
         reference = None
 
         def validate(interval):
-            # The per-interval checks the eager loops below make, made as
-            # each interval is first read: against this state, and the
-            # same inventory and side layout as interval 0.
-            _validate_lateral_interval(state, boundaries, interval)
+            # Interval zero already passed the target shape checks. Requiring
+            # exactly its layout below checks those same shapes without
+            # retaining the device snapshot after a host-store handoff.
+            _validate_lateral_interval(None, boundaries, interval)
             if (tuple(interval.fields) != inventory
                     or layout(interval) != reference):
                 raise ValueError(
@@ -3648,5 +3744,6 @@ __all__ = ["BoundaryInterval", "FieldBoundary", "LateralBoundaries",
            "relax_timescale_seconds",
            "ring_envelope_km", "ring_cell_radius", "hold_ring_tables",
            "hydrometeor_ring_receipt", "reset_hydrometeor_ring_ledger",
+           "hydrometeor_ring_checkpoint",
            "hydrometeor_ring_plan",
            "specified_relaxes_w", "start_last_forcing_order"]

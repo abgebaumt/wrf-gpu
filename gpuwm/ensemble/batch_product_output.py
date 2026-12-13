@@ -19,7 +19,7 @@ from gpuwm.ensemble.batch_products import (FieldProducts, prepare_product_frame,
                                            write_product_frame, product_memory_plan,
                                            without_neighbourhood,
                                            PRODUCT_CONTRACT, default_product_requests,
-                                           DEFAULT_THRESHOLDS, ThresholdCondition,
+                                           DEFAULT_THRESHOLDS, PRODUCT_THRESHOLDS, ThresholdCondition,
                                            PreparedCompoundField, compound_memory_plan)
 from gpuwm.ensemble.physical_fields import sha256_of_file as _sha
 
@@ -31,6 +31,18 @@ MASKED_RAIN_COUNTERS = True
 REQUESTS = (FieldProducts("rain_total", "mm", (1.0, 5.0)),
             FieldProducts("wind10", "m s-1", (10.0, 15.0)),
             FieldProducts("temperature2", "K", (293.15, 303.15)))
+
+
+def totals_stamp(value):
+    """A time as an aggregate's `valid_time` spells it ("2026-12-12_00:00:00"): the `totals_since` attribute's form.
+
+    The breakage this closes (a pooled storm-scale ensemble, 12 Dec 2026): the pooled
+    rain maps read "Ensemble probability-matched mean forecast precipitation (in)" at every hour, with no period; the
+    renderer names it from this attribute.
+    """
+    if hasattr(value, "strftime"):
+        return value.strftime("%Y-%m-%d_%H:%M:%S")
+    return str(value).replace("T", "_").replace(" ", "_")[:19]
 
 
 def _member_order(members, values):
@@ -274,9 +286,14 @@ class NativeDiagnosticSpool:
                  renderer, domain="d01", keep_member_files=False,
                  unavailable_products=(), tile_rows=32, events=None,
                  member_order=None, member_metadata=(), export_coordinates=False,
-                 gpu_replay=False, resume=False, source_label=None):
+                 gpu_replay=False, resume=False, source_label=None, member_pool=None, totals_since=None):
         from gpuwm.ensemble.batch_products import _positive_int
         self.root = Path(root)
+        # Where the totals since the run's start begin (rain_total and the winter totals): written into every
+        # aggregate as `totals_since`, so the renderer titles them with their period ("24 h total precipitation
+        # (since 12/12 00Z)"). None writes no start, and the titles keep their plain words.
+        self.totals_since = None if totals_since is None else totals_stamp(totals_since)
+        self.member_pool = None if member_pool is None else Path(member_pool)
         # The words in the source slot of the maps; None keeps the renderer stamp.
         self.source_label = source_label
         self._lock = threading.RLock()
@@ -372,9 +389,39 @@ class NativeDiagnosticSpool:
         with self._lock:
             return self._manifest_locked()
 
-    def _manifest_locked(self):
-        frames = []
-        for frame in self.frames.values():
+    #: The domain manifest is rewritten at every pack submit, member-history
+    #: registration and frame completion, under the spool lock that every
+    #: member's next frame waits on. Only a snapshot is taken under the lock:
+    #: each row's encoded text (a frame, a member history, a deleted-scratch
+    #: entry) is kept until one of its values is replaced or resized (a pack
+    #: added, a member received, the frame's completion), so a snapshot
+    #: encodes what changed and joins the rest in file order. A writer thread
+    #: writes the newest snapshot by temporary file and rename, then waits
+    #: _MANIFEST_WRITE_INTERVAL seconds; a newer snapshot replaces one not yet
+    #: written. The file is always a whole earlier state, and once flushed it
+    #: holds the bytes json.dumps(record, indent=2, sort_keys=True) gives for
+    #: the state at the last call. The resume save, finish_run and
+    #: require_complete flush.
+    #: THE BREAKAGE THIS PREVENTS (10-member 3 -> 1 km 48 h ensemble on one
+    #: card, 2026-11-17/18): the d02 manifest reached 319 MB (577 frames of
+    #: about 411 KB: renderer transcript, 258 map paths and 133 product
+    #: availability rows each). Every rewrite encoded all of it again with the
+    #: pure-Python indented encoder and wrote it under the lock; the last
+    #: wave's three members stood still 10 to 25 s at nearly every frame with
+    #: the card idle, about 2 h 16 min of the job.
+    _MANIFEST_WRITE_INTERVAL = 2.0
+
+    @staticmethod
+    def _manifest_item_text(value, level):
+        return json.dumps(value, indent=2, sort_keys=True).replace("\n", "\n" + "  " * level)
+
+    def _frame_text(self, frame):
+        cache = self.__dict__.setdefault("_manifest_frame_text", {})
+        stamp = tuple((key, value if isinstance(value, (str, int, float, bool, type(None)))
+                       else (id(value), len(value) if hasattr(value, "__len__") else None))
+                      for key, value in frame.items())
+        held = cache.get(frame["valid_time"])
+        if held is None or held[0] is not frame or held[1] != stamp:
             row = {k: v for k, v in frame.items() if k != "packs"}
             row.update(weight_receipt(self.member_order, self.member_weights, frame["members_received"]))
             if frame["status"] == "pending":
@@ -382,7 +429,39 @@ class NativeDiagnosticSpool:
                     "member_ids": list(pack["member_ids"]),
                     **{key: pack[key] for key in ("sha256", "bytes") if key in pack}}
                     for pack in frame["packs"]]
-            frames.append(row)
+            held = cache[frame["valid_time"]] = (frame, stamp, self._manifest_item_text(row, 2).encode("utf-8"))
+        return held[2]
+
+    def _entry_texts(self, entries):
+        cache = self.__dict__.setdefault("_manifest_entry_text", {})
+        texts = []
+        for entry in entries:
+            held = cache.get(id(entry))
+            if held is None or held[0] is not entry:
+                held = cache[id(entry)] = (entry, self._manifest_item_text(entry, 2).encode("utf-8"))
+            texts.append(held[1])
+        return texts
+
+    @staticmethod
+    def _manifest_list_chunks(chunks, items, level):
+        if not items:
+            chunks.append(b"[]")
+            return
+        inner = ("\n" + "  " * (level + 1)).encode("ascii")
+        between = b"," + inner
+        chunks.append(b"[")
+        chunks.append(inner)
+        for number, item in enumerate(items):
+            if number:
+                chunks.append(between)
+            chunks.append(item)
+        chunks.append(("\n" + "  " * level + "]").encode("ascii"))
+
+    def _manifest_locked(self):
+        writer = self.__dict__.get("_manifest_writer")
+        if writer is not None and writer["failure"] is not None:
+            raise writer["failure"]
+        frame_texts = [self._frame_text(frame) for frame in self.frames.values()]
         from gpuwm.ensemble.ice_accretion import CONTRACT as ICE_CONTRACT, FIELDS as ICE_FIELDS
         record = {"schema": getattr(self, "manifest_schema", self.CONTRACT), "members_requested": self.members,
                   **weight_receipt(self.member_order, self.member_weights),
@@ -396,16 +475,112 @@ class NativeDiagnosticSpool:
                   "products": [r.describe() for r in self.requests],
                   "events": self.events,
                   "unavailable_products": list(self.unavailable_products),
-                  "frames": frames,
+                  "frames": frame_texts,
                   "deleted_scratch": list(self.deleted)}
         if any(r.field in (*ICE_FIELDS, "freezing_rain_rate") for r in self.requests):
             record["ice_accretion_sampling"] = ICE_CONTRACT
+        from gpuwm.ensemble.precip_type import CONTRACT as PTYPE_CONTRACT, FIELDS as PTYPE_FIELDS
+        if any(r.field in PTYPE_FIELDS for r in self.requests):
+            record["precip_type_sampling"] = PTYPE_CONTRACT
         if self.coordinate_file is not None and self._publish_coordinates:
             record["coordinates_file"] = self.coordinate_file
-        temporary = self.manifest_path.with_suffix(".json.pending")
-        temporary.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        temporary.replace(self.manifest_path)
+        # The three long lists go in as slot strings and are written back as
+        # their kept texts: the same bytes json.dumps(record, indent=2,
+        # sort_keys=True) writes, without encoding unchanged rows again.
+        slot = self.__dict__.setdefault("_manifest_slot", "gpuwm-manifest-slot-" + os.urandom(12).hex())
+        lists = {json.dumps(slot + "-frames"): frame_texts,
+                 json.dumps(slot + "-deleted"): self._entry_texts(self.deleted),
+                 json.dumps(slot + "-members"): self._entry_texts(self.member_files)}
+        text = json.dumps(dict(record, frames=slot + "-frames", deleted_scratch=slot + "-deleted",
+                               member_files=slot + "-members"), indent=2, sort_keys=True)
+        marks = sorted((text.index(mark), mark) for mark in lists)
+        chunks, at = [], 0
+        for position, mark in marks:
+            chunks.append(text[at:position].encode("utf-8"))
+            self._manifest_list_chunks(chunks, lists[mark], 1)
+            at = position + len(mark)
+        chunks.append((text[at:] + "\n").encode("utf-8"))
+        self._publish_manifest(chunks)
         return record
+
+    def _publish_manifest(self, chunks):
+        writer = self.__dict__.get("_manifest_writer")
+        if writer is None:
+            writer = self._manifest_writer = {"condition": threading.Condition(), "requested": 0, "written": 0,
+                                              "flush": 0, "snapshot": None, "thread": None, "failure": None}
+        with writer["condition"]:
+            writer["requested"] += 1
+            writer["snapshot"] = (writer["requested"], chunks)
+            writer["latest"] = chunks
+            if writer["thread"] is None:
+                # Not a daemon: an interpreter that exits waits for the last snapshot.
+                writer["thread"] = threading.Thread(target=self._manifest_writer_run, args=(writer,),
+                                                    name="gpuwm-ensemble-manifest", daemon=False)
+                writer["thread"].start()
+            writer["condition"].notify_all()
+            first = writer["written"] == 0
+        if first:
+            # A spool's first manifest is on disk when its constructor returns,
+            # as before (a second spool on this output refuses it).
+            self.flush_manifest()
+
+    def _manifest_writer_run(self, writer):
+        condition = writer["condition"]
+        while True:
+            with condition:
+                if writer["snapshot"] is None:
+                    writer["thread"] = None
+                    condition.notify_all()
+                    return
+                number, chunks = writer["snapshot"]
+                writer["snapshot"] = None
+            try:
+                if os.linesep != "\n":
+                    # The line ends write_text gives on this platform.
+                    chunks = [chunk.replace(b"\n", os.linesep.encode("ascii")) for chunk in chunks]
+                temporary = self.manifest_path.with_suffix(".json.pending")
+                with open(temporary, "wb") as stream:
+                    descriptor = stream.fileno()
+                    for start in range(0, len(chunks), 512):
+                        batch = chunks[start:start + 512]
+                        done = os.writev(descriptor, batch) if hasattr(os, "writev") else 0
+                        rest = memoryview(b"".join(batch))[done:]
+                        while rest:
+                            rest = rest[os.write(descriptor, rest):]
+                temporary.replace(self.manifest_path)
+            except BaseException as error:
+                with condition:
+                    writer["failure"], writer["snapshot"], writer["thread"] = error, None, None
+                    condition.notify_all()
+                return
+            with condition:
+                writer["written"] = number
+                condition.notify_all()
+                deadline = time.monotonic() + self._MANIFEST_WRITE_INTERVAL
+                while writer["flush"] <= writer["written"] and time.monotonic() < deadline:
+                    condition.wait(max(0.0, deadline - time.monotonic()))
+
+    def manifest_snapshot(self):
+        """The newest manifest snapshot (the bytes the file will hold, with newline line ends), or None if none was taken."""
+        with self._lock:
+            writer = self.__dict__.get("_manifest_writer")
+            if writer is not None and writer["failure"] is not None:
+                raise writer["failure"]
+            return None if writer is None else writer.get("latest")
+
+    def flush_manifest(self):
+        """Wait until the newest manifest snapshot is the file on disk; a failed write raises here."""
+        writer = self.__dict__.get("_manifest_writer")
+        if writer is None:
+            return
+        with writer["condition"]:
+            target = writer["requested"]
+            writer["flush"] = max(writer["flush"], target)
+            writer["condition"].notify_all()
+            while writer["written"] < target and writer["failure"] is None:
+                writer["condition"].wait()
+            if writer["failure"] is not None:
+                raise writer["failure"]
 
     def add_member_file(self, path, *, member_id, domain=None, identity=None):
         """Register an explicitly retained ordinary member history."""
@@ -498,6 +673,12 @@ class NativeDiagnosticSpool:
                 variable.units = request.units
                 variable[:] = fields[request.field] if host else xp.asnumpy(fields[request.field])
         pending.replace(path)
+        if self.member_pool is not None:
+            from gpuwm.ensemble.pool import write_member_frames
+            write_member_frames(self.member_pool, {name: (array if host else xp.asnumpy(array))
+                                                   for name, array in fields.items()},
+                                member_ids=ids, valid_time=valid, requests=self.requests,
+                                latitude=self.latitude, longitude=self.longitude, domain=self.domain)
         frame["packs"].append({"path": path, "member_ids": ids,
             "sha256": _sha(path), "bytes": path.stat().st_size})
         frame["members_received"] = sorted(frame["members_received"] + list(ids))
@@ -584,6 +765,29 @@ class NativeDiagnosticSpool:
             self._manifest()
             return record
 
+    def settle_without_replay(self, valid_time, *, reason):
+        """Settle a complete roster's hour with no aggregate: no product worker, reduction or renderer.
+
+        The hour is complete (every member committed it) and publishes nothing of its own; its packs are retired
+        as a replay retires them.  Used only when no map is asked and a member pool keeps the fields
+        (HeadlineDiagnosticCollector._schedule_product).
+        """
+        with self._lock:
+            valid = str(valid_time)
+            frame = self.frames[valid]
+            if frame["status"] != "pending" or frame["members_received"] != sorted(self.member_order):
+                raise ValueError("probability frame requires exactly the complete requested member roster")
+            frame.update(status="complete", products=[], maps=[], reason=str(reason))
+            self._manifest()
+            for pack in frame["packs"]:
+                path = pack["path"]
+                if path.is_file():
+                    size = path.stat().st_size
+                    path.unlink()
+                    self.deleted.append({"path": self._relative(path), "bytes": size})
+            self._manifest()
+            return {k: v for k, v in frame.items() if k != "packs"}
+
     def retire_pending_frame(self, valid_time, *, reason, status="incomplete"):
         """Finish roster accounting without publishing a partial probability."""
         if status not in ("incomplete", "unavailable"):
@@ -663,7 +867,8 @@ class NativeDiagnosticSpool:
         neighbourhood = tuple(r for r in requests if r.nmep_km or r.lpmm_km is not None)
         render_products = tuple(render_products) + tuple(kind for kind, asked in (
             ("nmep", any(r.nmep_km for r in neighbourhood)),
-            ("lpmm", any(r.lpmm_km is not None for r in neighbourhood))) if asked and kind not in render_products)
+            ("lpmm", any(r.lpmm_km is not None for r in neighbourhood))) if asked and kind not in render_products
+            and render_products)  # none asked (GPUWM_ENSEMBLE_MAPS=none) stays none
         if self.gpu_replay:
             outputs = self._gpu_reference_replay(frame, requests, plan,
                 available_bytes=available_bytes, array_module=xp)
@@ -704,6 +909,13 @@ class NativeDiagnosticSpool:
                               ensemble_member_metadata=json.dumps(self.member_metadata, sort_keys=True))
         if self.events:
             event_attrs["ensemble_events"] = json.dumps(self.events, sort_keys=True)
+        # getattr: a spool the isolated product worker rebuilds attribute by attribute (product_worker.py) carries it
+        # only when the parent's request names it. THE BREAKAGE THIS PREVENTS (12 Dec 2026): every
+        # member forecast's in-forecast product consumer raised "'NativeDiagnosticSpool' object has no
+        # attribute 'totals_since'" here and the ensemble failed.
+        totals_since = getattr(self, "totals_since", None)
+        if totals_since is not None:
+            event_attrs["totals_since"] = totals_since
         write_product_frame(pending, public, valid_time=valid, latitude=self.latitude, longitude=self.longitude,
                             global_attrs=event_attrs or None)
         pending.replace(path)
@@ -717,9 +929,10 @@ class NativeDiagnosticSpool:
                                 latitude=self.latitude, longitude=self.longitude, global_attrs=event_attrs or None)
         write_seconds = time.perf_counter() - started
         started = time.perf_counter()
+        # No product kind asked (GPUWM_ENSEMBLE_MAPS=none, production.py): the aggregate frame is written, no map drawn.
         maps, transcript = rustwx.run_ensemble_product_renderer(self.renderer, render_source or path,
             out_dir=self.root / "maps", fields=tuple(r.field for r in requests),
-            domain=self.domain, products=render_products, source_label=self.source_label)
+            domain=self.domain, products=render_products, source_label=self.source_label) if render_products else ([], "")
         frame.update(status="complete", products=[self._relative(path)], maps=[self._relative(p) for p in maps],
             reduction_seconds=reduction_seconds, write_seconds=write_seconds,
             render_seconds=time.perf_counter() - started, renderer_transcript=transcript,
@@ -779,6 +992,9 @@ class NativeDiagnosticSpool:
                 "render_products": list(render_products)}
             if getattr(self, "source_label", None) is not None:
                 request["source_label"] = self.source_label
+            if getattr(self, "totals_since", None) is not None:
+                # The isolated worker titles the totals with their period as the parent would.
+                request["totals_since"] = self.totals_since
             request_path.write_text(json.dumps(request, sort_keys=True) + "\n", encoding="utf-8")
             environment = dict(os.environ, CUDA_VISIBLE_DEVICES="", GPUWM_NO_LOCAL_GPU="1")
             consumer.run_owned([sys.executable, "-m", "gpuwm.ensemble.product_worker",
@@ -1019,7 +1235,8 @@ class HeadlineDiagnosticCollector:
                  tile_rows=32, render_products=("mean", "spread", "min", "max", "prob", "paintball", "postage", "pmm", "spaghetti"),
                  events=None, array_module=None, member_order=None, member_metadata=(),
                  retain_member_diagnostics=False, defer_replay=False, gpu_replay=False, resume=False,
-                 columns_end_time=None, masked_rain_counters=False, source_label=None):
+                 member_pool=None,
+                 columns_end_time=None, masked_rain_counters=False, source_label=None, experimental=False):
         if array_module is None:
             import cupy as array_module
         self.xp, self.root, self.members = array_module, Path(root), index(members)
@@ -1041,14 +1258,16 @@ class HeadlineDiagnosticCollector:
             self.member_archive = MemberDiagnosticArchive(self.root,
                 member_order=self.member_order, member_metadata=self.member_metadata, start_time=start_time,
                 **({"resume": True} if resume else {}))
+        # experimental: the winter types (EXPERIMENTAL_THRESHOLDS) beside the default set (the `experimental` products
+        # keyword); a request naming one in its thresholds asks for that one.
         self.requests = tuple(requests) if requests is not None else default_product_requests(
-            DEFAULT_THRESHOLDS, thresholds=thresholds, comparison=comparison)[0]
+            PRODUCT_THRESHOLDS, thresholds=thresholds, comparison=comparison, experimental=experimental)[0]
         self.events = {str(name): tuple(conditions) for name, conditions in (events or {}).items()}
         for name, conditions in self.events.items():
             if not conditions or any(not isinstance(c, ThresholdCondition) for c in conditions):
                 raise ValueError(f"{name} compound event needs ThresholdCondition terms")
             for condition in conditions:
-                if condition.field not in DEFAULT_THRESHOLDS or condition.units != DEFAULT_THRESHOLDS[condition.field][0]:
+                if condition.field not in PRODUCT_THRESHOLDS or condition.units != PRODUCT_THRESHOLDS[condition.field][0]:
                     raise ValueError("compound conditions must use declared headline fields and their stored units")
             if name not in {r.field for r in self.requests}:
                 self.requests += (FieldProducts(name, "1", (0.5,), paintball=True, postage_stamp=True),)
@@ -1059,6 +1278,8 @@ class HeadlineDiagnosticCollector:
         self.spools, self.workspaces, self.rain_history, self.cohorts = {}, {}, {}, {}
         from gpuwm.ensemble.ice_accretion import SavedFrameIce
         self.ice = SavedFrameIce(self.xp)
+        from gpuwm.ensemble.precip_type import SavedFramePrecipType
+        self.ptype = SavedFramePrecipType(self.xp)
         self.rain_initial_ticks = {}
         self.rain_relocations = []
         self.masked_rain_counters = bool(masked_rain_counters)
@@ -1078,13 +1299,17 @@ class HeadlineDiagnosticCollector:
         self.product_consumer = DiagnosticProductConsumer(self.xp, gpu_replay=self.gpu_replay)
         self.history_ledger = EnsembleHistoryLedger(self.root, member_order=self.member_order, resume=resume)
         self.defer_replay = bool(defer_replay)
+        self.member_pool = None if member_pool is None else Path(member_pool)
         #: Each member's any-point column store (rw-store v2), written as its frames land
         #: (:class:`gpuwm.live_columns.MemberColumns`); armed on the first member frame, off with GPUWM_COLUMNS=off.
         self.member_columns = None
         self._columns_end_time = columns_end_time
 
-    def _member_column_frame(self, *, state, streamed, fields, metadata, valid_time, domain, member_id):
-        """Queue this member frame for its column store when it is due. Never raises into the member."""
+    def _member_column_frame(self, *, state, streamed, fields, metadata, valid_time, domain, member_id, totals=None):
+        """Queue this member frame for its column store when it is due. Never raises into the member.
+
+        ``totals``: the winter collectors' running totals at this frame, by the column frame's name
+        (:data:`gpuwm.live_columns.WINTER_TOTALS`), which ``rw_soundings`` stores as they are."""
         if self.xp is np:      # the host-only planning facade carries no model state
             return
         try:
@@ -1097,7 +1322,8 @@ class HeadlineDiagnosticCollector:
             if self.member_columns:
                 self.member_columns.submit(member=f"member-{index(member_id):04d}", domain=domain,
                     valid_time=valid_time, state=None if streamed is not None else state,
-                    streamed_fields=fields if streamed is not None else None, metadata=metadata)
+                    streamed_fields=fields if streamed is not None else None, metadata=metadata,
+                    extra=totals or None)
         except Exception as error:  # noqa: BLE001 - a store never stops a member
             print(f"member columns: frame not queued: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
 
@@ -1107,22 +1333,64 @@ class HeadlineDiagnosticCollector:
             self._member_columns_summary = columns.stop()
         return getattr(self, "_member_columns_summary", None)
 
-    def save_resume(self, *, timeout=60):
-        with self._lock:
-            # Member callbacks cannot enqueue another frame while the existing
-            # product owner drains. The consumer stays open for later hours.
-            self.product_consumer.wait_idle(timeout=timeout)
+    def save_resume(self, *, timeout=60, defer_manifests=False):
+        with self.checkpoint_hold():
+            # The hold takes the collector lock and every spool lock, so no
+            # member submits and no product-worker commit lands (it takes its
+            # spool's lock) while the state is saved: one moment, without
+            # waiting for the product consumer. A frame being drawn is saved as
+            # a complete roster still pending, its packs sealed with it, and a
+            # resumed run schedules it again (collector_resume.restore), as it
+            # does any complete roster a stop left undrawn. In-process GPU
+            # replay (gpu_replay) updates its frame and retires its packs
+            # outside the spool lock, so on that path the hold is the
+            # collector lock alone and the save drains first, as before.
+            # THE BREAKAGE THIS PREVENTS (10-member 3 -> 1 km 48 h ensemble,
+            # 2026-11-17/18, replayed at its full shape): the drain waited
+            # inside the hold, all members stopped, for frames that took about
+            # 6 s each to draw; once members step faster than one consumer
+            # draws, it waits out its bound at every checkpoint and the
+            # checkpoint is deferred.
+            if self.gpu_replay:
+                self.product_consumer.wait_idle(timeout=timeout)
+            else:
+                self.product_consumer.check()
+            # The roster seals each domain manifest as it is at this moment:
+            # the file on disk once flushed, or (defer_manifests, for a seal
+            # that writes its sealed copy itself after the hold) the newest
+            # snapshot's bytes, handed over in sealed_manifests.
+            self.sealed_manifests = {}
+            for spool in self.spools.values():
+                chunks = spool.manifest_snapshot() if defer_manifests else None
+                if chunks is None:
+                    spool.flush_manifest()
+                else:
+                    name = spool.manifest_path.resolve().relative_to(self.root.resolve()).as_posix()
+                    self.sealed_manifests[name] = chunks
             from gpuwm.ensemble.collector_resume import save
             return save(self)
 
     def checkpoint_hold(self):
-        """Hold member submissions and pack retirement while a roster seals.
+        """Hold member submissions, frame commits and pack retirement while a roster seals.
 
-        Every submit, frame completion and product scheduling takes this
-        lock, so checkpointed members can run on several cards: no other
-        card retires a pack between save_resume and the roster hash.
+        Every submit, frame completion and product scheduling takes the
+        collector lock, and the product worker's commit takes its spool's
+        lock, so checkpointed members can run on several cards: no other card,
+        and no frame being drawn, retires a pack between save_resume and the
+        roster's copies. With gpu_replay the frame is drawn and committed in
+        this process, taking its spool's lock, while the save drains it: the
+        hold is the collector lock alone there.
         """
-        return self._lock
+        from contextlib import ExitStack
+        hold = ExitStack()
+        hold.enter_context(self._lock)
+        try:
+            for spool in () if self.gpu_replay else tuple(self.spools.values()):
+                hold.enter_context(spool._lock)
+        except BaseException:
+            hold.close()
+            raise
+        return hold
 
     def restore_resume(self):
         with self._lock:
@@ -1130,6 +1398,17 @@ class HeadlineDiagnosticCollector:
             return restore(self)
 
     def _schedule_product(self, spool, valid, *, device=0):
+        if not self.render_products and self.member_pool is not None:
+            # No ensemble map is asked (--products none or GPUWM_ENSEMBLE_MAPS=none: production.ensemble_maps_off)
+            # and the member pool already holds every member's fields for this hour (written as each member
+            # submitted): the hour is settled here, with no product worker, no Rust reduction and no renderer.
+            # The pooled collector (gpuwm ensemble-products --members) reduces and draws the ensemble from the
+            # pools. THE BREAKAGE THIS PREVENTS (pooled ensemble members, 12 Dec 2026): each `gpuwm run --member-pool
+            # --products none` started a product worker every hour and drew 500 or more ensemble maps of its one
+            # member (about 1 min 49 s of CPU and an 8 s tail per job), which its runner then deleted.
+            spool.settle_without_replay(valid,
+                reason="no ensemble map asked; the member pool keeps every member's fields for the pooled collector")
+            return
         budget = self._budget() if self.gpu_replay else 0
         self.product_consumer.submit((spool.domain, valid), device=device,
             replay=(lambda: spool.finish(valid, available_bytes=budget,
@@ -1334,6 +1613,10 @@ class HeadlineDiagnosticCollector:
         specs = list(plan.arrays)
         from gpuwm.ensemble.ice_accretion import memory_plan as ice_memory_plan
         specs.extend(ice_memory_plan(shape).arrays)
+        from gpuwm.ensemble.precip_type import FIELDS as PTYPE_FIELDS, memory_plan as ptype_memory_plan
+        if any(request.field in PTYPE_FIELDS for request in self.requests):
+            # The experimental winter types' buffers, only when one is asked (EXPERIMENTAL_THRESHOLDS).
+            specs.extend(ptype_memory_plan(shape).arrays)
         for name, conditions in self.events.items():
             event_plan = compound_memory_plan(shape, conditions)
             for spec in event_plan.arrays:
@@ -1343,6 +1626,7 @@ class HeadlineDiagnosticCollector:
     def receipt(self):
         """Domain manifests and explicit product coverage for the run manifest."""
         from gpuwm.ensemble.ice_accretion import CONTRACT as ICE_CONTRACT
+        from gpuwm.ensemble.precip_type import CONTRACT as PTYPE_CONTRACT
         with self._lock:
             domains = []
             pending = []
@@ -1386,6 +1670,9 @@ class HeadlineDiagnosticCollector:
                     for history in self.ice.history.values() for name, array in history.items() if name != "tick"),
                 "ice_diagnostic_buffers": [{"device": key[0], "shape": key[1],
                     "required_bytes": storage.plan.required_bytes(1)} for key, storage in self.ice.workspaces.items()],
+                "precip_type_sampling": {**PTYPE_CONTRACT, "nbm_ratio_frames": self.ptype.nbm_frames},
+                "precip_type_history_host_bytes": sum(int(array.nbytes)
+                    for history in self.ptype.history.values() for name, array in history.items() if name != "tick"),
                 "rain_initial_ticks": [{"grid_id": key[0], "episode": key[1], "member_id": key[2],
                     "geometry": key[3], "ticks_us": tick} for key, tick in self.rain_initial_ticks.items()],
                 "compound_event_buffers": [{"device": key[0], "shape": key[1], "event": key[2],
@@ -1411,6 +1698,8 @@ class HeadlineDiagnosticCollector:
         failure raises as itself here.
         """
         self.product_consumer.wait_idle(timeout=None)
+        for spool in tuple(self.spools.values()):
+            spool.flush_manifest()
         if self.cyclone_request is not None and set(self.cyclone_captures) != set(self.member_order):
             raise RuntimeError("every-step cyclone swaths are missing member captures")
         missing = self.receipt()["pending_rosters"]
@@ -1487,6 +1776,7 @@ class HeadlineDiagnosticCollector:
                             status="unavailable" if geometry_mismatch else "incomplete")
             for spool in self.spools.values():
                 spool.retire_private_coordinates()
+                spool.flush_manifest()
             return self.receipt()
 
     def history_committed(self, proof, *, member_id, grid_id, episode=0, valid_time):
@@ -1603,15 +1893,14 @@ class HeadlineDiagnosticCollector:
         tick = self._tick(valid_time)
         if (rain_key, tick) in self._resume_output_ticks:
             return None
-        self._member_column_frame(state=state, streamed=streamed, fields=fields, metadata=metadata,
-            valid_time=valid_time, domain=domain, member_id=member_id)
         if key not in self.spools:
             self.spools[key] = NativeDiagnosticSpool(self.root, members=self.members,
                 requests=self.requests, latitude=latitude, longitude=longitude,
                 renderer=self.renderer, domain=domain, keep_member_files=self.keep_member_files,
                 member_order=self.member_order, member_metadata=self.member_metadata,
                 export_coordinates=self.defer_replay,
-                gpu_replay=self.gpu_replay, source_label=self.source_label,
+                **({"member_pool": self.member_pool / domain} if getattr(self, "member_pool", None) is not None else {}),
+                gpu_replay=self.gpu_replay, source_label=self.source_label, totals_since=self.start_time,
                 tile_rows=self.tile_rows, events={name: [{"field": c.field, "units": c.units,
                     "threshold": c.threshold, "comparison": c.comparison} for c in conditions]
                     for name, conditions in self.events.items()})
@@ -1709,6 +1998,43 @@ class HeadlineDiagnosticCollector:
             diagnosed.update(self.ice.submit(rain_key, tick, fields, get("cumulative")))
         else:
             self.ice.invalidate(rain_key)
+        from gpuwm.ensemble.precip_type import FIELDS as PTYPE_FIELDS, nbm_ratio_plane
+        # Without the snow counter (SNOWNC) nothing is typed: no column volume, NBM plane or kernel is touched, and the
+        # fields stay unavailable as before.
+        if has_rain and "SNOWNC" in fields and any(request.field in PTYPE_FIELDS for request in self.requests):
+            ratio = (nbm_ratio_plane(latitude, longitude, valid_time)
+                     if any(request.field == "snow_nbm_total" for request in self.requests) else None)
+            ptype_fields = fields
+            if streamed is None and "T" not in fields and all(getattr(state, name, None) is not None
+                                                              for name in ("total_theta", "p", "php", "phb")):
+                # A resident member's column, the frame's T/P/PH/PHB (io/wrfout.py _device_state_frame) from its own
+                # state for the sleet test and Kuchera; P is the full pressure, so PB is a zero per level.
+                ptype_fields = {**fields, "T": state.total_theta() - np.float32(300.0), "P": state.p,
+                                "PB": xp.zeros(state.p.shape[0], dtype=np.float32), "PH": state.php, "PHB": state.phb}
+            if "HGT" not in ptype_fields and getattr(state, "ht", None) is not None:
+                # The terrain wrf-core's height above ground is taken from, so the sleet test's 3 km is the single run's.
+                ptype_fields = {**ptype_fields, "HGT": state.ht}
+            if streamed is None:
+                # The land model's snowfall and snow depth, as the history frame takes them (io/history_layout.py:
+                # physics.fields, RUC's snowfallac and every land model's snowh).
+                land = getattr(getattr(state, "physics", None), "fields", {}) or {}
+                extra = {name.upper(): land[name] for name in ("snowfallac", "snowh")
+                         if name.upper() not in fields and name in land}
+                if extra:
+                    ptype_fields = {**ptype_fields, **extra}
+            diagnosed.update(self.ptype.submit(rain_key, tick, ptype_fields, get("cumulative"), ratio=ratio))
+        else:
+            self.ptype.invalidate(rain_key)
+        # The member's column store, with the maps' own amounts by type since the start (MEMBER_COLUMN_TOTALS), so the
+        # point text's rain, freezing rain, sleet, snow and Kuchera are this member's maps at the point. Only where the
+        # typed split ran (the member writes SNOWNC): the four types are carried together or not at all, and a member
+        # without the snow counter writes the column frame it wrote before.
+        typed = "snow_liquid_total" in diagnosed
+        from gpuwm.live_columns import WINTER_TOTALS as MEMBER_COLUMN_TOTALS
+        self._member_column_frame(state=state, streamed=streamed, fields=fields, metadata=metadata,
+            valid_time=valid_time, domain=domain, member_id=member_id,
+            totals={MEMBER_COLUMN_TOTALS[name]: diagnosed[name] for name in MEMBER_COLUMN_TOTALS
+                    if typed and name in diagnosed})
         if self.member_archive is not None:
             archive_fields = {name: resident[name] for name in ("T2", "U10", "V10") if name in resident}
             if "rain_total" in diagnosed:

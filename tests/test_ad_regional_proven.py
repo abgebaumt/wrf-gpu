@@ -1,4 +1,4 @@
-"""The regional adjoint names the card architectures its kernels were proven on, and refuses the others.
+"""The regional adjoint names the card architectures its kernels were proven on, and warns on the others.
 
 Breakage this prevents: the same derivative kernel source has been right on one
 card architecture and wrong on another (a restrict-qualified in-out view read
@@ -6,7 +6,7 @@ stale words on an RTX 4090, sm_89, and right ones on sm_120).  A derivative
 kernel changed after its card gates ran, or a card those gates never ran on,
 would ship a gradient no check backs.  PROVEN.json records the architectures
 and every kernel file's sha256 as it was proven; this fails when a file moved
-since, and the doors refuse an unlisted architecture by name.
+since, and the doors name an unlisted architecture.
 """
 import argparse
 import json
@@ -107,19 +107,18 @@ def test_a_family_missing_from_the_record_is_measured_on_nothing(monkeypatch, ca
 
 def test_attach_does_not_refuse_an_unmeasured_architecture(monkeypatch, capsys):
     from gpuwm.ad import kernels
-    from gpuwm.ad.regional import proven, session
+    from gpuwm.ad.regional import session
     monkeypatch.setattr(kernels, "card_arch", lambda: "sm_75")
-    kernels._UNMEASURED_NOTED.clear()
-    seen = []
-    monkeypatch.setattr(proven, "require", lambda fams, **kw: seen.append(list(fams)) or "sm_75")
+    monkeypatch.setattr(kernels, "_UNMEASURED_NOTED", set())
     monkeypatch.setitem(session._SESSION, "recorder", None)
-    try:
+    # Exercise the real family and architecture checks. Stop at the next
+    # precondition so the CPU test never needs to install device handlers.
+    monkeypatch.setattr(session, "_loaders_untouched", lambda: False)
+    with pytest.raises(RuntimeError, match="must run before the first model step"):
         session.attach()
-    except kernels.UnprovenArchitecture:  # pragma: no cover - the gate this test retires
-        pytest.fail("attach refused an unmeasured architecture")
-    except Exception:
-        pass  # past the architecture: what a CPU host cannot do is not this gate
-    assert seen and "les" not in seen[0]
+    notes = capsys.readouterr().err
+    assert "card architecture sm_75 is not among the measured ones" in notes
+    assert "regional adjoint's les derivative kernels" not in notes
 
 
 @pytest.mark.parametrize("door", ["adjoint-test", "sensitivity"])

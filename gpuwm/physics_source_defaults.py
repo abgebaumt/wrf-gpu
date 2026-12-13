@@ -243,16 +243,18 @@ def gsd41_admitted(settings) -> bool:
     ``[shared]``); a missing key reads its RunConfig default.  The answer
     is no unless the domain runs the MYNN boundary layer
     (``bl_pbl_physics = 5``, the only reader of the key), and no wherever
-    :func:`gpuwm.config.validate_run_config` refuses the generation, each
-    for the breakage that refusal names: ``spp_pbl = 1`` (the stochastic kernels are specialised
-    from the v4.6.1 source) and an active ``bl_mynn_mixscalars = 1`` (the
-    scalar plume transport carries the v4.6.1 cloud).  Filling the generation there
-    would make the domain refuse its own load, so it keeps the v4.6.1 MYNN
-    it ran before.  tests/test_mynn_generation_door.py binds this rule to
+    :func:`gpuwm.config.validate_run_config` refuses the generation.
+    The stochastic kernels require the WRF source. The fork also lacks
+    the full and partial number mixing solves. A key that mixes no
+    species on this microphysics scheme remains a no-op. The loader
+    leaves the generation unset when filling it would prevent the run.
+    tests/test_mynn_generation_door.py binds this rule to
     the validator.
     """
     from types import SimpleNamespace
-    from gpuwm.config import RunConfig, mynn_mixscalars_active
+    from gpuwm.config import (
+        MYNN_QN_MIX_KEYS, RunConfig, mynn_mixscalars_active,
+        mynn_mixscalars_unported_species)
 
     def value(name):
         found = settings.get(name)
@@ -260,9 +262,12 @@ def gsd41_admitted(settings) -> bool:
 
     if int(value("bl_pbl_physics")) != 5 or int(value("spp_pbl")) == 1:
         return False
-    if mynn_mixscalars_active(SimpleNamespace(
-            **{name: value(name) for name in (
-                "bl_mynn_mixscalars", "bl_pbl_physics", "mp_physics")})):
+    # Judge the proposed generation. A partial number solve can promote
+    # the default to WRF 4.7.1, but GSD cannot supply that solve.
+    proposed = SimpleNamespace(
+        bl_mynn_version="gsd_41", bl_pbl_physics=5, mp_physics=value("mp_physics"),
+        **{name: value(name) for name in MYNN_QN_MIX_KEYS})
+    if mynn_mixscalars_active(proposed) or mynn_mixscalars_unported_species(proposed):
         return False
     # Radiation no longer decides it: every radiation coupling merges the
     # fork's in-cloud QC_BL (U-E4 retired the legacy-RRTMG-only refusal in

@@ -1010,7 +1010,7 @@ fn run_derived_batch_from_loaded_bundles_with_precomputed(
                     let lane_projection = grid_projection.clone();
                     let worker_fetch_keys = input_fetch_keys.clone();
                     let recipes = &derived_output_recipes;
-                    handles.push(scope.spawn(move || {
+                    handles.push(rustwx_render::threads::spawn_scoped(scope, move || {
                         let mut rendered = Vec::new();
                         loop {
                             let index = next_index.fetch_add(1, Ordering::Relaxed);

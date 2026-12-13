@@ -150,8 +150,8 @@ DEFAULT_SOURCE_LABEL = "WOOF"
 #: launches filed at once, as tests/test_render_georef_record.py races
 #: them) crashed the interpreter with an access violation inside a
 #: header read about one run in thirteen.  Every history read here holds
-#: this lock for its whole open.
-_NETCDF_LOCK = threading.RLock()
+#: the PROCESS lock for its whole open (a lock of its own excluded nobody else).
+from gpuwm.io.netcdf_serialization import NETCDF4_IO_LOCK as _NETCDF_LOCK  # noqa: E402
 
 
 @contextlib.contextmanager
@@ -682,21 +682,22 @@ def parse_products_rust(spec: str) -> str:
     the render door answers per term.
     """
 
-    from gpuwm.rustwx import (MESH_PREFIXES, SECTION_PREFIX,
+    from gpuwm.rustwx import (EXPERIMENTAL_KEYWORD, MESH_PREFIXES, SECTION_PREFIX,
                               VARIABLES_KEYWORD, product_spec_terms)
 
     slugs: list[str] = []
     for token in product_spec_terms(spec):
         slug = RUST_PRODUCT_ALIASES.get(token, token)
-        if slug.lower() == "all":
-            slug = "all"
+        if slug.lower() in ("all", EXPERIMENTAL_KEYWORD):
+            slug = slug.lower()
         if slug not in slugs:
             slugs.append(slug)
     if not slugs:
         raise ValueError("no products requested")
     if "all" in slugs:
+        # `experimental` is kept beside `all`: all leaves the experimental rows out, and the keyword adds them.
         slugs = [slug for slug in slugs
-                 if slug == "all" or slug.startswith(SECTION_PREFIX)
+                 if slug in ("all", EXPERIMENTAL_KEYWORD) or slug.startswith(SECTION_PREFIX)
                  or slug.lower().startswith(MESH_PREFIXES)
                  or slug.lower() == VARIABLES_KEYWORD]
     return ",".join(slugs)
@@ -1398,6 +1399,10 @@ def render_series_rust(paths, *, products: str, timeidx: int | None,
                             exist_ok=True)
                 os.replace(render_layout.fs_path(png),
                            render_layout.fs_path(delivered))
+                thumb = png.with_name(png.name[:-len(".png")] + ".thumb.jpg")
+                if (png.name.endswith(".png")
+                        and os.path.isfile(render_layout.fs_path(thumb))):
+                    _carry_thumb(thumb, delivered)
                 selected.append(delivered)
                 drawn_at[delivered] = png
             written = selected
@@ -1432,7 +1437,7 @@ def _another_place(mine, theirs) -> bool:
     changes, while its ground moves with the parent.  Keyed on the
     recorded place alone, its frames on either side of a parent's move
     were two unrelated series, and its 1 h rain was drawn at no hour in
-    which the parent moved (run_c12e1e07306546b4: 10 of 12 hours).
+    which the parent moved (the recorded run: 10 of 12 hours).
     """
 
     return mine[:3] == theirs[:3] and (mine[3] != theirs[3]
@@ -2123,6 +2128,45 @@ def _rebrand_engine_output(png: Path) -> Path:
 def _place_engine_output(png: Path, outdir: Path, domain: str,
                          layout: str, *,
                          episode: int | None = None) -> Path:
+    """File one engine-written picture (:func:`_place_engine_map`) and the
+    renderer's thumbnail of it, if it drew one, beside it.
+
+    rustwx-render's experimental ``RUSTWX_THUMBS`` writes
+    ``<name>.thumb.jpg`` beside each PNG it draws; the thumbnail goes
+    wherever the picture goes, under the picture's delivered name, so the
+    worker finds it beside the map.  No thumbnail (the default): exactly
+    the picture's own placement.  A thumbnail that cannot follow is said
+    on stderr and left where it was drawn; the picture is never affected.
+    """
+
+    png = Path(png)
+    thumb = (png.with_name(png.name[:-len(".png")] + ".thumb.jpg")
+             if png.name.endswith(".png") else None)
+    placed = _place_engine_map(png, outdir, domain, layout, episode=episode)
+    if (thumb is not None and Path(placed).name.endswith(".png")
+            and os.path.isfile(render_layout.fs_path(thumb))):
+        _carry_thumb(thumb, Path(placed))
+    return placed
+
+
+def _carry_thumb(thumb: Path, placed: Path) -> None:
+    """Move a picture's thumbnail beside the picture's placed path."""
+
+    target = placed.with_name(placed.name[:-len(".png")] + ".thumb.jpg")
+    if target == thumb:
+        return
+    try:
+        spelled = render_layout.fs_path(target)
+        Path(spelled).parent.mkdir(parents=True, exist_ok=True)
+        os.replace(render_layout.fs_path(thumb), spelled)
+    except OSError as error:
+        print(f"render: warning: thumbnail left where it was drawn "
+              f"({error}): {thumb}", file=sys.stderr)
+
+
+def _place_engine_map(png: Path, outdir: Path, domain: str,
+                      layout: str, *,
+                      episode: int | None = None) -> Path:
     """Rebrand one engine-written PNG and file it under the layout.
 
     The rust engine writes every picture straight into ``--out-dir``
@@ -4128,7 +4172,11 @@ def register_cli(subparsers) -> None:
              + ", ".join(f"{name}={slug}" for name, slug
                          in RUST_PRODUCT_ALIASES.items())
              + ", raw catalog slugs (sbcape, srh_0_1km, ...) also "
-             "work and 'all' renders its full catalog")
+             "work and 'all' renders its full catalog; 'experimental' "
+             "(EXPERIMENTAL, opt-in: 'all,experimental') adds 3.0.15's "
+             "new winter maps (snow, sleet, freezing rain and rain since the "
+             "start, 24 h snowfalls, NBM-ratio snowfall), which 'all' "
+             "leaves out; each is also drawn when named")
     parser.add_argument(
         "--timeidx", default="all", metavar="N|all",
         help="frame index within each file (within each timeline with --series), or 'all' (default)")

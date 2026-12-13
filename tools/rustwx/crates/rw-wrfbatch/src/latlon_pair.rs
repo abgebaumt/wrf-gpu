@@ -1001,7 +1001,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     }
     let start = Instant::now();
     let opt = options(args)?;
-    let pool = rayon::ThreadPoolBuilder::new()
+    let pool = rustwx_render::threads::pool_builder()
         .num_threads(opt.threads)
         .build()
         .map_err(|e| e.to_string())?;

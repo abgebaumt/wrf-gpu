@@ -201,7 +201,7 @@ class Endpoint:
     transfer_rank: int = 0
     layouts: tuple = field(default=(), hash=False)
     #: An archive that takes a cycle some hours after it runs (its layout row's ``available_after_hours``): it does
-    #: not cover a younger cycle.  THE BREAKAGE THIS PREVENTS (WOOF production run_6452d3110cf0705f, 2026-10-26):
+    #: not cover a younger cycle.  THE BREAKAGE THIS PREVENTS (a recorded run, 2026-10-26):
     #: GFS 06Z asked for at 07:29Z, before it posted, ended on NCAR GDEX's 404, an archive about two days behind.
     available_after_hours: float | None = None
     key_rewrite: tuple[str, str] | None = None
@@ -1061,7 +1061,7 @@ def throttled(endpoint: Endpoint, error: BaseException) -> Throttle | None:
 
     The Rust backbone's answer has no body, so a row's ``codes`` cannot be
     read from it and its status alone counts.  The breakage this prevents
-    (WOOF 2026-10-29, run_19793057ff2979e3): every IFS 0.1-degree file
+    (WOOF 2026-10-29, the recorded run): every IFS 0.1-degree file
     moves through the backbone, so ECMWF's AWS mirror's 503 SlowDown was
     asked 5 times in 30 s and refused instead of being waited out on the
     host's own row.

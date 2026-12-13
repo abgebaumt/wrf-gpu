@@ -161,6 +161,14 @@ _PROVIDERS: dict[str, tuple[str, ...]] = {
     # tools/hf_inventory.py, a maintainer inventory instrument -- see
     # _OPTIONAL_BY_DESIGN.
     "requests": ("requests",),
+    # A soil-grids s3:// copy (gpuwm/static/highres_fetch.py) and NCCL for [devices] hosts
+    # (gpuwm/core/multihost.py) -- see _OPTIONAL_BY_DESIGN.
+    "boto3": ("boto3",),
+    "nvidia": ("nvidia-nccl-cu13", "nvidia-nccl-cu12"),
+    # NO distribution provides this: `compression` is the standard library
+    # from Python 3.14 (compression.zstd), absent before it -- see
+    # _OPTIONAL_BY_DESIGN.
+    "compression": (),
 }
 
 #: Modules this project deliberately never declares, because a *declared*
@@ -262,6 +270,22 @@ _EARTH2_INTERPRETER = (
 )
 
 _OPTIONAL_BY_DESIGN: dict[str, str] = {
+    "compression": (
+        "gpuwm/parent_strip.py imports compression.zstd, the standard library from Python 3.14, inside a "
+        "try/ImportError: on 3.14 a parent strip is written zstd, before it the built-in deflate codec is "
+        "used, and reading a zstd strip without it refuses by naming Python 3.14. No distribution supplies "
+        "it, so there is nothing to declare; on 3.14 the scan counts it as the standard library."
+    ),
+    "boto3": (
+        "gpuwm/static/highres_fetch.py imports it only when the soil-grids copy variable names an s3:// "
+        "copy, to read it with this machine's own AWS credentials, and says so by name when it is absent; "
+        "the public sources are read over HTTPS and a bare run never imports it."
+    ),
+    "nvidia": (
+        "gpuwm/core/multihost.py looks for libnccl.so.2 in the nvidia.nccl wheel only for [devices] hosts "
+        "(experimental, 3.0.15), after GPUWM_NCCL_LIBRARY; NCCL is loaded at run time and not shipped "
+        "(docs/public/MULTIGPU.md names both wheels), and a one-machine run never imports it."
+    ),
     "woof_tools_tc_tracker": (
         "gpuwm/runtime.py and gpuwm/prepared_single_domain_forecast.py import it "
         "only when WOOF_TC_TRACKER is set, as the site's storm-tracker hook on "

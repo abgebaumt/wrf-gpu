@@ -1130,6 +1130,10 @@ def test_native_source_keeps_explicit_geography_root(
     assert checked_roots == [geog.resolve()]
     assert "geography BLOCKER" not in capsys.readouterr().err
     checked_roots.clear()
+    # A dry run checks posting even for a named cycle. An unavailable
+    # upstream otherwise exits 75 before the geography assertion.
+    from gpuwm import fetch
+    monkeypatch.setattr(fetch, "_head_answer", lambda url: True)
     assert cli_main([*shlex.split(command)[1:], "--dry-run"]) == 0
     assert checked_roots == [geog.resolve()]
     preview = capsys.readouterr()

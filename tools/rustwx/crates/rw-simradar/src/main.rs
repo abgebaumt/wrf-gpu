@@ -56,7 +56,7 @@ fn read_scene(
 /// ring kept its radial velocity and the PPI drew a one-cell line along the
 /// domain's edges.
 ///
-/// THE BREAKAGE THIS PREVENTS (WOOF run_5d864756da757b75, 2026-10-29: 2.25 to
+/// THE BREAKAGE THIS PREVENTS (a recorded run, 2026-10-29: 2.25 to
 /// 0.75 km, 5-min quick look with "Simulated radar every N min"): the
 /// velocity PPIs of the quick-look volumes (KMQT 01:05Z and 01:10Z) showed a
 /// +/-20 m/s line down d02's west edge and along its south edge. A quick-look

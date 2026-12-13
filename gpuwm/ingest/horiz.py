@@ -2400,7 +2400,7 @@ class DailyMeanAirTemperature:
         takes its posted leads and an archived cycle takes the whole day,
         whatever the download cache held.  Breakage it prevents: a nested
         HRRR run started while its cycle posted held its start state until
-        f023 posted (WOOF run_f530d559497471b8, 2026-10-29), and every
+        f023 posted (a recorded run, 2026-10-29), and every
         single domain until f017 of an hourly cycle; and, counted from the
         fetch's own progress, an archived cycle averaged 1 of 3 leads from a
         cold cache and 3 of 3 from a warm one (lake temperatures up to

@@ -314,16 +314,16 @@ _GATES = cases.GateMapping()
 #: story the product leads with, and every documented example was CONUS
 #: with a positive latitude, so the failure was invisible until someone
 #: pointed the wizard at Sydney.
-_COORDINATE_FLAGS = frozenset({"--point", "--area"})
+_COORDINATE_FLAGS = frozenset({"--point", "--area", "--strip-point"})
 
 
-def _looks_like_coordinates(value: str) -> bool:
+def _looks_like_coordinates(value: str, *, max_fields: int = 4) -> bool:
     """A leading-minus token that is entirely comma-separated numbers."""
 
     if not value.startswith("-"):
         return False
     fields = value.split(",")
-    if not 1 <= len(fields) <= 4:
+    if not 1 <= len(fields) <= max_fields:
         return False
     try:
         for field in fields:
@@ -347,7 +347,7 @@ def _join_negative_coordinates(argv: list[str]) -> list[str]:
         token = argv[index]
         following = argv[index + 1] if index + 1 < len(argv) else None
         if (token in _COORDINATE_FLAGS and following is not None
-                and _looks_like_coordinates(following)):
+                and _looks_like_coordinates(following, max_fields=5 if token == "--strip-point" else 4)):
             joined.append(f"{token}={following}")
             index += 2
             continue
@@ -570,8 +570,14 @@ def _register_run_parser(sub):
                          description=_run_description())
     from gpuwm.output_formats import add_arguments
     add_arguments(run)
+    from gpuwm.cli_numbers import positive_float
+    run.add_argument("--card", help="target card for tiled execution, e.g. 16gb")
+    run.add_argument("--vram-gib", type=positive_float,
+                     help="card capacity in GiB for tiled execution")
     from gpuwm.ocean.settings import add_arguments as add_wave_arguments
     add_wave_arguments(run)
+    from gpuwm.parent_strip import add_strip_arguments
+    add_strip_arguments(run)
     run.add_argument("config", type=Path, metavar="CONFIG", nargs="?",
                      help=_CONFIG_HELP)
     run.add_argument("--wrfinput", type=Path, metavar="DIR",
@@ -592,7 +598,9 @@ def _register_run_parser(sub):
                           "`end`; each must be a restart_interval instant of the run. "
                           "Absent writes every scheduled checkpoint")
     run.add_argument("--products", dest="render_products", default=None,
-                     help="WRF inputs: comma-separated map products, or none")
+                     help="WRF inputs: comma-separated map products, or none; "
+                          "'experimental' (EXPERIMENTAL, opt-in, e.g. 'all,experimental') "
+                          "adds the new winter maps and the ensemble's winter types")
     from gpuwm.colour_scales import add_argument as add_scale_argument
     add_scale_argument(run)
     from gpuwm.verification_visuals import add_argument as add_verification_argument
@@ -610,6 +618,8 @@ def _register_run_parser(sub):
     run.add_argument("--rrtmg-variant", choices=("rrtmg_legacy", "rte-rrtmgp"), default=None,
                      help="WRF inputs: preserve legacy RRTMG by default; choose rte-rrtmgp to change radiation")
     from gpuwm.ingest.lake_state import add_lake_state_arguments
+    from gpuwm.wrfinput_door import add_edge_hold_argument
+    add_edge_hold_argument(run)
     add_lake_state_arguments(run, prefix="WRF and met_em inputs: ")
     run.add_argument("--thompson-version", choices=("wrf_461", "wrf_44"), default=None,
                      help="WRF inputs: override the classic Thompson generation selected from producer TITLE")
@@ -1090,6 +1100,13 @@ def _dispatch_argv(argv: list[str] | None = None) -> int:
     tokens = _rewrite_version_alias(
         list(sys.argv[1:] if argv is None else argv))
     native_go_invocation = None
+    if tokens[:1] == ["ensemble-products"] and any(
+            token == "--members" or token.startswith("--members=") for token in tokens[1:]):
+        # EXPERIMENTAL: the pooled collector over member pool folders (gpuwm.ensemble.pool), asked for by
+        # --members.  Without it this is the ordinary `gpuwm ensemble-products MANIFEST` door: taking every call
+        # here made that door ask for --members (test_gap5_ensemble_products_refuses_a_mismatched_renderer_pair).
+        from gpuwm.ensemble.pool import main as pooled_products
+        return pooled_products(tokens[1:])
     if (len(tokens) > 1 and tokens[0] == "go"
             and Path(tokens[1]).is_dir()
             and (Path(tokens[1]) / "namelist.input").is_file()):
@@ -1221,6 +1238,8 @@ def _dispatch_argv(argv: list[str] | None = None) -> int:
         if (args.render_products is not None and args.wrfinput is None
                 and args.met_em is None):
             parser.error("--products requires --wrfinput or --met-em: the CONFIG run route does not consume this plot selection and would ignore the request")
+        if args.edge_hold is not None and args.wrfinput is None:
+            parser.error("--edge-hold requires --wrfinput. Set lbc_hydrometeor_envelope_km in CONFIG.")
         if args.soil_source is not None and args.wrfinput is None:
             parser.error("--soil-source supplies original soil layers for --wrfinput DIR")
         if args.run_seconds is not None and args.config is not None:
@@ -1315,6 +1334,16 @@ def _dispatch_argv(argv: list[str] | None = None) -> int:
 
         from gpuwm.ensemble.calibration_admission import refuse_public_arguments
         refuse_public_arguments(args)
+        # Check before the banner so a broken installation gets one refusal,
+        # even on a machine without a GPU. Keep planning and repair available.
+        if (args.command in FORECAST_COMMANDS or args.command in (
+                "downscale", "prep", "ingest", "static", "run-plan")):
+            queries = ("dry_run", "readiness", "print_command")
+            if args.command == "run-plan":
+                queries += ("catalog", "sources", "physics_profiles", "probe", "resolve", "estimate")
+            if not any(getattr(args, key, False) for key in queries):
+                from gpuwm.bridges import check_startup_bridges
+                check_startup_bridges()
         announce(f"gpuwm {args.command}")
         # The experimental switches, at the door of every command that runs a forecast and before
         # anything is fetched, prepared or written: under strict numerics a switch that is on is
@@ -1366,10 +1395,16 @@ def _dispatch_argv(argv: list[str] | None = None) -> int:
         # forecast stage `go` runs, the worker `run` supervises, the runner
         # `sim` and `downscale` host.  Their envelope admissions read it
         # there; set here once, it cannot be forgotten by one door.
-        from gpuwm.core.resident_admission import memory_gate_override
+        from gpuwm.core.resident_admission import (memory_gate_override,
+                                                   shared_gpu_scope)
+        from gpuwm.tile_budget_scope import tile_budget_scope
 
         from gpuwm.ocean.settings import launch_scope as waves_scope
-        with memory_gate_override(getattr(args, "no_memory_gate", False)), waves_scope(
+        # --allow-shared-gpu reaches the same processes, where a resident
+        # admission refused by a briefly busy card asks again before the run
+        # leaves the GPU road (resident_admission.admit_resident_retrying).
+        with tile_budget_scope(args), memory_gate_override(getattr(args, "no_memory_gate", False)), \
+                shared_gpu_scope(getattr(args, "allow_shared_gpu", False)), waves_scope(
                 getattr(args, "waves", None), getattr(args, "waves_options", None)):
             if args.command == "run" and getattr(args, "hydro", None) is not None:
                 from gpuwm.hydro.runtime import run_scope
@@ -1474,6 +1509,10 @@ def _dispatch_argv(argv: list[str] | None = None) -> int:
             traceback.print_exception(error, file=sys.stderr)
         return 2
     except RuntimeError as error:
+        from gpuwm.bridges import StaleBridgeError
+        if isinstance(error, StaleBridgeError):
+            print(f"gpuwm {args.command}: {error}", file=sys.stderr)
+            return 2
         # StreamingRefused subclasses RuntimeError, so it lands in this
         # clause -- and used to fall through to the bare ``raise`` below:
         # a [tiles] configuration the config loader refuses (mode = 'on'
@@ -1661,7 +1700,8 @@ def _refuse_members_of_one_checkpoint(args) -> None:
 
 def _dispatch(args) -> int:
     from gpuwm.output_formats import command_scope
-    with command_scope(args) as scope:
+    from gpuwm.parent_strip import strip_scope
+    with command_scope(args) as scope, strip_scope(args):
         result = _dispatch_with_outputs(args)
         return scope.finish(result) if scope else result
 
@@ -1840,10 +1880,10 @@ def _dispatch_with_outputs(args) -> int:
         continuation = tomllib.loads(experiment.path.read_text(encoding="utf-8"))
         if "case_data" not in continuation and is_experiment_toml(experiment.path):
             raise ValueError(
-                "prepared-route forecasts resume with gpuwm go CONFIG --restart CHECKPOINT "
-                "--prepared-root PREPARED --wps-namelist NAMELIST. Use the original prepared "
-                "folder and its bound config and WPS file; resume's declared-input route "
-                "cannot reconstruct that preparation's identity.")
+                "prepared-route forecasts resume with gpuwm go CONFIG --restart CHECKPOINT, "
+                "CONFIG being the configuration the run was launched with: go finds the "
+                "prepared bundle and WPS namelist the checkpoint's run used. Resume's "
+                "declared-input route cannot reconstruct that preparation's identity.")
         # Locate only; every safety property of the resume (manifest
         # validation, config/setup/physics identity, complete tree set)
         # is the run machinery's own and runs on the path set here.
@@ -1948,7 +1988,7 @@ def _dispatch_with_outputs(args) -> int:
                                health_debug=args.health_debug, gpu_uuid=args.gpu_uuid,
                                exclusive_gpu=not args.no_supervise,
                                rrtmg_variant=args.rrtmg_variant,
-                               **{key: getattr(args, key) for key in ("lake_state", "lake_state_path")
+                               **{key: getattr(args, key) for key in ("lake_state", "lake_state_path", "edge_hold")
                                   if getattr(args, key, None) is not None},
                                **({} if getattr(args,"thompson_version",None) is None else {"thompson_version":args.thompson_version}),
                                **({} if args.wrfinput is None else {"urban_ucm_generation":args.urban_ucm_generation,"urban_controls":urban_controls}),

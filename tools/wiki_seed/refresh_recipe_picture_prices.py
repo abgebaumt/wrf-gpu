@@ -143,6 +143,13 @@ def main():
                         _interval_words(*intervals, len(fit["domains"])),
                         sentence, "output-interval", where)
                     output["history_interval_s"], output["nest_history_interval_s"] = intervals
+                # Domain plans run the intent, not the display copy in output.
+                # Sync even an already repriced row whose old intent survived.
+                if row["door"] == "domain":
+                    intent = row["intent"]
+                    intent["history_interval_s"] = intervals[0]
+                    if intent.get("chain"):
+                        intent["nest_history_interval_s"] = intervals[1]
                 changes.append({"file": path.name, "card_gb": row["card_gb"],
                     "before_gib": row["disk_gib"], "after_gib": price,
                     "intervals_before": list(saved), "intervals_after": list(intervals),

@@ -16,10 +16,71 @@ def digest(arguments) -> str:
     return hashlib.sha256(json.dumps(arguments, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+#: Each .xz pack's decoded JSON, kept once per pack file under CuPy's kernel cache, so every engine process that
+#: reads the pack (the kernel pre-warm, the preparation, the forecast runner) reads plain JSON instead of
+#: decompressing it again. THE BREAKAGE (an ArWen 3 km 2 h Morrison run on an RTX 4090, 9 Dec 2026): gpuwm 3.0.13
+#: decompressed its four packs, 150 MB of xz, in each of those processes: 4.2 s of the 5.7 s kernel_aot.Pack() took
+#: on one core, three times a run, before the forecast's first step. A copy is named by the pack's path, size, mtime
+#: and inode, written whole under a temporary name and renamed, and read() still checks every entry's recorded
+#: digest; a copy that does not read as its pack is dropped and the pack decoded again.
+DECODED_SUBDIR = "gpuwm-kernel-packs-decoded"
+
+
+def _decoded_directory() -> Path:
+    override = os.environ.get("CUPY_CACHE_DIR", "").strip()
+    return (Path(override) if override else Path.home() / ".cupy" / "kernel_cache") / DECODED_SUBDIR
+
+
+def _decoded_path(path: Path, st) -> Path:
+    name = hashlib.sha256(str(Path(path).resolve()).encode("utf-8")).hexdigest()[:16]
+    stamp = hashlib.sha256(f"{st.st_size}:{st.st_mtime_ns}:{st.st_ino}".encode("utf-8")).hexdigest()[:16]
+    return _decoded_directory() / f"{name}-{stamp}.json"
+
+
+def _decoded_write(path: Path, st, data: bytes) -> None:
+    """Keep `data`, the pack's decoded bytes, when the pack is still the file `st` describes. Never raises."""
+    try:
+        now = Path(path).stat()
+        if (now.st_size, now.st_mtime_ns, now.st_ino) != (st.st_size, st.st_mtime_ns, st.st_ino):
+            return
+        target = _decoded_path(path, st)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        handle, temporary = tempfile.mkstemp(prefix=".decoded.", dir=target.parent)
+        try:
+            with os.fdopen(handle, "wb") as stream:
+                stream.write(data)
+            os.chmod(temporary, 0o644)
+            os.replace(temporary, target)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+        for older in target.parent.glob(target.name.split("-")[0] + "-*.json"):
+            if older != target:
+                older.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _drop_decoded(path: Path) -> bool:
+    """Remove the decoded copy of the pack at `path`; True when there was one."""
+    try:
+        _decoded_path(path, Path(path).stat()).unlink()
+        return True
+    except OSError:
+        return False
+
+
 def _load(path: Path):
-    data = Path(path).read_bytes()
-    if str(path).endswith(".xz"):
-        data = lzma.decompress(data)
+    path = Path(path)
+    if not str(path).endswith(".xz"):
+        return json.loads(path.read_bytes().decode("utf-8"))
+    st = path.stat()
+    try:
+        return json.loads(_decoded_path(path, st).read_bytes().decode("utf-8"))
+    except (OSError, ValueError):
+        pass  # no decoded copy yet, or one that does not read: decode the pack
+    data = lzma.decompress(path.read_bytes())
+    _decoded_write(path, st, data)
     return json.loads(data.decode("utf-8"))
 
 
@@ -34,7 +95,16 @@ def compiler_of(path) -> dict | None:
 
 
 def read(path, compiler) -> list[dict]:
-    document = _load(Path(path))
+    try:
+        return _read(path, _load(Path(path)), compiler)
+    except ValueError:
+        # A decoded copy that does not hold its pack's entries: drop it and read the pack itself.
+        if not _drop_decoded(Path(path)):
+            raise
+        return _read(path, _load(Path(path)), compiler)
+
+
+def _read(path, document, compiler) -> list[dict]:
     if not isinstance(document, dict) or document.get("schema") != SCHEMA:
         raise ValueError(f"{path}: not a {SCHEMA} document")
     if document.get("compiler") != compiler:

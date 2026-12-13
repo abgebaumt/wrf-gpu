@@ -24,6 +24,7 @@ def validate_controls(args, *, metem=False):
     consumed = {
         # The CLI uses this private receipt to identify explicitly supplied flags.
         "_supplied_go_options",
+        "child_strip", "strip_point", "strip_steps", "strip_start_seconds",
         "command", "func", "ingest_preflight_handler", "interactive", "wrfinput", "outdir", "restart", "allow_shared_gpu",
         "members", "keep_member_files", "render_products", "verify_visuals",
         "history_compression", "no_memory_gate", "explain", "keep_checkpoints",
@@ -38,6 +39,8 @@ def validate_controls(args, *, metem=False):
         raise GoRefusal("--wrfinput reads its producing namelist.input; select exactly one input owner; remove CONFIG")
     if not flag_inputs:
         consumed.add("config")
+    if not metem:
+        consumed.add("edge_hold")
     if metem:
         consumed.difference_update({"benchmark", "dry_run", "run_stamp", "soil_source",
                                     "rrtmg_variant", "thompson_version", "restart_from",
@@ -67,6 +70,8 @@ def _dry_run(run, directory, outdir, *, run_seconds=None, restart=None, lake_sta
                       **({} if getattr(run, "lake_state_note", None) is None
                          else {"lake_state": run.lake_state_note}),
                       **({"lake_state_plan": lake_plan} if lake_plan else {}),
+                      **({"edge_hold_km": run.edge_hold}
+                         if getattr(run, "edge_hold", None) is not None else {}),
                       "namelist_input": str(run.namelist_input)}, indent=2))
     return 0
 
@@ -76,7 +81,7 @@ def _resolve_inputs(directory, args):
     return resolve_wrfinput_run(directory, **{
         name: getattr(args, name) for name in (
             "rrtmg_variant", "thompson_version", "restart_from",
-            "lake_state", "lake_state_path")
+            "lake_state", "lake_state_path", "edge_hold")
         if getattr(args, name, None) is not None})
 
 
@@ -184,19 +189,21 @@ def add_go_input_arguments(parser):
     add('--health-debug', action='store_true',
                         help='WRF inputs: write detailed health diagnostics')
     from gpuwm.ingest.lake_state import add_lake_state_arguments
+    from gpuwm.wrfinput_door import add_edge_hold_argument
+    add_edge_hold_argument(parser)
     add_lake_state_arguments(parser, prefix='WRF and met_em inputs: ')
 
 
 _GO_INPUT_CONTROLS = (
     'run_seconds', 'soil_source', 'rrtmg_variant', 'thompson_version',
     'restart_from', 'checkpoint_at', 'benchmark', 'gpu_uuid',
-    'allow_shared_gpu', 'health_debug', 'lake_state', 'lake_state_path',
+    'allow_shared_gpu', 'health_debug', 'lake_state', 'lake_state_path', 'edge_hold',
 )
 
 
 #: Input controls the CONFIG route also carries (gpuwm.go_cli._at_flag_lake_state
 #: writes them into every [[domain]]), so they are not refused there.
-_CONFIG_ROUTED_CONTROLS = ('lake_state', 'lake_state_path')
+_CONFIG_ROUTED_CONTROLS = ('lake_state', 'lake_state_path', 'edge_hold')
 
 
 def refuse_unrouted_go_controls(args):

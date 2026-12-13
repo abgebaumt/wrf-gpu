@@ -313,10 +313,14 @@ def test_model_health_path_is_cuda_graph_capturable():
 def test_model_health_path_retains_native_fatal_until_drain():
     cp = _cupy()
     from gpuwm.core.acm2pbl import AcmFatal, acm2_pbl_step
-    from gpuwm.core.health_ledger import HealthLedger, deferring
+    from gpuwm.core.health_ledger import (DeferredHealthError, HealthLedger,
+                                          deferring)
     args = _device_call(cp, load_inputs(ORACLE / "fatal"))
     ledger = HealthLedger(label="acm2 fatal")
     with deferring(ledger):
         acm2_pbl_step(**args)
-    with pytest.raises(AcmFatal, match="RIBX never exceeds RIC"):
+    with pytest.raises(AcmFatal, match="RIBX never exceeds RIC") as raised:
         ledger.drain()
+    # The nested health recovery answers it as any deferred refusal.
+    assert isinstance(raised.value, DeferredHealthError)
+    assert type(raised.value).__name__ == "DeferredHealthError"

@@ -392,6 +392,62 @@ def canonical_radar_scene(source_path: Path, *, outdir: Path) -> Path:
     return target
 
 
+#: NEXRAD Level II stores a ray's date as a 16-bit day count from 1970-01-01 (1970-01-01 to 2149-06-06), so a radar
+#: volume valid outside it cannot be written as Level II. The bounds keep a day's margin for a volume's own scan time.
+#: THE BREAKAGE THIS PREVENTS: a regional forecast from an ERA5 start of 1944-09-14 12Z with radar in the formats
+#: level2 and cfradial2 stopped at its first volume (rw_simradar: "time -798292800000 ms since 1970 is outside the
+#: Level II dates"), twice, with no map written.
+LEVEL2_FIRST_VALID = (1970, 1, 2)
+LEVEL2_LAST_VALID = (2149, 6, 5)
+_LEVEL2_NOTED: set = set()
+
+
+def level2_dates_config(config: dict, history_paths) -> dict:
+    """``config`` without ``level2`` when a history is valid outside Level II's dates.
+
+    The valid time is read from the history's name (``wrfout_dNN_YYYY-MM-DD_HH:MM:SS``, the name every writer of this
+    package gives, private radar snapshots included). The volumes are written in the other formats asked for, or as
+    CfRadial2 when Level II was the only one, and the change is said once per process on stderr. A name that carries
+    no time is left to the native command, which still refuses such a date by name.
+    """
+    import re
+    from datetime import datetime, timezone
+
+    formats = list(config.get("formats") or ())
+    if "level2" not in formats:
+        return config
+    first = datetime(*LEVEL2_FIRST_VALID, tzinfo=timezone.utc)
+    last = datetime(*LEVEL2_LAST_VALID, tzinfo=timezone.utc)
+    outside = []
+    for path in history_paths:
+        match = re.search(r"_(\d{4})-(\d{2})-(\d{2})_(\d{2})[:_](\d{2})[:_](\d{2})", Path(path).name)
+        if match:
+            valid = datetime(*map(int, match.groups()), tzinfo=timezone.utc)
+            if not first <= valid <= last:
+                outside.append(valid)
+    if not outside:
+        return config
+    kept = [name for name in formats if name != "level2"] or ["cfradial2"]
+    key = (tuple(formats), tuple(kept))
+    if key not in _LEVEL2_NOTED:
+        _LEVEL2_NOTED.add(key)
+        print(f"note: simulated radar: NEXRAD Level II carries dates from 1970 to 2149 only, so the radar volumes "
+              f"valid {min(outside):%Y-%m-%d %H:%MZ} are written as {', '.join(kept)} without Level II",
+              file=sys.stderr, flush=True)
+    return {**config, "formats": kept}
+
+
+def native_failure_text(stderr: str | None) -> str:
+    """A native command's failure lines: its stderr without the warning lines :func:`relay_native_warnings` prints.
+
+    THE BREAKAGE THIS PREVENTS: a radar refusal read "simulated radar: warning: the right subtitle does not fit the
+    plot width ..." because the refusal quoted the whole stderr, a layout warning first; the cause (the Level II date)
+    sat on the second line, and the failure was read as caused by the warning.
+    """
+    return "\n".join(line for line in (stderr or "").splitlines()
+                     if not line.startswith(NATIVE_WARNING_PREFIXES)).strip()
+
+
 def simulate_radar(history_paths, *, outdir: Path, config: dict, volume_paths=None,
                    binary: Path | None = None, started=None, events=None) -> dict:
     """Pass durable histories to Rust and return its committed run inventory.
@@ -417,6 +473,7 @@ def simulate_radar(history_paths, *, outdir: Path, config: dict, volume_paths=No
         raise ValueError("simulated radar needs at least one durable history file")
     outdir = Path(outdir).resolve()
     outdir.mkdir(parents=True, exist_ok=True)
+    config = level2_dates_config(config, [*paths, *(volume_paths or ())])
     request = {"schema": "simulated-radar.request/v1", "history_paths": paths,
                "outdir": str(outdir), "config": config}
     if volume_paths is not None:
@@ -440,7 +497,7 @@ def simulate_radar(history_paths, *, outdir: Path, config: dict, volume_paths=No
     relay_native_warnings(stderr)
     if process.returncode:
         raise SimulatedRadarRefusal(
-            "simulated radar: " + (stderr.strip() or
+            "simulated radar: " + (native_failure_text(stderr) or
             f"native command exited {process.returncode}") + "\n" + SIMULATED_RADAR_NEXT)
     manifest_path = outdir / "radar" / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -603,7 +660,13 @@ GENERIC_VAR_PREFIX = "var:"
 #: NAMED slug is a promise, and a door that forwards one the catalog
 #: has just refused gets the renderer's whole-invocation failure.
 GROUP_KEYWORDS = frozenset(
-    {"all", "direct", "derived", "heavy", "windowed", "variables"})
+    {"all", "direct", "derived", "heavy", "windowed", "variables", "experimental"})
+
+#: The keyword that draws the experimental products (3.0.15, opt-in): the renderer's experimental rows
+#: (rustwx-products plot_design::EXPERIMENTAL_ROWS: the single run's winter maps by precipitation type, the 24 h
+#: snowfalls, the NBM-ratio snowfall) and the ensemble's winter types (batch_products.EXPERIMENTAL_THRESHOLDS).
+#: ``all`` draws none of them; ``all,experimental`` draws both sets.
+EXPERIMENTAL_KEYWORD = "experimental"
 
 #: The keyword that draws every stored 2-D variable no named product
 #: draws.  ``all`` is the NAMED products the frames can draw and nothing
@@ -1981,7 +2044,7 @@ PRESSURE_LEVEL_FAMILY = "pressure-level products"
 #: them vanished from the pictures with nothing in the render summary
 #: naming the frame they needed; the engine's note names it.
 SNOWFALL_WINDOW_SLUGS = frozenset((
-    "snowfall_window", "snow_10to1_window", "snow_kuchera_window",
+    "snowfall_window", "snow_10to1_window", "snow_kuchera_window", "snow_nbm_window",
     "snowfall_liquid_equivalent", "snow_depth_total", "snow_depth_change"))
 SNOWFALL_UNAVAILABLE_CLAUSE = " unavailable: "
 

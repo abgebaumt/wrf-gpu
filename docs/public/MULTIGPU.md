@@ -606,6 +606,69 @@ health and checkpoints read the child back from the store. A split beside
 Because the whole child is built on the first card, that card must hold it
 once; the split spreads the stepping, not the build.
 
+## Several machines (experimental)
+
+`[devices] hosts` (or `--hosts` on `gpuwm go`, `gpuwm sim` and the forecast
+runner) puts the ranks of one split domain on several machines. It is off
+unless given; without it a split runs on one machine exactly as before.
+
+```toml
+[devices]
+count = 16
+hosts = "hostA:0-7,hostB:0-7"
+```
+
+```sh
+gpuwm go hrrr_v4_gsd41.toml --hosts hostA:0-7,hostB:0-7 ...
+```
+
+- One rank per card listed. Ranks are dealt in rank order (row-major over the
+  slab grid): the first host's cards take the first ranks. `count` must equal
+  the cards listed; `ids` is not given. A card may appear once per host.
+- The command runs on the first host. Every other host is started with `ssh`
+  running the same forecast command, so each host needs the same installation,
+  the same prepared inputs and the same paths, and must accept `ssh` from the
+  first host without a password. `GPUWM_MULTIHOST_SSH` replaces the `ssh`
+  command (for example a script that starts the host inside a card queue; it is
+  called as `SCRIPT HOST COMMAND`). The other hosts meet the first at its
+  address on the route to the second host (an ssh alias is resolved as ssh
+  resolves it); `GPUWM_MULTIHOST_ADDRESS` names that address instead, and
+  `GPUWM_MULTIHOST_TIMEOUT` (seconds, default 3600) bounds the wait for them. A host named `local<N>` is a virtual host:
+  another process on the first machine whose halos still take NCCL's network
+  path. That is how the cross-machine code is proven without a second machine.
+- Every host needs NCCL: `pip install nvidia-nccl-cu13` (CUDA 13 builds) or
+  `nvidia-nccl-cu12`, or `GPUWM_NCCL_LIBRARY=/path/libnccl.so.2`. NCCL is loaded
+  at run time and is not shipped. `NCCL_SOCKET_IFNAME` names the network
+  interface when a host has several (`NCCL_DEBUG=INFO` shows the transport:
+  `NET/Socket` is TCP, `NET/IB` or `NET/Libfabric` the fast fabric). On AWS EFA,
+  put the aws-ofi-nccl plugin on `LD_LIBRARY_PATH` and set `FI_PROVIDER=efa`.
+- `GPUWM_*`, `NCCL_*`, `PYTHON*`, `OMP_*`, `CUPY_*` and `FI_*` variables are
+  passed to the other hosts (names containing TOKEN, KEY, SECRET or PASSWORD are
+  not).
+
+What crosses machines. Each host builds the same pinned host store and the
+same boundary tables from its own copy of the inputs and builds and steps only
+its own ranks. A seam between two hosts keeps the packed band a one-machine
+seam copies between cards, and moves it with NCCL send and receive: after every
+step, between Runge-Kutta stages, and in the radiation call. When a rank's
+interior lands in the host store (history frames, drains, checkpoints), every
+host sends the windows its ranks wrote, so every host's store is the store one
+machine holds. The WRF CFL fold of the adaptive clock, the stability fold and
+the radiation agreement read every rank on every host. Each host admits memory
+for its own ranks on its own cards. The first host writes the run's files; each
+other host writes the same files into `<outdir>.multihost/host<N>/`, which must
+equal the first host's word for word. To resume, pass the first host's
+checkpoint; each other host resumes from its own copy beside it.
+
+A host that reaches a different operation than the first host stops the run
+rather than mixing bytes, and a host that exits stops the others.
+
+Not built on several machines: nested trees, fire (`ifire`), chemistry,
+stochastic perturbation, and the sequential step mode; each is refused by name.
+
+Proven (record `arwen-multihost`, branch `feat/arwen-multihost`): see the
+measured section below.
+
 ## Byte identity gate
 
 The required contract is identical wrfout bytes, restart bytes, and canonical

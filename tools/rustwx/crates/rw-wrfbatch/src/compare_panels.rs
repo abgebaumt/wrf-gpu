@@ -836,7 +836,7 @@ pub(super) fn run(
                 .enumerate()
                 .map(|(offset, file)| {
                     let index = chunk_index * concurrent + offset;
-                    scope.spawn(move || import_member(args, specs, index, file, wants_accumulation))
+                    rustwx_render::threads::spawn_scoped(scope, move || import_member(args, specs, index, file, wants_accumulation))
                 })
                 .collect();
             handles

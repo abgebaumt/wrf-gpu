@@ -54,7 +54,7 @@ _REQUIRED = [
 ]
 # Earth2Studio's lexicons carry one field under more than one key (HRRRLexicon: "msl" and the deprecated "mslp"), and a
 # model package's own metadata picks one of them: nvidia/stormcast-v1-era5-hrrr's metadata.zarr names "mslp" where the
-# ERA5-lineage models write "msl". Breakage it prevents: WOOF run_025e9dd2419ae75e (2026-10-26) ran StormCast and then
+# ERA5-lineage models write "msl". Breakage it prevents: a recorded run (2026-10-26) ran StormCast and then
 # stopped in prep at "mapped field(s) ['air_pressure_at_mean_sea_level'] have no matching variable in any of the 2
 # supplied NetCDF file(s)" because the mapping accepted only "msl". Each selector accepts every key of its field.
 _PRODUCER_ALIASES = {"msl": ("msl", "mslp")}

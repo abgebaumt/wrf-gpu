@@ -711,6 +711,32 @@ def _store_boundaries(reader, metadata, boundary_source=None):
     return boundary_source
 
 
+def _domain_lake_receipt(receipts):
+    """Describe all rows loaded into the store, including an empty last slab."""
+    from gpuwm.ingest.lake_state import publish_receipt
+
+    active = [r for r in receipts if r.get("status") != "no_lake_cells"]
+    if not active:
+        return receipts[0]
+    if len(active) == 1:
+        return active[0]
+    if all(r.get("status") == "outside_source_coverage" for r in active):
+        # The loader partitions the domain without overlap. Outside source
+        # coverage the per-source counts are all zero, even for the union.
+        row = dict(active[0], target_cells=sum(r["target_cells"] for r in active))
+        row.pop("receipt_path", None)
+        return publish_receipt(row)
+    if all("target_cells" not in r and r == active[0] for r in active):
+        return active[0]
+    # Analysis days, source choices and fallback reasons can differ by
+    # slab. Preserve those records instead of assigning one to every lake.
+    result = {"schema": "gpuwm.lake-init.v1", "status": "by_slab",
+              "requested": active[0].get("requested"), "slabs": receipts}
+    if all("target_cells" in r for r in active):
+        result["target_cells"] = sum(r["target_cells"] for r in active)
+    return result
+
+
 def _store_from_prepared_cache_once(path, *, expected_identity, cfg, static,
                               landuse_attrs, grid, valid_time,
                               rows_per_slab: int | None = None,
@@ -863,6 +889,7 @@ def _store_from_prepared_cache_once(path, *, expected_identity, cfg, static,
     allocated = False
     manifest = None
     template = None
+    lake_receipts = []
 
     for index, (j0, rows) in enumerate(slabs):
         t0 = time.perf_counter()
@@ -909,6 +936,9 @@ def _store_from_prepared_cache_once(path, *, expected_identity, cfg, static,
             physics_initializer(
                 *physics_args, **physics_kwargs,
                 row_start=j0, domain_rows=ny)
+        lake = getattr(getattr(state, "physics", None), "lake_initialization_receipt", None)
+        if lake is not None:
+            lake_receipts.append(lake)
         _complete_slab_topo_wind(state, cfg, static, base, j0, rows, ny)
         # Do not retain result/state through this call tuple into the next slab.
         del physics_args
@@ -1007,6 +1037,8 @@ def _store_from_prepared_cache_once(path, *, expected_identity, cfg, static,
         log(f"    slab {index + 1}/{len(slabs)} rows {j0}..{j0 + rows} "
             f"in {time.perf_counter() - t0:.1f}s")
 
+    if lake_receipts:
+        template.physics.lake_initialization_receipt = _domain_lake_receipt(lake_receipts)
     cached.close()
     if seams:
         # Not a warning.  A carrier whose shared face disagrees between the

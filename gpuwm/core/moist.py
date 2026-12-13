@@ -24,8 +24,9 @@ orders.  Order 5 replaces the low-order eta flux above face Courant 1 with
 the fork's semi-Lagrangian sum of the upstream cells; below it keeps the
 upwind flux.  (The fork's own small-Courant branch takes the downstream
 cell, drains empty cells and, through the clamp below, manufactured
-scalar mass; only the strict WRF verification build carries it,
-kernels/pd_vertical_sl.cu.)  The final
+scalar mass. The strict NOAA fork route alone carries it,
+kernels/pd_vertical_sl.cu.) Strict stock domains retain WRF's upwind
+flux at every Courant number. The final
 stage update clamps FP32 rounding residuals (order 1 ulp of the
 renormalized outflow, in cells the limiter already drove to ~0) at zero,
 which perturbs total scalar mass far below the 1e-6 relative conservation
@@ -462,7 +463,7 @@ def launch_pd_fluxes(q, q0, ru, rv, rw, mut, coord, dx, dy, dt,
           np.int32(nz), np.int32(ny), np.int32(nx), np.int32(has_msf),
           np.int32(open_x), np.int32(open_y), np.int32(vorder))
     kern(grid, (_TPB, 1, 1), args)
-    if vorder == 5:
+    if vorder == 5 and not getattr(coord, "stock_pd_vertical", False):
         get_kernel("pd_vertical_sl", "pd_vertical_sl")(
             grid, (_TPB, 1, 1), args)
 
@@ -978,7 +979,7 @@ def _fast_pd_stage(state, cfg, name, q, q0_eff, ru, rv, ww, mu0, mu, dt_eff, buf
     block = (32, 8, 1)
     dycore_fast.get_kernel("pd_advection_fast", "pd_fluxes_fast")(
         ((nx + 1 + 31) // 32, (ny + 1 + 7) // 8, nz + 1), block, fluxes)
-    if vorder == 5:
+    if vorder == 5 and not getattr(state, "stock_pd_vertical", False):
         get_kernel("pd_vertical_sl", "pd_vertical_sl")(
             ((nx + 1 + _TPB - 1) // _TPB, ny + 1, nz + 1), (_TPB, 1, 1), fluxes)
     grid = ((nx + 31) // 32, (ny + 7) // 8, nz)

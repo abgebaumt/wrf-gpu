@@ -868,6 +868,10 @@ pub struct MapRenderRequest {
     pub subtitle_left: Option<String>,
     pub subtitle_center: Option<String>,
     pub subtitle_right: Option<String>,
+    /// Round the legend out to multiples of this many display units.
+    /// Leave the field's standard colour mapping intact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legend_crop_step: Option<f64>,
     pub cbar_tick_step: Option<f64>,
     #[serde(default)]
     pub render_density: RenderDensity,
@@ -968,6 +972,7 @@ impl MapRenderRequest {
             subtitle_left: None,
             subtitle_center: None,
             subtitle_right: None,
+            legend_crop_step: None,
             cbar_tick_step: None,
             render_density: RenderDensity::default(),
             legend: LegendControls::default(),

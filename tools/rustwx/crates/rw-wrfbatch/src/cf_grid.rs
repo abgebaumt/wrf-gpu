@@ -14,6 +14,9 @@ pub struct ProductRow {
     pub standard_names: Vec<String>,
     pub product: String,
     pub title: String,
+    /// Prefix the table title with the selected record's accumulation duration when known.
+    #[serde(default)]
+    pub accumulation: bool,
     pub recipe: Option<String>,
     pub default_units: String,
     pub display_units: String,
@@ -59,6 +62,19 @@ impl CfScale {
 }
 
 impl ProductRow {
+    pub(crate) fn label_window(&mut self, seconds: Option<u32>) {
+        if self.accumulation && let Some(s) = seconds.filter(|&s| s > 0) {
+            let duration = if s % 3600 == 0 {
+                format!("{} h", s / 3600)
+            } else if s % 60 == 0 {
+                format!("{} min", s / 60)
+            } else {
+                format!("{s} s")
+            };
+            self.title = format!("{duration} {}", self.title.to_ascii_lowercase());
+        }
+    }
+
     pub fn factor(&self, units: &str) -> Result<f64, String> {
         self.unit_factors.get(units).copied().ok_or_else(|| {
             format!(
@@ -188,6 +204,44 @@ pub fn moment(value: &str) -> Result<DateTime<Utc>, String> {
     }
     Err(format!("invalid UTC time {value:?}"))
 }
+fn unit_seconds(unit: &str) -> Option<f64> {
+    Some(match unit {
+        "seconds" | "second" | "s" => 1.0,
+        "minutes" | "minute" | "min" => 60.0,
+        "hours" | "hour" | "h" | "hr" | "hrs" => 3600.0,
+        "days" | "day" | "d" => 86400.0,
+        "milliseconds" => 0.001,
+        "microseconds" => 0.000001,
+        _ => return None,
+    })
+}
+
+fn duration_seconds(seconds: f64) -> Option<u32> {
+    let rounded = seconds.round();
+    (rounded >= 1. && rounded <= u32::MAX as f64).then_some(rounded as u32)
+}
+
+// A time coordinate's origin and the sampling interval in cell_methods need not
+// be the start or the duration of a total. Only use an explicit duration.
+fn named_duration(name: &str) -> Option<u32> {
+    let name = name.to_ascii_lowercase();
+    let mut words = name.split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+        .filter(|word| !word.is_empty());
+    let mut duration = None;
+    while let Some(word) = words.next() {
+        let index = word.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(word.len());
+        let (number, suffix) = word.split_at(index);
+        let Ok(value) = number.parse::<f64>() else { continue };
+        // Ignore ambiguous labels such as "6-24 hour" and "1 day 6 hours".
+        if duration.is_some() {
+            return None;
+        }
+        let unit = if suffix.is_empty() { words.next()? } else { suffix };
+        duration = Some(duration_seconds(value * unit_seconds(unit)?)?);
+    }
+    duration
+}
+
 fn cf_times(file: &File, var: &Variable) -> Result<Vec<DateTime<Utc>>, String> {
     let calendar = text(var, "calendar");
     if !["", "standard", "gregorian", "proleptic_gregorian"].contains(&calendar.as_str()) {
@@ -199,15 +253,8 @@ fn cf_times(file: &File, var: &Variable) -> Result<Vec<DateTime<Utc>>, String> {
     let (unit, origin) = units
         .split_once(" since ")
         .ok_or("CF time requires '<unit> since <origin>'")?;
-    let seconds = match unit {
-        "seconds" | "second" | "s" => 1.0,
-        "minutes" | "minute" => 60.0,
-        "hours" | "hour" | "h" => 3600.0,
-        "days" | "day" | "d" => 86400.0,
-        "milliseconds" => 0.001,
-        "microseconds" => 0.000001,
-        _ => return Err(format!("unsupported CF time unit {unit}")),
-    };
+    let seconds = unit_seconds(unit)
+        .ok_or_else(|| format!("unsupported CF time unit {unit}"))?;
     let origin = moment(origin)?;
     file.read_f64(var.name())
         .map_err(|e| e.to_string())?
@@ -244,7 +291,7 @@ pub struct CfGrid {
     pub lon: Vec<f32>,
     pub valid: DateTime<Utc>,
     pub source: String,
-    time_dim: String,
+    time_var: Variable,
     time_index: usize,
     spatial_dims: [String; 2],
     /// Source index after row seam rotation. Applied to every plane.
@@ -370,7 +417,7 @@ impl CfGrid {
             lon,
             valid: stamp,
             source,
-            time_dim: timevar.dimensions()[0].name().into(),
+            time_var: timevar,
             time_index: ti,
             spatial_dims,
             order,
@@ -400,12 +447,51 @@ impl CfGrid {
                 }
             });
     }
+    fn accumulation_seconds(&self, var: &Variable) -> Option<u32> {
+        let time = &self.time_var;
+        let bounds = text(time, "bounds");
+        let time_dim = time.dimensions()[0].name();
+        if !bounds.is_empty() && var.dimensions().iter().any(|d| d.name() == time_dim) {
+            let edges = self.file.variable(&bounds)?;
+            let [axis, pair] = edges.dimensions() else { return None };
+            if axis.name() != time_dim || pair.len() != 2 {
+                return None;
+            }
+            let selection = NcSliceInfo { selections: vec![
+                NcSliceInfoElem::Index(self.time_index as u64),
+                NcSliceInfoElem::Slice { start: 0, end: 2, step: 1 },
+            ] };
+            let data = self.file.read_array_f64_slice(&bounds, &selection).ok()?;
+            let [lo, hi] = data.values() else { return None };
+            if ["_FillValue", "missing_value"].iter()
+                .filter_map(|key| edges.attribute(key).and_then(|a| a.as_f64()))
+                .any(|v| v == *lo || v == *hi)
+            {
+                return None;
+            }
+            // Bounds inherit the coordinate's units. A packed offset cancels in the difference.
+            let units = text(time, "units");
+            let scale = edges.attribute("scale_factor").and_then(|a| a.as_f64()).unwrap_or(1.);
+            let seconds = unit_seconds(units.split_once(" since ")?.0)?;
+            return duration_seconds(((hi - lo) * scale).abs() * seconds);
+        }
+        for (key, scale) in [("accumulation_seconds", 1.), ("accumulation_hours", 3600.)] {
+            if let Some(attr) = var.attribute(key) {
+                return duration_seconds(attr.as_f64()? * scale);
+            }
+        }
+        named_duration(&text(var, "long_name"))
+    }
+
     pub fn field(&self, name: &str, rows: &[ProductRow]) -> Result<(Vec<f32>, ProductRow), String> {
         let var = self
             .file
             .variable(name)
             .ok_or_else(|| format!("no CF variable {name}"))?;
-        let row = resolve(rows, name, &text(&var, "standard_name"))?.clone();
+        let mut row = resolve(rows, name, &text(&var, "standard_name"))?.clone();
+        if row.accumulation {
+            row.label_window(self.accumulation_seconds(&var));
+        }
         let units = text(&var, "units");
         let factor = row.factor(if units.is_empty() {
             &row.default_units
@@ -425,7 +511,7 @@ impl CfGrid {
         for (i, dimension) in var.dimensions().iter().enumerate() {
             let selection = if i >= spatial_start {
                 NcSliceInfoElem::Slice { start: 0, end: u64::MAX, step: 1 }
-            } else if dimension.name() == self.time_dim {
+            } else if dimension.name() == self.time_var.dimensions()[0].name() {
                 NcSliceInfoElem::Index(self.time_index as u64)
             } else if dimension.len() == 1 {
                 // Extra producer axes are unambiguous only when singleton.
@@ -726,6 +812,86 @@ mod tests {
             std::fs::remove_file(path).unwrap();
         }
     }
+    #[test]
+    fn cf_rain_title_uses_the_accumulation_window_not_the_lead() {
+        use netcdf_writer::{AttrValue, NcFormat, NcType, NcWriter, Schema, VarData};
+        let rows = product_rows(None).unwrap();
+        // The same f24 and f36 valid times can represent totals or shorter intervals.
+        for bounded in [false, true] {
+            let path = std::env::temp_dir().join(format!(
+                "cf-rain-{}-{bounded}.nc", std::process::id()
+            ));
+            let mut schema = Schema::new(NcFormat::Offset64);
+            let t = schema.def_dim("time", 2, false).unwrap();
+            let y = schema.def_dim("y", 367, false).unwrap();
+            let x = schema.def_dim("x", 500, false).unwrap();
+            let time = schema.def_var("time", NcType::Double, &[t]).unwrap();
+            schema.put_var_attr(time, "units", AttrValue::Text(
+                "hours since 2026-11-18 06:00:00".into())).unwrap();
+            let lat = schema.def_var("lat", NcType::Float, &[y, x]).unwrap();
+            let lon = schema.def_var("lon", NcType::Float, &[y, x]).unwrap();
+            let rain = schema.def_var("rain", NcType::Float, &[t, y, x]).unwrap();
+            for (name, value) in [
+                ("standard_name", "precipitation_amount"), ("long_name", "24 hour precipitation"),
+                ("units", "mm"), ("coordinates", "lat lon"),
+            ] {
+                schema.put_var_attr(rain, name, AttrValue::Text(value.into())).unwrap();
+            }
+            let bounds = bounded.then(|| {
+                let nv = schema.def_dim("nv", 2, false).unwrap();
+                schema.put_var_attr(time, "bounds", AttrValue::Text("edges".into())).unwrap();
+                schema.def_var("edges", NcType::Double, &[t, nv]).unwrap()
+            });
+            let mut writer = NcWriter::create(&path, schema).unwrap();
+            writer.write_var(time, VarData::F64(&[24., 36.])).unwrap();
+            let n = 367 * 500;
+            let lats: Vec<_> = (0..n).map(|i| 24. + (i / 500) as f32 * 0.027).collect();
+            let lons: Vec<_> = (0..n).map(|i| -87. + (i % 500) as f32 * 0.03).collect();
+            writer.write_var(lat, VarData::F32(&lats)).unwrap();
+            writer.write_var(lon, VarData::F32(&lons)).unwrap();
+            writer.write_var(rain, VarData::F32(&vec![25.4; 2 * n])).unwrap();
+            if let Some(b) = bounds {
+                writer.write_var(b, VarData::F64(&[18., 24., 24., 36.])).unwrap();
+            }
+            writer.finish().unwrap();
+            let title = |valid| {
+                let grid = CfGrid::open(&path, valid).unwrap();
+                let (values, row) = grid.field("rain", &rows).unwrap();
+                assert_eq!(values.len(), n);
+                assert_eq!(row.display_units, "in");
+                row.title
+            };
+            let first = title(None);
+            let second = title(Some(moment("2026-11-19T18:00:00Z").unwrap()));
+            std::fs::remove_file(path).unwrap();
+            if bounded {
+                assert_eq!(first, "6 h total precipitation");
+                assert_eq!(second, "12 h total precipitation");
+            } else {
+                assert_eq!(first, "24 h total precipitation");
+                assert_eq!(second, first);
+            }
+        }
+    }
+
+    #[test]
+    fn cf_accumulation_labels_need_an_explicit_duration() {
+        let rows = product_rows(None).unwrap();
+        let mut row = resolve(&rows, "tp", "").unwrap().clone();
+        row.label_window(named_duration("Total precipitation"));
+        assert_eq!(row.title, "Total precipitation");
+        assert_eq!(named_duration("6-24 hour precipitation"), None);
+        assert_eq!(named_duration("24 h forecast, 6 h rain"), None);
+        assert_eq!(named_duration("0 hour precipitation"), None);
+        assert_eq!(named_duration("36-hour rainfall"), Some(129600));
+        assert_eq!(named_duration("Total precipitation (24H)"), Some(86400));
+        row.label_window(named_duration("30 minute precipitation"));
+        assert_eq!(row.title, "30 min total precipitation");
+        let mut wind = resolve(&rows, "ws10m", "").unwrap().clone();
+        wind.label_window(Some(86400));
+        assert_eq!(wind.title, "10 m wind speed");
+    }
+
     #[test]
     fn cf_table_resolves_names_and_arbitrary_standard_name() {
         let rows = product_rows(None).unwrap();

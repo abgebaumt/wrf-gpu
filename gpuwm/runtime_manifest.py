@@ -303,8 +303,10 @@ def _git(root: Path, *arguments: str) -> str:
     executable = _git_exe()
     if executable is None:
         raise OSError("git cannot be executed in this process")
+    # GIT_OPTIONAL_LOCKS=0: a status killed at the timeout leaves no
+    # .git/index.lock behind (gpuwm.provenance.git_identity, the same rule).
     return subprocess.check_output(
-        [executable, "-C", str(root), *arguments], text=True,
+        [executable, "-C", str(root), *arguments], env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"}, text=True,
         stderr=subprocess.DEVNULL, timeout=_GIT_TIMEOUT_S).strip()
 
 

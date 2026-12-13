@@ -181,6 +181,7 @@ from typing import Any, Mapping
 
 import numpy as np
 
+from gpuwm.core.lake import LAKE_HISTORY as _LAKE_HISTORY
 from gpuwm.state_serialization_contract import STATE_SETUP_ARRAYS
 
 from tilestream import physics_inventory as physinv
@@ -249,10 +250,22 @@ _DERIVED_RULES = {
     # 'OCEAN_SST_CHANGE']) (full-CONUS HRRR 48 h on 2026-10-21).
     "OCEAN_SST": "fields/ocean_sst where xland > 1.5 and lakemask < 0.5, else NaN",
     "OCEAN_SST_CHANGE": "fields/ocean_sst_change where xland > 1.5 and lakemask < 0.5, else NaN",
+    # The lake columns' history rows (sf_lake_physics = 1) are reductions of
+    # the lake carriers, built fresh at each frame by
+    # gpuwm.core.lake.lake_history_fields, so no carrier identity can match
+    # them either.  Named breakage: every [devices] split of a lake domain,
+    # the wheel's own HRRR recipe included, refused its first frame with
+    # ShortFrameRefused(['LAKE_ICEFRAC', ..., 'SNOWDP2D']) from 3.0.8, when
+    # the rows joined the resident history, to 3.0.14.
+    **{name: "gpuwm.core.lake.lake_history_fields over fields/lake_columns, "
+             "fields/lake_static and fields/lakemask"
+       for name in _LAKE_HISTORY},
 }
 
 _OCEAN_DIAGNOSTIC_ROWS = {"OCEAN_SST": "fields/ocean_sst",
                           "OCEAN_SST_CHANGE": "fields/ocean_sst_change"}
+
+_LAKE_HISTORY_ROWS = tuple(_LAKE_HISTORY)
 
 #: WRF history rows gpuwm emits UNCONDITIONALLY and fills with exact zeros
 #: when the producing scheme is absent.  ``RAINSH`` is always in this set --
@@ -664,6 +677,9 @@ def _domain_row_shape(shape, template_hw, domain_hw) -> tuple[int, ...]:
 _DIAGNOSTIC_PRODUCERS = {
     "XKMH": ("scratch", "smag_km"),
     "XKHH": ("scratch", "smag_kh"),
+    "V_ICE": ("scratch", "p3_vmi"),
+    "D_ICE": ("scratch", "p3_di"),
+    "RHO_ICE": ("scratch", "p3_rhopo"),
     "v_ice": ("scratch", "p3_vmi"),
     "d_ice": ("scratch", "p3_di"),
     "rho_ice": ("scratch", "p3_rhopo"),
@@ -749,12 +765,12 @@ def diagnostic_members(obj) -> dict:
         elif hasattr(held, "shape"):
             members[f"diag/{attr}"] = held
     # P3 writes these output-only arrays directly in canonical scratch,
-    # without a driver bundle. Only MP52 publishes the category diagnostics.
-    if getattr(obj, "qi2", None) is not None:
-        for name in ("v_ice", "d_ice", "rho_ice", "v_ice2", "d_ice2", "rho_ice2"):
-            producer = _producer_array(obj, name)
-            if producer is not None:
-                members[f"diag/{name}"] = producer
+    # without a driver bundle. Match the history writer's package selection.
+    from gpuwm.io.history_layout import p3_history_diagnostics
+    for name, _ in p3_history_diagnostics(obj):
+        producer = _producer_array(obj, name)
+        if producer is not None:
+            members[f"diag/{name}"] = producer
     return {key: value for key, value in members.items() if value is not None}
 
 
@@ -943,7 +959,10 @@ class StoreFrame:
                        "PSFC": ("state/php", "state/p"),
                        "FS_GEN_IDMAX": ("fire/spotting.control",),
                        **{row: (key, "fields/xland", "fields/lakemask")
-                          for row, key in _OCEAN_DIAGNOSTIC_ROWS.items()}}
+                          for row, key in _OCEAN_DIAGNOSTIC_ROWS.items()},
+                       **{row: ("fields/lake_columns", "fields/lake_static",
+                                "fields/lakemask")
+                          for row in _LAKE_HISTORY_ROWS}}
 
     def store_keys(self, *, temperature_snapshot=False) -> tuple[str, ...]:
         """Every store member :meth:`fields` reads, in frame order."""
@@ -1045,6 +1064,7 @@ class StoreFrame:
         store = self._host_members(
             self.store_keys(temperature_snapshot=temperature_snapshot))
         out: dict[str, np.ndarray] = {}
+        lake_rows = None
         for name in plan.order:
             kind = plan.source[name]
             if name == "T" and temperature_snapshot:
@@ -1108,6 +1128,19 @@ class StoreFrame:
                               else store["fields/ocean_sst_change"])
                     np.copyto(dst, source, where=wet)
                     out[name] = dst
+                elif name in _LAKE_HISTORY_ROWS:
+                    # lake_history_fields' own rule, on the host copy, in
+                    # the resident frame's order of float32 additions
+                    # (gpuwm.core.lake.layer_sum), once for all seven rows.
+                    if lake_rows is None:
+                        from gpuwm.core.lake import lake_history_fields
+                        lake_rows = lake_history_fields(
+                            {"lake_columns": np.asarray(store["fields/lake_columns"]),
+                             "lake_static": np.asarray(store["fields/lake_static"]),
+                             "lakemask": np.asarray(store["fields/lakemask"])},
+                            xp=np)
+                    np.copyto(self._dst[name], lake_rows[name])
+                    out[name] = self._dst[name]
                 else:                                  # unreachable by _DERIVED_RULES
                     raise KeyError(f"no host rule for derived field {name}")
             else:

@@ -13,7 +13,7 @@
       "keep_alive": true,
       "throttle": {"statuses": [429, 503], "codes": [], "first_wait_s": 2, "max_wait_s": 60, "budget_s": 600},
       "transfer": {"idle_s": 20, "slow_after_s": 6, "slow_below_bytes_per_s": 200000, "fresh_connections": 2, "wide_files_in_flight": 24, "wide_below_bytes_per_s": 1000000, "sample": 10, "sample_min_bytes": 500000},
-      "why": "DWD's open-data server serves a new ICON cycle slowly on some nights. 2026-11-11 02:00-05:30Z it served the 00Z cycle at a median 3.9 s per 3.3 MB object (0.6-0.7 MB/s per file, single objects up to 54 s at 50-70 kB/s) against 1.3 s (2.5 MB/s) on a normal night, so a WOOF ICON start (236 objects, 732 MB, 10 files in flight) took 132-190 s instead of 35 s. The slowness was per connection, not a limit on this client: one connection from one host got 67-159 kB/s while ten connections from another host each got about 700 kB/s. So: a connection that waits 20 s for a byte, or averages under 200 kB/s after 6 s (about the slowest 5 percent of files that night, none on a normal night), asks for the rest of its file by byte range on a fresh connection, at most twice per file, and no byte is fetched twice. And once the last 10 files of at least 1 MB averaged under 1.0 MB/s, up to 24 files move at once: over files of 1 MB and more, normal nights (four ICON starts, 2026-11-11) never went below 1.30 MB/s over any 10 files and slow ones began at 0.46-0.63 MB/s; with the small invariants counted, a normal night's first ten read 1.19 MB/s and widened. Polite by bytes: 24 connections at that night's 0.6-0.7 MB/s draw 14-17 MB/s, less than the 21 MB/s ten connections draw on a normal night, and a fast night keeps ten. Connections, measured on WOOF run_7e63dba1265397ed (26 Nov 2026, ICON-D2 600 x 500 km, 6 h, a us-east-2 box): 4,796 one-message objects of 0.07-0.8 MB, ten in flight, each in its own object-door process on a new TCP and TLS connection; every object paid about 1.2 s before its first useful byte (68 kB in 1.15 s, 650 kB in 1.64 s, fitted 1.23 s + bytes at 1.5 MB/s), so ten connections moved 6 objects and 3.9 MB a second and the fetch was 15.5 of the run's 18 minutes; the widening never fired, because no object reached the 1 MB sample floor. So whole-object GETs stream on kept-alive connections (keep_alive), which pay the TLS set-up once per connection, not once per object, and at most ten of this host's files are in flight on a normal night whatever the box's width row says (concurrent). DWD publishes no connection or rate limit for opendata.dwd.de (its README.txt, the open-data help pages and the legal notice: free, no registration, CC BY 4.0); ten kept-alive connections open fewer connections a minute than ten closed ones did. A 429 or 503 is the host asking for less: each further ask of that file waits a doubling, jittered 2-60 s, for up to 600 s per file (throttle), instead of four asks in 30 s and a failed start. The widening's sample floor is 0.5 MB (was 1 MB): the floor kept out files whose seconds were mostly a new connection's set-up, and kept-alive connections have none to speak of, so ICON-D2's 0.6-0.8 MB model levels now count. Staged run_2431853fe80d0ffb (26 Nov 09:17Z, same shape, kept-alive): the fixed part per object fell from 1.23 s to 0.46 s (smallest object 1.15 s -> 0.32 s), but DWD served each connection at 0.30 MB/s against 1.54 MB/s at 07:44Z (ICON-EU on the same release 119 s against 68 s; from a home test host at 09:32Z a kept-alive object took 2.5 s against 0.25 s at 08:40Z), and with no object over 1 MB the pool stayed at ten. At 0.30 MB/s 24 connections draw about 7 MB/s, a third of what ten draw on a normal night."
+      "why": "DWD's open-data server serves a new ICON cycle slowly on some nights. 2026-11-11 02:00-05:30Z it served the 00Z cycle at a median 3.9 s per 3.3 MB object (0.6-0.7 MB/s per file, single objects up to 54 s at 50-70 kB/s) against 1.3 s (2.5 MB/s) on a normal night, so a WOOF ICON start (236 objects, 732 MB, 10 files in flight) took 132-190 s instead of 35 s. The slowness was per connection, not a limit on this client: one connection from one host got 67-159 kB/s while ten connections from another host each got about 700 kB/s. So: a connection that waits 20 s for a byte, or averages under 200 kB/s after 6 s (about the slowest 5 percent of files that night, none on a normal night), asks for the rest of its file by byte range on a fresh connection, at most twice per file, and no byte is fetched twice. And once the last 10 files of at least 1 MB averaged under 1.0 MB/s, up to 24 files move at once: over files of 1 MB and more, normal nights (four ICON starts, 2026-11-11) never went below 1.30 MB/s over any 10 files and slow ones began at 0.46-0.63 MB/s; with the small invariants counted, a normal night's first ten read 1.19 MB/s and widened. Polite by bytes: 24 connections at that night's 0.6-0.7 MB/s draw 14-17 MB/s, less than the 21 MB/s ten connections draw on a normal night, and a fast night keeps ten. Connections, measured on a recorded run (26 Nov 2026, ICON-D2 600 x 500 km, 6 h, a us-east-2 box): 4,796 one-message objects of 0.07-0.8 MB, ten in flight, each in its own object-door process on a new TCP and TLS connection; every object paid about 1.2 s before its first useful byte (68 kB in 1.15 s, 650 kB in 1.64 s, fitted 1.23 s + bytes at 1.5 MB/s), so ten connections moved 6 objects and 3.9 MB a second and the fetch was 15.5 of the run's 18 minutes; the widening never fired, because no object reached the 1 MB sample floor. So whole-object GETs stream on kept-alive connections (keep_alive), which pay the TLS set-up once per connection, not once per object, and at most ten of this host's files are in flight on a normal night whatever the box's width row says (concurrent). DWD publishes no connection or rate limit for opendata.dwd.de (its README.txt, the open-data help pages and the legal notice: free, no registration, CC BY 4.0); ten kept-alive connections open fewer connections a minute than ten closed ones did. A 429 or 503 is the host asking for less: each further ask of that file waits a doubling, jittered 2-60 s, for up to 600 s per file (throttle), instead of four asks in 30 s and a failed start. The widening's sample floor is 0.5 MB (was 1 MB): the floor kept out files whose seconds were mostly a new connection's set-up, and kept-alive connections have none to speak of, so ICON-D2's 0.6-0.8 MB model levels now count. Staged the recorded run (26 Nov 09:17Z, same shape, kept-alive): the fixed part per object fell from 1.23 s to 0.46 s (smallest object 1.15 s -> 0.32 s), but DWD served each connection at 0.30 MB/s against 1.54 MB/s at 07:44Z (ICON-EU on the same release 119 s against 68 s; from a home test host at 09:32Z a kept-alive object took 2.5 s against 0.25 s at 08:40Z), and with no object over 1 MB the pool stayed at ten. At 0.30 MB/s 24 connections draw about 7 MB/s, a third of what ten draw on a normal night."
     },
     "nomads.ncep.noaa.gov": {
       "concurrent": 2,
@@ -681,6 +681,10 @@
           "steps": [
             [
               120,
+              1
+            ],
+            [
+              384,
               3
             ]
           ]
@@ -694,12 +698,110 @@
           "primary": true,
           "leads": "all",
           "path": "gfs.{YYYYMMDD}/{HH}/atmos/gfs.t{HH}z.pgrb2.0p25.f{FFF}",
-          "idx_sidecar": ".idx"
+          "idx_sidecar": ".idx",
+          "record_index": {
+            "format": "ncep-idx",
+            "select": [
+              [
+                "HGT",
+                "[0-9.]+ mb"
+              ],
+              [
+                "TMP",
+                "[0-9.]+ mb"
+              ],
+              [
+                "SPFH",
+                "[0-9.]+ mb"
+              ],
+              [
+                "UGRD",
+                "[0-9.]+ mb"
+              ],
+              [
+                "VGRD",
+                "[0-9.]+ mb"
+              ],
+              [
+                "CLMR",
+                "[0-9.]+ mb"
+              ],
+              [
+                "ICMR",
+                "[0-9.]+ mb"
+              ],
+              [
+                "RWMR",
+                "[0-9.]+ mb"
+              ],
+              [
+                "SNMR",
+                "[0-9.]+ mb"
+              ],
+              [
+                "GRLE",
+                "[0-9.]+ mb"
+              ],
+              [
+                "PRES",
+                "surface"
+              ],
+              [
+                "HGT",
+                "surface"
+              ],
+              [
+                "TMP",
+                "surface"
+              ],
+              [
+                "LAND",
+                "surface"
+              ],
+              [
+                "ICEC",
+                "surface"
+              ],
+              [
+                "WEASD",
+                "surface"
+              ],
+              [
+                "TMP",
+                "2 m above ground"
+              ],
+              [
+                "SPFH",
+                "2 m above ground"
+              ],
+              [
+                "UGRD",
+                "10 m above ground"
+              ],
+              [
+                "VGRD",
+                "10 m above ground"
+              ],
+              [
+                "PRMSL",
+                "mean sea level"
+              ],
+              [
+                "TSOIL",
+                "[0-9.]+-[0-9.]+ m below ground"
+              ],
+              [
+                "SOILW",
+                "[0-9.]+-[0-9.]+ m below ground"
+              ]
+            ],
+            "why": "the records the packaged mapping rw-wps-gfs-pressure-grib2 binds, one pair per field so an index that lacks or renames one moves the object whole: height, temperature, specific humidity, wind and the five hydrometeor mixing ratios (CLMR, ICMR, RWMR, SNMR, GRLE) on every pressure level, surface pressure and height, skin temperature, land, sea ice, snow water, 2 m temperature and humidity, 10 m wind, mean sea-level pressure and the four Noah soil layers' temperature and moisture"
+          }
         }
       ],
       "record_subset": {
-        "supported": false,
-        "why": "Whole pressure GRIB2 retains all five hydrometeor species"
+        "supported": true,
+        "why": "every fetch takes only the records the packaged mapping binds, by the .idx beside each object (the file row's record_index), the five hydrometeor species on every pressure level among them; an index no endpoint serves, or one that lists no record for a selected field, moves that object whole and says so. Breakage it closes: the HRRR start under GFS edges (gpuwm domain --initial-source) moved 2.4 GiB of whole 0.25-degree files for a 12 h window, 111 s of a 172 s prepare on a home link"
       },
       "prep": {
         "source": "gfs-pressure",
@@ -2634,7 +2736,7 @@
       "hosts": [
         {"name": "ecmwf", "base": "https://data.ecmwf.int/forecasts", "default": true, "retention_hours": 72, "why": "the publisher's own door, which keeps its last four days of cycles and publishes each one first; 72 h counted, measured 2026-09-25, so an older cycle goes straight to the mirror"},
         {"name": "aws", "base": "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com", "retention_hours": null, "why": "the mirror, which keeps every cycle the publisher's door has dropped: it serves a cycle past the door's window, and any cycle with --transport aws"},
-        {"name": "google", "base": "https://storage.googleapis.com/ecmwf-open-data", "retention_hours": null, "why": "the official open-data mirror, holding the same keys and bytes as the AWS mirror and every cycle back to at least 2025-01 (measured 2026-11-10, 206 on each range read); the last rung, so an older cycle has a second archive when the AWS mirror answers 503 SlowDown to every GET, as it did on 2026-11-10 (WOOF run_3a2359c356a18cbc)"}
+        {"name": "google", "base": "https://storage.googleapis.com/ecmwf-open-data", "retention_hours": null, "why": "the official open-data mirror, holding the same keys and bytes as the AWS mirror and every cycle back to at least 2025-01 (measured 2026-11-10, 206 on each range read); the last rung, so an older cycle has a second archive when the AWS mirror answers 503 SlowDown to every GET, as it did on 2026-11-10 (a recorded run)"}
       ],
       "host_note": "the 0.4 and 0.25 degree open sets use CC-BY-4.0. IFS publishes LATER than AIFS; a cycle whose aifs-single tree is complete may hold only a BUFR track file here.",
       "publication_era_note": "A13: intervals are inclusive at valid_from and exclusive at valid_until, in UTC. Layout, pressure level, soil layer and forecast horizon transitions were measured in the mirror listings and indexes. The earliest preparable cycle and refusal advice are derived from the first era without prep_refusal.",
@@ -3058,7 +3160,7 @@
           "base": "https://storage.googleapis.com/ecmwf-open-data",
           "default": true,
           "retention_hours": null,
-          "why": "the official open-data mirror, and an archive: measured 2026-11-10 it served the 2026-10-21 06Z 0.1-degree objects 20 days on and 0.25-degree oper, enfo and aifs-single cycles back to 2025-01 (206 on each range read), while the AWS mirror answered 503 SlowDown to every GET. The 72 h figure this row carried was wrong, and it left an older cycle with the AWS mirror alone (WOOF run_3a2359c356a18cbc). Measured 2026-10-24 from a rented box at 90 MB/s against 24 MB/s from the AWS mirror for the same 97 MB object"
+          "why": "the official open-data mirror, and an archive: measured 2026-11-10 it served the 2026-10-21 06Z 0.1-degree objects 20 days on and 0.25-degree oper, enfo and aifs-single cycles back to 2025-01 (206 on each range read), while the AWS mirror answered 503 SlowDown to every GET. The 72 h figure this row carried was wrong, and it left an older cycle with the AWS mirror alone (a recorded run). Measured 2026-10-24 from a rented box at 90 MB/s against 24 MB/s from the AWS mirror for the same 97 MB object"
         },
         {
           "name": "aws",
@@ -3260,7 +3362,7 @@
           "base": "https://storage.googleapis.com/ecmwf-open-data",
           "default": true,
           "retention_hours": null,
-          "why": "The official open-data mirror provides quoted strong object tags and rejects a mismatched If-Match. Live index and range requests verified 2026-10-02. Only a recent rolling window is assumed. It is also an archive, not a 72 h door: measured 2026-11-10 it served 0.25-degree enfo cycles 20 days old and older cycles back to 2025-01, while the AWS mirror answered 503 SlowDown to every GET (WOOF run_3a2359c356a18cbc)."
+          "why": "The official open-data mirror provides quoted strong object tags and rejects a mismatched If-Match. Live index and range requests verified 2026-10-02. Only a recent rolling window is assumed. It is also an archive, not a 72 h door: measured 2026-11-10 it served 0.25-degree enfo cycles 20 days old and older cycles back to 2025-01, while the AWS mirror answered 503 SlowDown to every GET (a recorded run)."
         },
         {
           "name": "aws",
@@ -3418,7 +3520,7 @@
       "hosts": [
         {"name": "ecmwf", "base": "https://data.ecmwf.int/forecasts", "default": true, "retention_hours": 72, "why": "the publisher's own door, which keeps its last four days of cycles and publishes each one first; 72 h counted, measured 2026-09-25, so an older cycle goes straight to the mirror"},
         {"name": "aws", "base": "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com", "retention_hours": null, "why": "the mirror, which keeps every cycle the publisher's door has dropped: it serves a cycle past the door's window, and any cycle with --transport aws"},
-        {"name": "google", "base": "https://storage.googleapis.com/ecmwf-open-data", "retention_hours": null, "why": "the official open-data mirror, holding the same keys and bytes as the AWS mirror and every cycle back to at least 2025-01 (measured 2026-11-10, 206 on each range read); the last rung, so an older cycle has a second archive when the AWS mirror answers 503 SlowDown to every GET, as it did on 2026-11-10 (WOOF run_3a2359c356a18cbc)"}
+        {"name": "google", "base": "https://storage.googleapis.com/ecmwf-open-data", "retention_hours": null, "why": "the official open-data mirror, holding the same keys and bytes as the AWS mirror and every cycle back to at least 2025-01 (measured 2026-11-10, 206 on each range read); the last rung, so an older cycle has a second archive when the AWS mirror answers 503 SlowDown to every GET, as it did on 2026-11-10 (a recorded run)"}
       ],
       "cycle_hours": [0, 6, 12, 18],
       "publication_lag": [

@@ -315,11 +315,27 @@ def close_numbers(mp_physics: int, masses: Mapping[str, object],
             land = None if xland is None else host(take(xland, idx, seed.shape))
             value = xp.asarray(_thompson_number_per_kg(
                 kind, host(qs), host(rs), host(ts), nwfa=aero, xland=land))
-        if not bool(xp.isfinite(value).all()) or bool((value <= 0).any()):
-            raise FloatingPointError(
-                f"the {number_name} closure produced a non-finite or non-positive "
-                f"number in {count} seeded cell(s); refusing rather than handing "
-                "the child a broken moment")
+        bad = ~xp.isfinite(value) | (value <= 0)
+        if bool(bad.any()):
+            # A trace mass at or below Thompson's activity floor R1 (a parent
+            # frame's 1e-45 kg/kg rain beside a zero count) overflows the
+            # size relation to NaN.  The scheme treats such a cell as holding
+            # none of the species, so its number is left as handed; a broken
+            # moment above the floor still refuses the child.
+            from gpuwm.core.thompson_entry import R1
+            if bool((bad & (qs > R1)).any()):
+                raise FloatingPointError(
+                    f"the {number_name} closure produced a non-finite or non-positive "
+                    f"number in {count} seeded cell(s); refusing rather than handing "
+                    "the child a broken moment")
+            keep = ~bad
+            trace = int(bad.sum())
+            receipt["species"][number_name] = count - trace
+            receipt[f"{kind}_number_seed"] = {"seeded_cells": count - trace,
+                                              "trace_cells_left": trace}
+            receipt["cells_total"] -= trace
+            idx = tuple(i[keep] for i in idx)
+            value = value[keep]
         n[idx] = value.astype(n.dtype)
     if mp in (8, 28) and bound_thompson:
         _bound_thompson_numbers(masses, numbers, rho=rho, at=at,

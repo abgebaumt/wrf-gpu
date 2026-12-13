@@ -375,6 +375,11 @@ def _pack_lanes(store, names, sources, *, ncol, n, index, nz):
             raise ValueError(f"GFL level source {name} must be [k <= {kme}, {ncol}] columns, got {source.shape}")
         keep.append(source)
         pointers.append(source.data.ptr); levels.append(source.size // ncol)
+    if n == 0:
+        # No active column (a cumulus_active_column mask with none set): nothing to gather, the
+        # store stays 0. The pack kernel's slab count is (n+127)/128, so n = 0 divided by zero
+        # and read sources[] at a garbage field index: cudaErrorIllegalAddress.
+        return keep
     total = len(names) * store.shape[1] * kme * 128
     pack, _ = _kernels()
     pack((min(65535, -(-total // 256)),), (256,),

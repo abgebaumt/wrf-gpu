@@ -455,7 +455,7 @@ def test_replay_metadata_never_hides_changed_scientific_data(tmp_path, monkeypat
 # ---------------------------------------------------------------------------
 # `gpuwm go --prepared-root PREFIX --restart` binds a restored prefix
 # ---------------------------------------------------------------------------
-# THE BREAKAGE (run_515470d250a1060a, 2026-10-26, GFS streamed 3 km, gpuwm
+# THE BREAKAGE (the recorded run, 2026-10-26, GFS streamed 3 km, gpuwm
 # 2.9.7): a checkpoint taken while the boundaries streamed stores a forcing
 # prefix with no seal document, and resolve_bundle refused it as "carries
 # none of proof.json, receipt.json", so neither a same-box retry nor a spot

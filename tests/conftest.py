@@ -882,6 +882,29 @@ def pytest_collection_modifyitems(config, items):
 
 
 @pytest.fixture
+def path_budget_root(tmp_path_factory):
+    """A unique short root for tests that reproduce exact Windows path lengths.
+
+    The usual per-test directory repeats 30 characters of the test name.
+    That alone can consume the remaining space under the requested parent.
+    """
+    return tmp_path_factory.mktemp("w")
+
+
+@pytest.fixture
+def _posted_gfs_cycle(monkeypatch):
+    """These dry runs inspect commands for a fixed, already posted cycle.
+
+    Asking the live archive can exit 75 before the commands are printed.
+    Keep the readiness window and routing real, including the first probe.
+    """
+    from gpuwm import fetch_endpoints
+
+    monkeypatch.setattr(fetch_endpoints, "settled_object_answer",
+                        lambda url, *, missing_path=False: True)
+
+
+@pytest.fixture
 def classic_history_frames(monkeypatch):
     """History frames written and priced as classic CDF-2 (``--history-compression none``).
 
@@ -936,6 +959,42 @@ def _isolated_fetch_connection_slots(tmp_path_factory):
         os.environ.pop(fetch_connections.DIRECTORY_ENV, None)
     else:
         os.environ[fetch_connections.DIRECTORY_ENV] = previous
+
+
+#: Variables a door writes into this process's own environment for the work it starts: a door's --scale terms
+#: (gpuwm.colour_scales.install) and gpuwm go --hosts (gpuwm.go_cli.go_main, experimental).
+_DOOR_WRITTEN_ENVIRONMENT = ("RUSTWX_SCALES", "GPUWM_HOSTS")
+
+
+@pytest.fixture(autouse=True)
+def _door_written_environment_restored():
+    """Restore what a door wrote into os.environ once the test ends.
+
+    THE BREAKAGE THIS PREVENTS (public Stage 1 at 3.0.15): a test that ran a door with --scale left RUSTWX_SCALES set
+    (monkeypatch.delenv(raising=False) on an absent name records nothing to restore), and a later test on the same
+    worker, test_render_products_reaches_the_render_command_verbatim, failed in the full suite only.
+    """
+    saved = {name: os.environ.get(name) for name in _DOOR_WRITTEN_ENVIRONMENT}
+    yield
+    for name, value in saved.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+
+
+@pytest.fixture(autouse=True)
+def _isolated_fetch_store(tmp_path_factory, monkeypatch):
+    """Give every test its own box fetch store (gpuwm.fetch_store).
+
+    The store is shared by every fetch on a machine by design, so without
+    this one test's stand-in bytes for a cycle's object would be linked into
+    the next test's folder, and a suite run would leave objects at the top of
+    the temp file system.
+    """
+    from gpuwm import fetch_store
+
+    monkeypatch.setenv(fetch_store.STORE_ENV, str(tmp_path_factory.mktemp("fetch-store")))
 
 
 @pytest.fixture(autouse=True)

@@ -36,6 +36,7 @@ from gpuwm.gui import runs
 from gpuwm.gui.server import build_server, serve_in_thread
 from gpuwm.source_availability import (ProbeSession, availability, opening_start, page_latest,
                                        page_start_check, publication_refusal)
+from gui_test_browser import browser_api, launch_chromium
 from test_gui_server import FakeRunner, request
 
 LIVE = datetime(2026, 9, 26, 6, 4)
@@ -1714,15 +1715,30 @@ def test_an_events_button_waits_for_the_check_of_a_recent_start_and_sends_a_queu
 def _browser():
     """Headless Chrome through Playwright, or a skip where this machine has neither."""
 
-    sync_api = pytest.importorskip("playwright.sync_api")
+    sync_api = browser_api()
     playwright = sync_api.sync_playwright().start()
-    for options in ({}, {"channel": "chrome"}, {"channel": "msedge"}):
-        try:
-            return playwright, playwright.chromium.launch(headless=True, **options)
-        except Exception:  # noqa: BLE001 - try the next browser this machine may have
-            continue
-    playwright.stop()
-    pytest.skip("no headless Chromium, Chrome or Edge on this machine")
+    browser = None
+    try:
+        browser = launch_chromium(playwright, (None, "chrome", "msedge"))
+        return playwright, browser
+    finally:
+        if browser is None:
+            playwright.stop()
+
+
+def test_browser_launch_failure_is_not_a_missing_executable(monkeypatch):
+    """A broken installed browser must fail every check that depends on it."""
+    sync_api = browser_api()
+
+    def broken_launch(self, **options):
+        raise sync_api.Error("browser exited during startup")
+
+    monkeypatch.setattr(sync_api.BrowserType, "launch", broken_launch)
+    try:
+        with pytest.raises(sync_api.Error, match="browser exited during startup"):
+            _browser()
+    except pytest.skip.Exception as exc:
+        pytest.fail(f"browser crash reported as a missing dependency: {exc}")
 
 
 @pytest.fixture()

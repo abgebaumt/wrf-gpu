@@ -477,7 +477,7 @@ def _validate_target_contract(
     d01; every child is built from its parent by the shared native
     hierarchy (``source_hierarchy``), the same code the HRRR door runs
     for ``max_dom = 1..21``.  Refusing a fifth domain named no breakage
-    (WOOF 2026-11-10, run_c8297bf7540c928d: a 9 km -> 40 m five-domain
+    (WOOF 2026-11-10, the recorded run: a 9 km -> 40 m five-domain
     LES ladder from IFS 0.1 deg was refused here after its box was
     rented, while the same ladder runs from HRRR).  What is refused is
     more than WRF's own ``max_domains`` (21), the size of every
@@ -1025,6 +1025,14 @@ class _PostedMappedSource:
         inland-water cells and forecast differently by cache state.
         """
 
+        # A whole cycle posts together. Its leads can land one at a time,
+        # but the publication estimate must not truncate the inland mean.
+        # An early five-lead cycle used one time before its scheduled
+        # release and all five afterwards, shifting water by up to 2.72 K.
+        # The reader still waits for and verifies each selected marker.
+        if self.schedule.get("shape") == "whole_cycle":
+            return len(self.leads)
+
         if now is None:
             from datetime import datetime, timezone
 
@@ -1505,6 +1513,37 @@ def _seal_posted_mapped(posted_source, *, writer, plan, mapping_contract,
     }
 
 
+#: The outside start's lake-ice choice on a blended start: the GFS route's own default
+#: (gpuwm.case_data.GFS_LAKE_ICE_CHOICES[0], gpuwm.ingest.lake_ice).
+BLEND_OUTSIDE_LAKE_ICE = "observed"
+
+
+def _blend_outside_lake_ice(met, *, grid, lake, dx_m, valid_time):
+    """A blended start's outside (GFS) start with its lakes frozen from the observed daily analysis.
+
+    The GFS route freezes the lakes GFS does not resolve from IMS (gpuwm.ingest.lake_ice); the staged
+    chain that gives a blend its outside start does not.  Breakage it closes: a blend across HRRR's edge
+    in winter started the small lakes beyond HRRR's grid (Canada) open under a frozen landscape, where a
+    plain GFS start of the same domain froze them.  HRRR's own lake ice stays inside, as on an HRRR
+    start.  The provider asks for nothing when the domain has no lake cells and falls back loudly,
+    for this run only, when no analysis can be read.  Returns ``(met, receipt)``."""
+    from dataclasses import replace
+    from gpuwm.ingest.lake_ice import resolve_lake_ice_provider
+    where = f"the blended start's outside {valid_time:%Y-%m-%d %H} UTC"
+    provider = resolve_lake_ice_provider(BLEND_OUTSIDE_LAKE_ICE, valid_time, where=where)
+    lat, lon = grid.latlon_mass()
+    skin = getattr(met, "water_temperature", None)
+    fields, capped, receipt = provider.freeze(
+        met.fields, met.fields["SKINTEMP"] if skin is None else skin, lat=lat, lon=lon,
+        lake_mask=lake, dx_m=dx_m, where=where)
+    if fields is met.fields:
+        return met, receipt
+    changes = {"fields": fields}
+    if skin is not None:
+        changes["water_temperature"] = np.asarray(capped).astype(np.asarray(skin).dtype)
+    return replace(met, **changes), receipt
+
+
 @preprocess_math_call
 class _EarlyInitialDecode:
     """The separate initial analysis, decoded beside the boundary source.
@@ -1552,6 +1591,47 @@ class _EarlyInitialDecode:
             self._stack.close()
 
 
+class _StepClock:
+    """Wall seconds between named marks of one stage, and of parts inside them.
+
+    ``mark(name)`` closes the step that began at the previous mark (or at
+    the clock's start); ``part(name)`` adds a nested span's seconds to a
+    total of its own, so a step can say what inside it took the time.
+    """
+
+    def __init__(self, started: float):
+        self._last = float(started)
+        self.steps: list[dict[str, object]] = []
+        self.parts: dict[str, dict[str, float]] = {}
+
+    def mark(self, name: str) -> None:
+        now = time.perf_counter()
+        self.steps.append({"step": name, "seconds": round(now - self._last, 3)})
+        self._last = now
+
+    @contextlib.contextmanager
+    def part(self, name: str):
+        began = time.perf_counter()
+        try:
+            yield
+        finally:
+            row = self.parts.setdefault(name, {"calls": 0, "seconds": 0.0})
+            row["calls"] += 1
+            row["seconds"] = round(row["seconds"] + time.perf_counter() - began, 3)
+
+    def receipt(self) -> dict[str, object]:
+        return {"steps": list(self.steps), "parts": dict(self.parts)}
+
+    def say(self) -> None:
+        """One line on the preparation's log, so a stopped run still says it."""
+        if not self.steps:
+            return
+        words = ", ".join(f"{row['step']} {row['seconds']:.1f} s" for row in self.steps)
+        parts = "".join(f"; {name} {row['seconds']:.1f} s in {row['calls']} call(s)"
+                        for name, row in self.parts.items())
+        print(f"prepare: start state steps: {words}{parts}", file=sys.stderr, flush=True)
+
+
 def prepare_mapped_wrf(
     *,
     composition: str | Path,
@@ -1581,6 +1661,7 @@ def prepare_mapped_wrf(
     statics_corridor=None,
     as_posted: str | Path | None = None,
     initial_inputs: str | Path | None = None,
+    member_anomaly: str | Path | None = None,
     storm_merge: dict | None = None,
     vortex_init: dict | None = None,
     _source_manifest: str | Path | None = None,
@@ -1912,6 +1993,18 @@ def prepare_mapped_wrf(
         exp, "mapped-adapter prepared-cache")
     hierarchy = len(exp.domains) > 1
     initial_request = None
+    # A roster member's large-scale anomaly (gpuwm.ensemble.roster_anomaly),
+    # added to every mapped forcing time it names before real initialization.
+    anomaly = None
+    if member_anomaly is not None:
+        if hierarchy:
+            raise ValueError("a roster member's anomaly is prepared on one domain; "
+                             "a domain tree would start its children unperturbed")
+        if physical_input_store is not None or physical_input_provider is not None:
+            raise ValueError("a roster member's anomaly and a physical member store "
+                             "would both replace the mapped state")
+        from gpuwm.ensemble.roster_anomaly import open_member_anomaly
+        anomaly = open_member_anomaly(member_anomaly)
     storm_merge_binding = storm_merge_evidence = None
     vortex_binding = vortex_evidence = None
     if vortex_init is not None and storm_merge is not None:
@@ -1933,15 +2026,20 @@ def prepare_mapped_wrf(
             raise ValueError("separate initial inputs currently require a complete "
                              "single-domain forcing window; a tree needs the "
                              "analysis propagated into each child's initial state")
-        if as_posted is not None:
-            # Named breakage (2.9.4 rolling, HRRR recipe with --initial-inputs on
-            # the rap-native route): this refusal used to name a tree that was
-            # not there.  The as-posted head binds forcing leads as they post,
-            # so the window the separate start is checked against is not whole.
-            raise ValueError("separate initial inputs need the complete forcing window "
-                             "before the start, and this run fetches its forcing as it "
-                             "posts; run with --whole-cycle to fetch the whole window "
-                             "first")
+        # As posted, a single domain takes its separate start too: the start
+        # state is built from the analysis and the window's first lead (both
+        # down before the preparation starts), the later leads build the
+        # boundary as they post, and nothing reads the whole window first.
+        # Retired guard (2.9.4 refusal "separate initial inputs need the
+        # complete forcing window before the start"): it held every HRRR-
+        # inside start under GFS or ECMWF edges to the window's LAST lead
+        # (a storm-scale ensemble, 10 Dec 2026: a8ifs prepared from 65.2 s
+        # although its start lead and analysis were down by about 10 s).
+        if as_posted is not None and boundary_prestage is not None:
+            # The resident prestage builds every boundary time before it
+            # suspends the analysis; it has no posted window to wait on.
+            raise ValueError("the resident boundary prestage prepares a complete forcing "
+                             "window; run with --whole-cycle to fetch the whole window first")
         if physical_input_store is not None or physical_input_provider is not None:
             # A physical member store replaces every knot's interpolated
             # state, the start included, so the separate analysis would be
@@ -2050,9 +2148,32 @@ def prepare_mapped_wrf(
 
     posted_source = None
     early_initial = None
+    # A blended start (gpuwm.initial_blend): the inside analysis is decoded
+    # and mapped on the grid with its off-source points clamped onto the
+    # source's inset lattice; the weights are checked before anything is
+    # decoded.  Every other start reads the grid itself.
+    start_blend = None
+    decode_grids = grids
+    if isinstance(initial_request, Mapping) and initial_request.get("blend"):
+        from gpuwm.initial_blend import BlendRefusal, blend_row, check_domain, clamped_grid
+        if hierarchy:
+            raise ValueError("a blended start covers one domain; this configuration has "
+                             f"{len(grids)} grids. Next: start the nested run from one source")
+        row = blend_row(initial_request["blend"])
+        try:
+            weights = check_domain(row, grid, spec_bdy_width=int(cfg.spec_bdy_width))
+        except BlendRefusal as refusal:
+            from gpuwm.ingest.source_coverage import SourceCoverageRefusal
+            raise SourceCoverageRefusal(
+                str(refusal), remedy="remedy: start the run from the boundary source "
+                "(no initial_source), or move the domain under the inside source's grid.") from None
+        map_grid, moved = clamped_grid(row, grid)
+        start_blend = SimpleNamespace(row=row, weights=weights, map_grid=map_grid,
+                                      clamped_points=moved)
+        decode_grids = (map_grid,)
     if initial_request is not None and boundary_prestage is None:
         early_initial = _EarlyInitialDecode(
-            initial_request, output_parent=output_root.parent, grids=grids,
+            initial_request, output_parent=output_root.parent, grids=decode_grids,
             valid_time=exp.start_time, workers=preprocess_workers,
             decoders=decoders)
         import atexit
@@ -2260,12 +2381,18 @@ def prepare_mapped_wrf(
     # THE COORDINATE, BEFORE ANYTHING IS BUILT ON IT.  The same call the
     # other source doors make, in the same place: root terrain in hand,
     # nothing yet built on a vertical coordinate.
-    exp, vertical_adaptation = adapt_experiment_for_statics(
-        exp, grids, root_terrain=static["HGT_M"],
-        static_catalog=_survey_static_catalog(
-            exp, wps_namelist, geog_root, static_highres),
-        static_highres=static_highres, announce=_announce_adaptation,
-        statics_corridor=statics_corridor)
+    # Each call between the terrain window and root init names itself: an
+    # ICON Regional prepare spent 32 s to 302 s here with no event, and
+    # nobody could say which call.
+    with prep_stage("static_survey", label="Survey child static catalog"):
+        _child_static_catalog = _survey_static_catalog(
+            exp, wps_namelist, geog_root, static_highres)
+    with prep_stage("vertical_adaptation", label="Fit vertical coordinate to terrain"):
+        exp, vertical_adaptation = adapt_experiment_for_statics(
+            exp, grids, root_terrain=static["HGT_M"],
+            static_catalog=_child_static_catalog,
+            static_highres=static_highres, announce=_announce_adaptation,
+            statics_corridor=statics_corridor)
     cfg = exp.root.run
 
     # Priced from the decoded composition, before the first device
@@ -2274,12 +2401,13 @@ def prepare_mapped_wrf(
     # named CPU fallback or refusal. A
     # backend already on the CPU is not priced.  The card is read again
     # here: the decode took minutes and the card may be shared.
-    preprocess = admit_preparation(
-        preprocess,
-        lambda: price_forcing_preparation(
-            "mapped", exp, snapshots,
-            boundary_species=mapping_boundary_species(mapping_contract)),
-        workers=preprocess_workers)
+    with prep_stage("prep_admission", label="Price and admit preparation (reads the first forcing time)"):
+        preprocess = admit_preparation(
+            preprocess,
+            lambda: price_forcing_preparation(
+                "mapped", exp, snapshots,
+                boundary_species=mapping_boundary_species(mapping_contract)),
+            workers=preprocess_workers)
     # The start time is built before the head exists, so no forecast sits
     # beside it: it takes the whole card when the build fits there, and
     # its result moves to the host before the head (start_time_backend).
@@ -2303,19 +2431,25 @@ def prepare_mapped_wrf(
             raise ValueError('NUDGING_UNSEALED_ANALYSIS_IDENTITY: an as-posted input plan changes its source digest at seal; prepare the complete source window before nudging')
         chain_tree = False  # selected nests need analyses from the complete hierarchy join
     # The same declared policy reaches the root and every child catalog.
-    water_statics = WaterTemperatureStatics.for_route(
-        route=_WATER_ROUTE, policy=case_policy["water_temperature_policy"],
-        landmask=static["LANDMASK"], lu_index=static["LU_INDEX"],
-        landuse_attrs=selection.landuse_global_attrs())
-    # Inland water the source does not resolve takes the forcing's
-    # daily-mean 2 m air temperature (WRF use_tavg_for_tsk).
-    water_statics = with_inland_air_temperature(
-        water_statics, snapshots, hours=inland_air_mean_hours)
+    with prep_stage("water_statics", label="Water temperature statics"):
+        water_statics = WaterTemperatureStatics.for_route(
+            route=_WATER_ROUTE, policy=case_policy["water_temperature_policy"],
+            landmask=static["LANDMASK"], lu_index=static["LU_INDEX"],
+            landuse_attrs=selection.landuse_global_attrs())
+        # Inland water the source does not resolve takes the forcing's
+        # daily-mean 2 m air temperature (WRF use_tavg_for_tsk).
+        water_statics = with_inland_air_temperature(
+            water_statics, snapshots, hours=inland_air_mean_hours)
     with prep_stage("root_initialize", label="Initialize root forcing states",
                     backend=str(preprocess_receipt["backend"]),
                     count=(len(snapshots) if hierarchy and not chain_tree
                            else 1)):
         initialize_started = time.perf_counter()
+        # Where the start state's wall goes, step by step (the forcing-time
+        # builds alone left about 38 s of a 71.6 s start unattributed on the
+        # storm-scale member a8ifs, 2026-12-10).  Written beside the
+        # forcing timings in preparation-runtime.json; no array changes.
+        root_steps = _StepClock(initialize_started)
         # ONE forcing time is ever resident.  A single domain builds the
         # start time FIRST, writes it into the published head and releases
         # it, then builds each later time and writes each interval as soon
@@ -2408,7 +2542,7 @@ def prepare_mapped_wrf(
             nudging_writer = analysis_writer(output_root, exp, times, source_manifest_sha256)
 
         def build_forcing_time(index, *, source_override=None, aerosol_snapshot=None,
-                               backend=None):
+                               backend=None, map_grid=None):
             nonlocal physical_output
             backend = preprocess if backend is None else backend
             # One forcing time's build, unchanged: interpolate, initialize,
@@ -2436,10 +2570,34 @@ def prepare_mapped_wrf(
             # (geogrid) landmask; the mapped lane declares it like the ERA5
             # lanes so soil, skin, snow, and physics share one surface.
             if physical_input is None:
-                met = interpolate_era5_to_lambert(
-                    source, grid, backend=backend,
-                    target_landmask=np.asarray(static["LANDMASK"]) >= 0.5,
-                    water_temperature_statics=water_statics)
+                # map_grid: a blended start's inside source is read on the
+                # grid with its off-source points clamped onto the source's
+                # inset lattice (gpuwm.initial_blend.clamped_grid); every
+                # other build reads the grid itself.
+                def horizontal_step():
+                    return interpolate_era5_to_lambert(
+                        source, grid if map_grid is None else map_grid, backend=backend,
+                        target_landmask=np.asarray(static["LANDMASK"]) >= 0.5,
+                        water_temperature_statics=water_statics)
+                # The ensemble door's members of one start map each forcing
+                # time once (gpuwm.ensemble.shared_horizontal); the anomaly
+                # and the column stages below stay this member's own.
+                from gpuwm.ensemble import shared_horizontal
+                horizontal_bank = shared_horizontal.current()
+                if horizontal_bank is None:
+                    met = horizontal_step()
+                else:
+                    met = horizontal_bank.take(
+                        (index, str(source.valid_time), source_override is not None,
+                         map_grid is not None,
+                         str(getattr(backend, "name", type(backend).__name__))),
+                        horizontal_step)
+                if anomaly is not None:
+                    # On the domain's own mass points, also for a blend's
+                    # clamped inside read: the anomaly is a field over the domain.
+                    anomaly_lat, anomaly_lon = grid.latlon_mass()
+                    met = anomaly.apply(met, anomaly_lat, anomaly_lon, start_time=times[0])
+                    anomaly.write_receipt()
             else:
                 if source_override is not None:
                     # The member's captured fields would silently replace
@@ -2504,8 +2662,11 @@ def prepare_mapped_wrf(
                 state_backend="preprocess",
                 # Only the start time's result is kept below; every later
                 # time contributes its state to the boundaries.
+                # A blended start keeps the boundary source's own start whole:
+                # it is the outside of the blend.
                 boundary_only=(index != 0 or (
-                    initial_request is not None and source_override is None)),
+                    initial_request is not None and source_override is None
+                    and start_blend is None)),
                 boundary_species=boundary_species,
                 timing_report=column_timing,
                 **({"aerosol_snapshot": aerosol_snapshot}
@@ -2576,6 +2737,7 @@ def prepare_mapped_wrf(
                 initial_met, initial_result = build_forcing_time(0)
             start_preprocess = None
             forcing.add_state(initial_result.state, index=0)
+            root_steps.mark("start_time_build")
             if initial_request is not None:
                 from gpuwm.initial_source import decode_initial_analysis
                 boundary_head_backend = preprocess
@@ -2585,9 +2747,20 @@ def prepare_mapped_wrf(
                 # analysis is released here.
                 aerosol_met = (aerosol_donor_snapshot(initial_met)
                                if cfg.use_rap_aero_icbc else None)
+                if start_blend is not None:
+                    # The outside of the blend: the boundary source's own
+                    # start, whole, as a run without initial_source has it,
+                    # its lakes frozen from the observed analysis as the GFS
+                    # route freezes a GFS start's (_blend_outside_lake_ice).
+                    start_blend.outside_met, start_blend.lake_ice = _blend_outside_lake_ice(
+                        initial_met, grid=grid, lake=water_statics.lake,
+                        dx_m=float(cfg.dx), valid_time=times[0])
+                    start_blend.outside_result = initial_result
+                    root_steps.mark("outside_lake_ice")
                 initial_met = None
                 del initial_result
                 release_backend_memory(preprocess)
+                root_steps.mark("boundary_head_release")
                 if boundary_prestage is not None:
                     from gpuwm.ingest.preparation_workers import forcing_time_workers
                     prestage_workers = forcing_time_workers(
@@ -2606,13 +2779,19 @@ def prepare_mapped_wrf(
                         forcing=forcing, times=times, build=build_forcing_time,
                         release=lambda: release_backend_memory(preprocess),
                         workers=prestage_workers["workers"], output_root=output_root)
+                    if isinstance(initial_request, Mapping) and initial_request.get("blend"):
+                        # The resident prestage holds the boundary head only;
+                        # it has no outside start to blend into.
+                        raise ValueError("a blended start is not prepared on the resident "
+                                         "boundary prestage; prepare it in one pass")
                 try:
                     analysis_started = time.perf_counter()
                     with (early_initial.analysis() if early_initial is not None
                           else decode_initial_analysis(
                             initial_request, output_parent=output_root.parent,
-                            grids=grids, valid_time=exp.start_time,
+                            grids=decode_grids, valid_time=exp.start_time,
                             workers=preprocess_workers, decoders=decoders)) as analysis:
+                        root_steps.mark("initial_analysis_decode_wait")
                         if boundary_prestage is not None:
                             boundary_prestage.receipt["stages"].append({
                                 "name": "initial_analysis_decode",
@@ -2631,9 +2810,30 @@ def prepare_mapped_wrf(
                                 boundary_species=boundary_species),
                             workers=preprocess_workers)
                         preprocess_receipt = preprocess.receipt()
+                        root_steps.mark("initial_analysis_admission")
                         initial_met, initial_result = build_forcing_time(
                             0, source_override=analysis.snapshot,
-                            aerosol_snapshot=aerosol_met)
+                            aerosol_snapshot=aerosol_met,
+                            map_grid=(None if start_blend is None
+                                      else start_blend.map_grid))
+                        root_steps.mark("initial_analysis_build")
+                        if start_blend is not None:
+                            # outside + w * (inside - outside): the state in
+                            # the outside start's own arrays, the mapped
+                            # surface fields as a blended copy.  The soil is
+                            # blended below, from each start's own router.
+                            from gpuwm.initial_blend import StartBlender
+                            start_blend.inside_met = initial_met
+                            start_blend.blender = StartBlender(
+                                start_blend.row, start_blend.weights,
+                                start_blend.outside_result)
+                            root_steps.mark("start_blend_weights")
+                            initial_result = start_blend.blender.result(
+                                start_blend.outside_result, initial_result)
+                            root_steps.mark("start_blend_result")
+                            initial_met = start_blend.blender.value(
+                                "met", start_blend.outside_met, start_blend.inside_met)
+                            root_steps.mark("start_blend_met")
                         # The first boundary record is the start state's
                         # own coupling, its tendency running to the next
                         # boundary-source record: WRFDA da_update_bc's rule,
@@ -2641,6 +2841,7 @@ def prepare_mapped_wrf(
                         # boundary source's atmosphere at the start time.
                         forcing.replace_start_state(
                             initial_result.state, index=0)
+                        root_steps.mark("replace_start_state")
                         if boundary_prestage is not None:
                             boundary_prestage.complete(forcing, times)
                             boundary_prestage.receipt["forcing_stage_timings"] = forcing_timings
@@ -2657,12 +2858,14 @@ def prepare_mapped_wrf(
                 finally:
                     aerosol_met = None
                     release_backend_memory(boundary_head_backend)
+                root_steps.mark("initial_analysis_close")
             boundaries = None
         # The chem processes' preparation-time arrays (dust statics, sulfur
         # lat/lon), before the head is published; nothing on a chem-off
         # state (gpuwm/core/chem_statics.py).
         from gpuwm.core.chem_statics import attach_chem_statics
         attach_chem_statics(initial_result.state, grid, geog_root, selection)
+        root_steps.mark("chem_statics")
         # No lake skin override: the masked=both SKINTEMP chain with
         # static-landmask targets already yields water-source skin at lakes,
         # matching real.exe's no-TAVGSFC behavior, except inland water with no
@@ -2680,45 +2883,68 @@ def prepare_mapped_wrf(
         from gpuwm.core.landuse import (
             ruc_fractional_seaice as _ruc_fractional_seaice,
             seaice_threshold_of as _seaice_threshold_of)
-        soil = preprocess_land_surface_soil(
-            initial_met.fields,
-            # real.exe's adjust_for_seaice_pre/post keep the fraction under
-            # fractional_seaice = 1 (threshold 0.02) and snap to 0/1 at 0.5
-            # otherwise (module_soil_pre.F:216-219, :337-343, :392-393 of the HRRR
-            # v4.1.21 fork).
-            fractional_seaice=_ruc_fractional_seaice(cfg),
-            seaice_threshold=_seaice_threshold_of(cfg),
-            sf_surface_physics=int(cfg.sf_surface_physics),
-            # Resolved, not defaulted: see gpuwm/ingest/hrrr_physics.py.
-            num_soil_layers=soil_layer_count(cfg),
-            soil_type=door_reconciled_soil_category(
-                static, initial_met.fields, selection.landuse_global_attrs(),
-                route="mapped source"),
-            deep_soil_temperature=static["TMN"],
-            soil_layer_contract=initial_soil_contract,
-            landmask=static["LANDMASK"],
-            # Land the source holds no land for takes the column the
-            # router builds (gpuwm/ingest/soil.py: island_soil_columns).
-            soil_no_source_land=getattr(
-                initial_met, "soil_no_source_land", None),
-            terrain=static["HGT_M"],
-            source_orography=initial_met.fields["SOURCE_OROGRAPHY"],
-            water_temperature=getattr(initial_met, "water_temperature", None),
-            water_temperature_policy=water_statics.policy,
-            # Same seam as the elevation lapse above, for moisture and for the
-            # deep temperature: a mapped source's mesh can be coarser than this
-            # grid, and where it is, the soil state gets the target grid's own
-            # soil texture instead of the source cell's average.
-            soil_mesh=(initial_soil_mesh if initial_request is not None
-                       else soil_mesh_plan_from_case(
-                           snapshots[0], grid, experiment_config)),
-            # Where and when, for a same-model soil donor (gpuwm/ingest/
-            # land_state.py: HRRR's RUC soil for a RUC run over CONUS).
-            land_state=land_state_context(grid, times[0]),
-            route=_WATER_ROUTE,
-        )
+        def soil_from(initial_met, initial_soil_contract, soil_mesh):
+            with root_steps.part("soil_router"):
+                return _soil_from(initial_met, initial_soil_contract, soil_mesh)
+
+        def _soil_from(initial_met, initial_soil_contract, soil_mesh):
+            return preprocess_land_surface_soil(
+                initial_met.fields,
+                # real.exe's adjust_for_seaice_pre/post keep the fraction under
+                # fractional_seaice = 1 (threshold 0.02) and snap to 0/1 at 0.5
+                # otherwise (module_soil_pre.F:216-219, :337-343, :392-393 of the HRRR
+                # v4.1.21 fork).
+                fractional_seaice=_ruc_fractional_seaice(cfg),
+                seaice_threshold=_seaice_threshold_of(cfg),
+                sf_surface_physics=int(cfg.sf_surface_physics),
+                # Resolved, not defaulted: see gpuwm/ingest/hrrr_physics.py.
+                num_soil_layers=soil_layer_count(cfg),
+                soil_type=door_reconciled_soil_category(
+                    static, initial_met.fields, selection.landuse_global_attrs(),
+                    route="mapped source"),
+                deep_soil_temperature=static["TMN"],
+                soil_layer_contract=initial_soil_contract,
+                landmask=static["LANDMASK"],
+                # Land the source holds no land for takes the column the
+                # router builds (gpuwm/ingest/soil.py: island_soil_columns).
+                soil_no_source_land=getattr(
+                    initial_met, "soil_no_source_land", None),
+                terrain=static["HGT_M"],
+                source_orography=initial_met.fields["SOURCE_OROGRAPHY"],
+                water_temperature=getattr(initial_met, "water_temperature", None),
+                water_temperature_policy=water_statics.policy,
+                # Same seam as the elevation lapse above, for moisture and for the
+                # deep temperature: a mapped source's mesh can be coarser than this
+                # grid, and where it is, the soil state gets the target grid's own
+                # soil texture instead of the source cell's average.
+                soil_mesh=soil_mesh,
+                # Where and when, for a same-model soil donor (gpuwm/ingest/
+                # land_state.py: HRRR's RUC soil for a RUC run over CONUS).
+                land_state=land_state_context(grid, times[0]),
+                route=_WATER_ROUTE,
+            )
+        if start_blend is None:
+            soil = soil_from(initial_met, initial_soil_contract,
+                             initial_soil_mesh if initial_request is not None
+                             else soil_mesh_plan_from_case(
+                                 snapshots[0], grid, experiment_config))
+        else:
+            # Each start's own soil router output on the model's soil
+            # levels, then blended with the same weights as the air above.
+            soil = start_blend.blender.value(
+                "soil",
+                soil_from(start_blend.outside_met, bundle.soil_layer_contract,
+                          soil_mesh_plan_from_case(snapshots[0], grid, experiment_config)),
+                soil_from(start_blend.inside_met, initial_soil_contract, initial_soil_mesh))
+            initial_source_receipt["blend"] = start_blend.blender.receipt(
+                clamped_points=start_blend.clamped_points, outside_lake_ice=start_blend.lake_ice)
+            start_blend.outside_met = start_blend.inside_met = None
+            start_blend.outside_result = None
+        root_steps.mark("soil")
         soil_temperature_repair = soil_temperature_repair_proof(soil, grid)
+        root_steps.mark("soil_temperature_repair")
     initialize_seconds = time.perf_counter() - initialize_started
+    root_steps.say()
 
     # Keep atomic siblings short.  Repeating a user-supplied output name at
     # every nested transaction exceeded legacy Windows MAX_PATH before the
@@ -2847,6 +3073,7 @@ def prepare_mapped_wrf(
             "water_temperature_overlay": water_overlay_binding,
             **({"initial_source": initial_source_receipt}
                if initial_source_receipt is not None else {}),
+            **({"member_anomaly": anomaly.identity} if anomaly is not None else {}),
         }
         if physical_input is not None:
             from gpuwm.ensemble.physical_store import physical_input_binding, physical_static_identity
@@ -3122,6 +3349,7 @@ def prepare_mapped_wrf(
             **({"vortex_initialization": vortex_binding} if vortex_binding is not None else {}),
             **({"initial_source": initial_source_receipt}
                if initial_source_receipt is not None else {}),
+            **({"member_anomaly": anomaly.identity} if anomaly is not None else {}),
             "status": "READY_NOT_YET_STOCK_WRF_GATED",
             "stock_wrf_export": stock_wrf_export,
             "vertical_coordinate": _vertical_coordinate_receipt(
@@ -3385,7 +3613,8 @@ def prepare_mapped_wrf(
         # proof/head and retain all measurements in the adjacent runtime receipt.
         from gpuwm.ingest.preparation_evidence import write_runtime_preparation
         write_runtime_preparation(writer.root, preprocessing=preprocess.receipt(),
-                                  parallelism=worker_policy, forcing_stage_timings=forcing_timings)
+                                  parallelism=worker_policy, forcing_stage_timings=forcing_timings,
+                                  root_initialize_steps=root_steps.receipt())
         # The seal-authored receipt keys, from every lead batch as one
         # decode (the head left them out).
         proof.update({key: posted_proof[key] for key in _AS_POSTED_SEAL_KEYS
@@ -3940,6 +4169,8 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--input-manifest", type=Path, required=True)
     parser.add_argument("--initial-inputs", type=Path)
+    parser.add_argument("--member-anomaly", type=Path,
+                        help="a roster member's gpuwm.member-anomaly.v1 declaration (EXPERIMENTAL)")
     from gpuwm.storm_merge import add_arguments
     add_arguments(parser)
     from gpuwm.tc.mapped_vortex import add_arguments as add_vortex_arguments
@@ -4097,8 +4328,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     (:mod:`gpuwm.authority_digests`); the cache seals only after they match.
     """
     from gpuwm import authority_digests
+    # An ensemble door's shared decode and horizontal banks, when it named
+    # them for this relaunched preparation (gpuwm.ensemble.shared_horizontal).
+    from gpuwm.ensemble.shared_horizontal import inherited_bindings
 
-    with authority_digests.deferred_checks():
+    with authority_digests.deferred_checks(), inherited_bindings():
         return _main(argv)
 
 
@@ -4247,6 +4481,8 @@ def _main(argv: Sequence[str] | None = None) -> int:
             input_manifest_sha256=args.input_manifest_sha256,
             **({"initial_inputs": args.initial_inputs}
                if args.initial_inputs is not None else {}),
+            **({"member_anomaly": args.member_anomaly}
+               if getattr(args, "member_anomaly", None) is not None else {}),
             # Named only as posted, so every other call is what it was.
             **({"as_posted": args.as_posted}
                if args.as_posted is not None else {}),

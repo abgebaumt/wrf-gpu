@@ -158,46 +158,50 @@ bytes are outside the numerical oracle.
   use round-to-nearest-even.  FP32 subnormal handling is not one policy: it
   differs between the compile routes this codebase uses, so it is recorded
   per route, as measured on NVIDIA GeForce RTX 5090 (compute capability
-  12.0, driver 13.3 (13030), NVRTC 13.3,
-  CuPy 14.0.1) by `tools/ftz_receipt/probe.py` over
+  12.0, driver 13.3 (13030), NVRTC 13.4,
+  CuPy 14.2.0) by `tools/ftz_receipt/probe.py` over
   6 arithmetic mechanisms:
-  - `R1` loader RawModule (`gpuwm/core/kernels/__init__.py:84`,
+  - `R1` loader RawModule (`gpuwm/core/kernels/__init__.py:1568`,
     gpuwm.core.kernels.load_module), effective NVRTC options `-std=c++17`
     `-ftz=true`: `flush-to-zero` on 6 of 6 mechanisms [disassembly
     `tools/ftz_receipt/receipt/sass/r1.sass`]
   - `R1-ftztrue` loader RawModule + explicit --ftz=true (control)
-    (`gpuwm/core/kernels/__init__.py:84 + control flag`, cupy.RawModule),
+    (`gpuwm/core/kernels/__init__.py:1568 + control flag`, cupy.RawModule),
     effective NVRTC options `-std=c++17` `--ftz=true` `-ftz=true`:
     `flush-to-zero` on 6 of 6 mechanisms [disassembly
     `tools/ftz_receipt/receipt/sass/r1_ftztrue.sass`]
   - `R2` direct NVRTC with the shortwave option tuple
-    (`gpuwm/core/rrtmg_sw.py:2906`, cupy.cuda.compiler.compile_using_nvrtc),
+    (`gpuwm/core/rrtmg_sw.py:3007`, cupy.cuda.compiler.compile_using_nvrtc),
     effective NVRTC options `-std=c++17` `--ftz=false`: `ieee-agreement` on
     6 of 6 mechanisms [disassembly `tools/ftz_receipt/receipt/sass/r2.sass`]
-  - `R3` direct NVRTC + cuda.function.Module (`gpuwm/core/rrtmg_lw.py:3733`,
+  - `R3` direct NVRTC + cuda.function.Module (`gpuwm/core/rrtmg_lw.py:3847`,
     cupy.cuda.compiler.compile_using_nvrtc), effective NVRTC options
     `-std=c++17` `--ftz=false`: `ieee-agreement` on 6 of 6 mechanisms
     [disassembly `tools/ftz_receipt/receipt/sass/r3.sass`]
-  - `R4` CuPy-generated ReductionKernel (`gpuwm/core/mynn_pbl_gpu.py:296`,
+  - `R4` CuPy-generated ReductionKernel (`gpuwm/core/mynn_pbl_gpu.py:302`,
     cupy.ReductionKernel), effective NVRTC options `--std=c++17`
     `-ftz=true`: `flush-to-zero` on 6 of 6 mechanisms [disassembly of 6
     objects, `tools/ftz_receipt/receipt/sass/r4_0.sass` and siblings]
-  - `R5` inline PTX without .ftz (`gpuwm/core/kernels/__init__.py:84`,
+  - `R5` inline PTX without .ftz (`gpuwm/core/kernels/__init__.py:1568`,
     gpuwm.core.kernels.load_module), effective NVRTC options `-std=c++17`
     `-ftz=true` (this route rides `R1`'s compile): `ieee-agreement` on 4 of
     6 mechanisms; `not-applicable` on 2 of 6 mechanisms [disassembly
     `tools/ftz_receipt/receipt/sass/r1.sass`, the object `R1` compiled]
+  - `R6` unflushed column loader (`gpuwm/core/kernels/__init__.py:1703`,
+    gpuwm.core.kernels.load_module_unflushed), effective NVRTC options
+    `-std=c++17` `--ftz=false`: `ieee-agreement` on 6 of 6 mechanisms
+    [disassembly `tools/ftz_receipt/receipt/sass/r6.sass`]
   The option tuple each row names is the tuple NVRTC received, captured by
   wrapping the compiler entry point rather than re-deriving it: CuPy appends
   `-ftz=true` to whatever the caller passed, at
-  `cupy.cuda.compiler` line 585 (`options += ('-ftz=true',)`), after the
+  `cupy.cuda.compiler` line 667 (`options += ('-ftz=true',)`), after the
   caller's options, and NVRTC honours the last occurrence.
-  The inventory records 17 distinct caller-supplied option tuples, and 162
-  sites whose options are computed at run time, across the 282 compile sites
+  The inventory records 17 distinct caller-supplied option tuples, and 163
+  sites whose options are computed at run time, across the 283 compile sites
   in the shipped package, each listed here with a site that supplies it:
   - options computed at run time, not a literal tuple --
     `gpuwm/ad/gfs_v17/analytical/rrtmgp_ad_fast.py:744` (self.cp.RawModule),
-    and 161 other site(s)
+    and 162 other site(s)
   - no caller options -- `gpuwm/core/attribute_tracking.py:99`
     (xp.ElementwiseKernel), and 45 other site(s)
   - `-std=c++17` -- `gpuwm/core/acoustic_fusion.py:405` (cp.RawModule), and
@@ -221,7 +225,7 @@ bytes are outside the numerical oracle.
     and 1 other site(s)
   - `-std=c++14` -- `gpuwm/core/microphysics_aerosol.py:1545`
     (cp.RawModule), and 1 other site(s)
-  - `-std=c++17` `--fmad=false` -- `gpuwm/core/kernels/__init__.py:1361`
+  - `-std=c++17` `--fmad=false` -- `gpuwm/core/kernels/__init__.py:1378`
     (cp.RawModule), and 1 other site(s)
   - `--fmad=false` -- `gpuwm/ad/regional/reference.py:132` (cp.RawModule)
   - `--std=c++17` `--use_fast_math` --
@@ -234,7 +238,7 @@ bytes are outside the numerical oracle.
     architecture at run time -- `gpuwm/core/gfs_surface_f32.py:169`
     (cp.RawModule)
   - `-std=c++17` `--maxrregcount=112` --
-    `gpuwm/core/kernels/__init__.py:1333` (cp.RawModule)
+    `gpuwm/core/kernels/__init__.py:1350` (cp.RawModule)
   `R5` and `R1` are kernels inside ONE compiled object -- same device, same
   flags, one compile -- and they did not measure alike, so on this device
   the outcome follows the instruction the compiler emitted rather than the
@@ -242,8 +246,8 @@ bytes are outside the numerical oracle.
   Evidence: the device bit table `tools/ftz_receipt/receipt/bitpatterns.csv` (both
   passes byte-identical: true), the objects the routes themselves compiled,
   `tools/ftz_receipt/receipt/cubin/`, and their disassembly,
-  `tools/ftz_receipt/receipt/sass/` (Cuda compilation tools, release 13.0,
-  V13.0.39), all recorded in `tools/ftz_receipt/receipt/receipt.json`.
+  `tools/ftz_receipt/receipt/sass/` (Cuda compilation tools, release 13.4,
+  V13.4.92), all recorded in `tools/ftz_receipt/receipt/receipt.json`.
 <!-- END GENERATED ftz-statement: provenance-compile-policy -->
 - **Operation boundaries**: explicit parity-critical kernels use
   `__fadd_rn`/`__fmul_rn`/related intrinsics where an operation boundary

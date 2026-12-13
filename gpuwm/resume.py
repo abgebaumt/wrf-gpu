@@ -174,25 +174,83 @@ def retire_superseded_checkpoints(outdir, keep: int | None = None) -> list[Path]
     (:func:`_whole_on_disk`); a torn set newer than the kept ones is left
     alone (resume skips it with its reason), and anything older than the
     kept ones goes.  Returns the removed files.
+
+    A retired set's ``.member.json`` binding (the ensemble member identity
+    record ``restart_roster.bind_checkpoint_member`` writes beside a set's
+    root) goes with it, and so does a binding older than every kept set
+    whose own set is already gone.  The first call for a run folder says
+    its retention in the run's log, and every retirement says what went.
+    THE BREAKAGE THIS PREVENTS (WOOF 10-member 3 -> 1 km 48 h ensemble,
+    2026-11-17/18): the members kept exactly the two sets
+    ``--keep-checkpoints 2`` asked for, but every retired set's binding
+    stayed (470 of them beside 40 restart files) and the log said nothing,
+    so the box was read as keeping all 48 hourly sets, the 222 GB of kept
+    member histories under ``run/members`` were taken for restart sets,
+    and nobody could tell from the run what retention it had.
     """
+    outdir = Path(outdir)
     keep = checkpoint_retention() if keep is None else (int(keep) or None)
+    _say_retention(outdir, keep)
     if not keep:
         return []
     sets = discover_checkpoint_sets(outdir)
     if not sets:
         return []
-    kept, removed = 0, []
+    kept, removed, kept_sets, said = 0, [], [], []
     for item in sets:
         if kept < keep:
             kept += _whole_on_disk(item)
+            kept_sets.append(item)
             continue
+        count, size = 0, 0
         for path in item.members.values():
             try:
+                bytes_ = path.stat().st_size
                 path.unlink()
             except FileNotFoundError:
                 continue
             removed.append(path)
+            count, size = count + 1, size + bytes_
+        for path in item.members.values():
+            path.with_suffix(".member.json").unlink(missing_ok=True)
+        if count:
+            said.append((item, count, size))
+    oldest = min(item.valid_time for item in kept_sets)
+    for binding in outdir.glob("gpuwmrst_d*.member.json"):
+        root = binding.with_name(binding.name[:-len(".member.json")] + ".npz")
+        match = _CHECKPOINT_NAME.fullmatch(root.name)
+        if (match is not None and not root.exists()
+                and datetime.strptime(match.group("instant"), _INSTANT_FORMAT) < oldest):
+            binding.unlink(missing_ok=True)
+    for item, count, size in said:
+        print(f"checkpoint retention: {_retention_folder(outdir)} retired the "
+              f"{item.valid_time:%Y-%m-%d %H:%M:%S} set ({count} files, "
+              f"{size / 1e6:.1f} MB); it keeps the newest {keep}", flush=True)
     return removed
+
+
+#: Run folders whose retention this process has said in its log.
+_RETENTION_SAID: set[str] = set()
+
+
+def _retention_folder(outdir: Path) -> str:
+    return "/".join(Path(outdir).parts[-2:])
+
+
+def _say_retention(outdir: Path, keep: int | None) -> None:
+    """One line a run folder, the first time its retention is applied."""
+    key = os.path.abspath(outdir)
+    if key in _RETENTION_SAID:
+        return
+    _RETENTION_SAID.add(key)
+    asked = os.environ.get(KEEP_CHECKPOINTS_ENV, "").strip() or "unset"
+    if keep:
+        how = (f"keeps the newest {keep} complete restart set{'' if keep == 1 else 's'}; an older set and its "
+               "member binding go once a newer set is whole")
+    else:
+        how = "keeps every restart set"
+    print(f"checkpoint retention: {_retention_folder(outdir)} {how} "
+          f"({KEEP_CHECKPOINTS_ENV}={asked})", flush=True)
 
 
 def _whole_on_disk(item: CheckpointSet) -> bool:

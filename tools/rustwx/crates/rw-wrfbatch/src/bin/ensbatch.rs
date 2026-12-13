@@ -154,7 +154,60 @@ fn field_specs() -> Vec<FieldSpec> {
             unit_slug: "ft",
             default_threshold: 5000.0,
         },
+        // The winter fields of the ArWen route's ensemble (gpuwm ensemble/precip_type.py), the same names, units and
+        // thresholds (series_thresholds), made from each member's own history (rw_wrfbatch::ptype_series), not from
+        // a store import. 23 Nov 2026: a hex ensemble drew no snow, sleet or freezing rain.
+        FieldSpec { name: "ptype_snow", title: "snow at the valid time", units: "1", unit_slug: "", default_threshold: 0.5 },
+        FieldSpec { name: "ptype_ice_pellets", title: "sleet at the valid time", units: "1", unit_slug: "", default_threshold: 0.5 },
+        FieldSpec { name: "ptype_freezing_rain", title: "freezing rain at the valid time", units: "1", unit_slug: "", default_threshold: 0.5 },
+        FieldSpec { name: "ptype_rain", title: "rain at the valid time", units: "1", unit_slug: "", default_threshold: 0.5 },
+        FieldSpec { name: "snow_10to1_total", title: "snowfall since the start, 10:1 (snow and sleet)", units: "mm", unit_slug: "mm", default_threshold: 25.4 },
+        FieldSpec { name: "snow_kuchera_total", title: "snowfall since the start, Kuchera ratio", units: "mm", unit_slug: "mm", default_threshold: 25.4 },
+        FieldSpec { name: "snow_nbm_total", title: "snowfall since the start, NBM snow ratio", units: "mm", unit_slug: "mm", default_threshold: 25.4 },
+        FieldSpec { name: "snow_liquid_total", title: "snow since the start (liquid)", units: "mm", unit_slug: "mm", default_threshold: 2.54 },
+        FieldSpec { name: "snow_model_total", title: "snowfall since the start, model snow (land model density)", units: "mm", unit_slug: "mm", default_threshold: 25.4 },
+        FieldSpec { name: "snow_depth_now", title: "snow depth", units: "mm", unit_slug: "mm", default_threshold: 25.4 },
+        FieldSpec { name: "freezing_rain_total", title: "freezing rain since the start (liquid)", units: "mm", unit_slug: "mm", default_threshold: 1.0 },
+        FieldSpec { name: "ice_pellets_total", title: "sleet since the start (liquid)", units: "mm", unit_slug: "mm", default_threshold: 0.254 },
+        FieldSpec { name: "rain_liquid_total", title: "rain since the start (not freezing)", units: "mm", unit_slug: "mm", default_threshold: 2.54 },
+        // The single run's 24 h snowfalls and snow depth change (winter products check r3, defect 6).
+        FieldSpec { name: "snow_10to1_24h", title: "24 h snowfall, 10:1 (snow and sleet)", units: "mm", unit_slug: "mm", default_threshold: 25.4 },
+        FieldSpec { name: "snow_kuchera_24h", title: "24 h snowfall, Kuchera ratio", units: "mm", unit_slug: "mm", default_threshold: 25.4 },
+        FieldSpec { name: "snow_nbm_24h", title: "24 h snowfall, NBM snow ratio", units: "mm", unit_slug: "mm", default_threshold: 25.4 },
+        FieldSpec { name: "snow_model_24h", title: "24 h snowfall, model snow (land model density)", units: "mm", unit_slug: "mm", default_threshold: 25.4 },
+        FieldSpec { name: "snow_depth_change", title: "snow depth change since the start", units: "mm", unit_slug: "mm", default_threshold: 25.4 },
     ]
+}
+
+/// The probability thresholds of the winter fields, first the default: the ArWen route's DEFAULT_THRESHOLDS rows
+/// (gpuwm ensemble/batch_products.py), so both routes offer the same chances.
+fn series_thresholds(field: &str) -> Option<&'static [f64]> {
+    Some(match field {
+        "snow_10to1_total" | "snow_kuchera_total" | "snow_nbm_total" | "snow_model_total"
+        | "snow_10to1_24h" | "snow_kuchera_24h" | "snow_nbm_24h" | "snow_model_24h" => &[25.4, 50.8, 101.6, 152.4, 203.2, 304.8],
+        "snow_depth_change" => &[25.4, 152.4, 304.8],
+        "snow_depth_now" => &[25.4, 152.4, 304.8],
+        "snow_liquid_total" => &[2.54, 6.35, 12.7, 25.4],
+        "freezing_rain_total" => &[1.0, 5.0, 10.0],
+        "ice_pellets_total" => &[0.254, 2.54, 6.35, 12.7],
+        "rain_liquid_total" => &[2.54, 12.7, 25.4],
+        "ptype_snow" | "ptype_ice_pellets" | "ptype_freezing_rain" | "ptype_rain" => &[0.5],
+        _ => return None,
+    })
+}
+
+/// The colours a winter field is drawn on: the single run's snowfall product for snow depths, its precipitation
+/// colours for liquid amounts; a type's chance has none (field_panel draws it on the probability colours).
+fn series_style(field: &str) -> Option<rustwx_products::viewer::StoreVariableStyle> {
+    use rustwx_products::viewer::operational_style_for_store_variable as style;
+    match field {
+        "snow_10to1_total" | "snow_kuchera_total" | "snow_nbm_total" | "snow_model_total" | "snow_depth_now"
+        | "snow_10to1_24h" | "snow_kuchera_24h" | "snow_nbm_24h" | "snow_model_24h" | "snow_depth_change" => rw_wrfbatch::ensemble_products::snowfall_style("mm"),
+        "snow_liquid_total" | "freezing_rain_total" | "ice_pellets_total" | "rain_liquid_total" => style("rain_total",
+            &serde_json::to_value(FieldSelector::surface(CanonicalField::TotalPrecipitation)).ok()?, "mm",
+            rustwx_core::ModelId::WrfGdex),
+        _ => None,
+    }
 }
 
 /// The canonical store selector each field reads.
@@ -420,7 +473,8 @@ fn parse_args() -> Result<Invocation, String> {
                     NUMBER=MEMBER_DIR (its whole series)"
             .to_string());
     }
-    if field_selector(&field).is_none() && field_variable(&field).is_none() {
+    if field_selector(&field).is_none() && field_variable(&field).is_none()
+        && !rw_wrfbatch::ptype_series::is_field(&field) {
         return Err(format!(
             "unknown --field {field:?}; --list-fields prints the vocabulary"
         ));
@@ -759,6 +813,8 @@ pub(crate) fn main() -> ExitCode {
                     spec.unit_slug,
                     if matches!(spec.name, "snowfall_win" | "snow10_win" | "snowkuchera_win" | "snow_depth") {
                         rustwx_calc::snow::EXCEEDANCE_MM.iter().map(|v|v.to_string()).collect::<Vec<_>>().join(",")
+                    } else if let Some(list) = series_thresholds(spec.name) {
+                        list.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",")
                     } else { spec.default_threshold.to_string() }
                 );
             }
@@ -798,13 +854,43 @@ fn run(args: Args) -> Result<(), String> {
     let mut geometry: Option<(Vec<f32>, Vec<f32>, Option<rustwx_core::GridProjection>)> = None;
     let mut style: Option<rustwx_products::viewer::StoreVariableStyle> = None;
     let mut member_stores: Vec<(u32, PathBuf, String, String, u16)> = Vec::new();
+    // Whether the members are one frame of a moving nest, cut to its place.
+    let mut nest_frame = false;
+
+    // The winter fields come from each member's own history (rw_wrfbatch::ptype_series), not from an import.
+    let series = rw_wrfbatch::ptype_series::is_field(&args.field);
+    if series {
+        let index = args.frames.unwrap_or(0);
+        for (number, wrfouts) in &args.members {
+            let frame = wrfouts.get(index).ok_or_else(|| format!(
+                "member {number}: --frames {index} out of range; it has {} frame(s)", wrfouts.len()))?;
+            let member = rw_wrfbatch::ptype_series::member_field(frame, &args.field)
+                .map_err(|err| format!("member {number}: {err}"))?;
+            if let Some((lat, _, _)) = &geometry {
+                if lat.len() != member.ny * member.nx {
+                    return Err(format!("member {number}: grid is {}x{}; the first member's grid has {} point(s). \
+                        An ensemble of two grids is not an ensemble", member.ny, member.nx, lat.len()));
+                }
+            } else {
+                geometry = Some((member.lat_deg.clone(), member.lon_deg.clone(), member.projection.clone()));
+                style = series_style(&args.field);
+            }
+            planes.push(MemberPlane {
+                number: *number,
+                values: member.values.iter().map(|value| f64::from(*value)).collect(),
+                ny: member.ny,
+                nx: member.nx,
+            });
+        }
+    }
+    let import_members: &[(u32, Vec<PathBuf>)] = if series { &[] } else { &args.members };
 
     // The import keeps only the planes the drawn fields read (import_scope).
     let import_scope = import_scope(&args.field);
     // Every member imports at once (each on its own worker; their frames
     // share the importer's memory budget) and is collected in member order.
     let mut tasks = Vec::with_capacity(args.members.len());
-    for (number, wrfouts) in &args.members {
+    for (number, wrfouts) in import_members {
         let store_root = args.store_root.join(format!("member_{number:03}"));
         std::fs::create_dir_all(&store_root)
             .map_err(|err| format!("create {}: {err}", store_root.display()))?;
@@ -876,8 +962,12 @@ fn run(args: Args) -> Result<(), String> {
     }
 
     for (number, store_root, model, run_slug, slot) in &member_stores {
+        // A moving nest is drawn on its place at this frame, as a single run is.
         let source = StoreFieldSource::open(store_root, model, run_slug, *slot)
+            .map_err(|err| err.to_string())
+            .and_then(StoreFieldSource::following_the_nest)
             .map_err(|err| format!("member {number}: open store: {err}"))?;
+        nest_frame |= source.follows_moving_nest();
         let Some(variable) = field_variable(&args.field).map(str::to_string)
             .or_else(|| selector.as_ref().and_then(|s| source.resolve(s).map(str::to_string))) else {
             return Err(format!(
@@ -989,6 +1079,11 @@ fn run(args: Args) -> Result<(), String> {
 
     let mut jobs: Vec<(String, f64)> = Vec::new();
     for product in &args.products {
+        // A type flag (0/1): its chance is the probability map (>= 0.5) and its paintball; its mean is that map
+        // again and its spread, max and matched mean say nothing more (the ArWen route draws the same set).
+        if spec.name.starts_with("ptype_") && !matches!(product.as_str(), "prob" | "paintball") {
+            continue;
+        }
         jobs.push((product.clone(), threshold));
         if product == "prob" {
             if matches!(spec.name,"visibility"|"fog_prob") && args.threshold.is_none() && args.thresholds.is_empty() {
@@ -997,6 +1092,8 @@ fn run(args: Args) -> Result<(), String> {
             let defaults: Vec<f64> = if args.threshold.is_none() && args.thresholds.is_empty()
                 && matches!(args.field.as_str(), "snowfall_win" | "snow10_win" | "snowkuchera_win" | "snow_depth") {
                 rustwx_calc::snow::EXCEEDANCE_MM[1..].to_vec()
+            } else if let (None, true, Some(list)) = (args.threshold, args.thresholds.is_empty(), series_thresholds(&args.field)) {
+                list[1..].to_vec()
             } else { args.thresholds.clone() };
             for extra in defaults { jobs.push((product.clone(), extra)); }
         }
@@ -1017,6 +1114,7 @@ fn run(args: Args) -> Result<(), String> {
             style.as_ref(),
             &domain_token,
             &valid_day,
+            nest_frame,
         );
         match outcome {
             Ok(Some(path)) => {
@@ -1054,14 +1152,32 @@ fn render_product(
     style: Option<&rustwx_products::viewer::StoreVariableStyle>,
     domain_token: &str,
     valid_day: &str,
+    nest_frame: bool,
 ) -> Result<Option<PathBuf>, String> {
     let members = stack.len();
+    // A winter amount (snowfall, snow depth, liquid by type) is drawn as the single run draws the same quantity: its
+    // colour classes, flat fill, class-break bar and inches (rw_wrfbatch::ensemble_products::winter_amount_presentation;
+    // amount check, 23 Nov 2026: a stepped bar painted the snowfall means one class high).
+    let amount = rw_wrfbatch::ensemble_products::winter_amount_presentation(&spec.name)
+        .filter(|_| matches!(product, "mean" | "max" | "spread" | "pmm"));
+    let amount_style = match (&amount, style) {
+        (Some(a), Some(s)) => Some(rustwx_products::viewer::StoreVariableStyle {
+            scale: a.scale.clone(), convert: a.convert, display_units: a.display_units.clone(),
+            legend_mode: a.legend.mode, ..s.clone() }),
+        _ => None,
+    };
+    let style = amount_style.as_ref().or(style);
     // The paintball's bar is its member key: one category band per member
     // number in that member's contour colour (see `paintball_member_key`).
     let legend = LegendControls {
         density: LevelDensity::default(),
         mode: if product == "paintball" {
             LegendMode::Categories
+        } else if let Some(a) = &amount {
+            a.legend.mode
+        } else if spec.name == "precip" && matches!(product, "mean" | "max" | "min" | "pmm" | "lpmm") {
+            // The total precipitation's classes and class-break bar, as the single run draws it.
+            style.map(|s| s.legend_mode).unwrap_or(LegendMode::Stepped)
         } else {
             LegendMode::Stepped
         },
@@ -1108,14 +1224,19 @@ fn render_product(
         "spread" => {
             let spread = ensemble_spread(stack, 1, args.nan_policy).map_err(|e| e.to_string())?;
             let upper = finite_max(&spread).unwrap_or(1.0);
+            // A spread of an amount is an amount: the amount's classes and inches.
+            let (values, units, scale) = match &amount {
+                Some(a) => (spread.iter().map(|v| a.convert.apply(*v as f32)).collect(), a.display_units.clone(), a.scale.clone()),
+                None => (to_f32(&spread), spec.units.to_string(), scales::spread_scale(upper)),
+            };
             (
-                to_f32(&spread),
+                values,
                 format!(
                     "Ensemble spread (1 sigma, ddof=1) {} ({members} members)",
                     spec.title
                 ),
-                spec.units.to_string(),
-                scales::spread_scale(upper),
+                units,
+                scale,
                 coverage_line(coverage, args, members),
                 Vec::new(),
                 format!("ens_spread_{}", spec.name),
@@ -1135,10 +1256,14 @@ fn render_product(
             };
             (
                 to_f32(&probability),
-                format!(
-                    "Chance of {} {} {}{neighborhood} ({members} members)",
-                    spec.title, if below {"<"} else {">"}, threshold_label(spec, threshold)
-                ),
+                if spec.units == "1" && spec.name.starts_with("ptype_") {
+                    format!("Chance of {}{neighborhood} ({members} members)", spec.title)
+                } else {
+                    format!(
+                        "Chance of {} {} {}{neighborhood} ({members} members)",
+                        spec.title, if below {"<"} else {">"}, threshold_label(spec, threshold)
+                    )
+                },
                 "fraction".to_string(),
                 scales::probability_scale(),
                 coverage_line(coverage, args, members),
@@ -1218,10 +1343,15 @@ fn render_product(
             println!("PAINTBALL_LEGEND\t{roster}");
             (
                 vec![f32::NAN; stack.points()],
-                format!(
-                    "Paintball {} {} {} ({members} members)",
-                    spec.title, if matches!(spec.name,"visibility"|"fog_prob"){"<"}else{">"}, threshold_label(spec, threshold)
-                ),
+                // A type flag reads plainly (winter products check r3, defect 7: "Paintball snow at the valid time > 0.5").
+                if spec.name.starts_with("ptype_") {
+                    format!("Paintball: {} ({members} members, each where it shows)", spec.title)
+                } else {
+                    format!(
+                        "Paintball {} {} {} ({members} members)",
+                        spec.title, if matches!(spec.name,"visibility"|"fog_prob"){"<"}else{">"}, threshold_label(spec, threshold)
+                    )
+                },
                 "member (contour colour)".to_string(),
                 // The member key is drawn ON the picture as the colour bar:
                 // one labelled band per member number in that member's
@@ -1242,6 +1372,13 @@ fn render_product(
         other => return Err(format!("unknown product {other}")),
     };
 
+    // A moving nest's frame says the area it shows, as the single run's does;
+    // first, so the row's ellipsis never cuts it.
+    let subtitle_left = if nest_frame {
+        format!("{} | {subtitle_left}", rusty_weather::batch_render::NEST_FRAME_AREA)
+    } else {
+        subtitle_left
+    };
     let subtitle_right = format!("source: {} | {EXPERIMENTAL_STAMP}", args.source_label);
     let out_path = layout_path(
         &args.out_dir,
@@ -1329,6 +1466,10 @@ fn coverage_line(
 /// snow) in inches, wind (stored m/s) in mph, anything else as stored.
 /// Breakage it prevents: a 6 in snowfall chance was titled "> 152.4 mm".
 fn threshold_label(spec: &FieldSpec, threshold: f64) -> String {
+    if matches!(spec.name, "snow_liquid_total" | "freezing_rain_total" | "ice_pellets_total" | "rain_liquid_total") {
+        // Liquid amounts read in inches, as on the precipitation maps (0.01, 0.1, 0.25 in).
+        return format!("{} in", ((threshold / 25.4) * 100.0).round() / 100.0);
+    }
     if spec.name.contains("snow") && spec.units == "mm" {
         let inches = threshold / 25.4;
         if (inches - inches.round()).abs() < 0.05 {
@@ -1374,6 +1515,11 @@ fn field_panel(
         // No operational ladder resolved: say so rather than inventing
         // one.  A generic ramp under a reflectivity title would be read
         // as the NWS table by anyone who has seen the deterministic panel.
+        None if spec.units == "1" && spec.name.starts_with("ptype_") => (
+            to_f32(values),
+            scales::probability_scale(),
+            "fraction".to_string(),
+        ),
         None => (
             to_f32(values),
             scales::spread_scale(threshold * 2.0),
@@ -1492,6 +1638,27 @@ mod tests {
 
     fn accepted() -> Vec<String> {
         DEFAULT_ACCEPT_STATUS.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn winter_fields_have_the_arwen_routes_names_thresholds_and_colours() {
+        let names: Vec<_> = field_specs().iter().map(|s| s.name).collect();
+        // snow_sleet_liquid_total is the single run's 10:1 window counter (snowfall.rs typed_counter), not an ensemble
+        // field: the typed-liquids merge (62b4e5e3) added it to FIELDS and this test failed since.
+        for (field, units) in rw_wrfbatch::ptype_series::FIELDS.iter().filter(|(f, _)| *f != "snow_sleet_liquid_total") {
+            let spec = field_specs().into_iter().find(|s| s.name == *field)
+                .unwrap_or_else(|| panic!("{field} missing from rw_ensbatch's vocabulary ({names:?})"));
+            assert_eq!(spec.units, *units, "{field}");
+            let list = series_thresholds(field).unwrap();
+            assert_eq!(list[0], spec.default_threshold, "{field}: the default is the first threshold");
+            if *units == "mm" {
+                assert!(series_style(field).is_some_and(|s| s.display_units == "in"), "{field} draws in inches");
+            }
+        }
+        assert_eq!(series_thresholds("snow_10to1_total").unwrap(), &[25.4, 50.8, 101.6, 152.4, 203.2, 304.8]);
+        let spec = field_specs().into_iter().find(|s| s.name == "ice_pellets_total").unwrap();
+        assert_eq!(threshold_label(&spec, 6.35), "0.25 in");
+        assert!(field_selector("ptype_snow").is_none(), "made from the history, not a store plane");
     }
 
     #[test]
@@ -1708,6 +1875,7 @@ mod tests {
             Some(style),
             "ens02",
             "ensemble",
+            false,
         )
         .expect("render")
         .expect("a mean or PMM panel is drawn");
@@ -1764,7 +1932,7 @@ mod tests {
         let draw = |product: &str| {
             render_product(
                 product, &args, &spec, &stack, &coverage, spec.default_threshold, 0.0,
-                &lat, &lon, None, None, "ens02", "ensemble",
+                &lat, &lon, None, None, "ens02", "ensemble", false,
             )
             .expect("render")
             .expect("panel drawn")

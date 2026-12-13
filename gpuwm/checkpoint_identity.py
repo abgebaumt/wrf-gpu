@@ -952,9 +952,8 @@ def urban_algorithm_identity(cfg):
             if option == 1 else URBAN_ALGORITHM_IDENTITIES[option])
 
 from gpuwm.wrf_exact import ENABLED as _WRF_EXACT  # noqa: E402
-from gpuwm.numerics import is_strict as _strict_numerics  # noqa: E402
 from gpuwm.wrf_exact import referee_correctly_rounded_trig as _new_native_trig  # noqa: E402
-from gpuwm.numerics import mode as _numerics_mode  # noqa: E402
+from gpuwm.numerics import peek as _numerics_mode  # noqa: E402  (never fixes the process mode)
 
 # The registry declares all generations, independently of the builder's
 # environment. Checkpoints still bind the generation actually selected.
@@ -1022,7 +1021,7 @@ CUMULUS_ALGORITHM_IDENTITIES = {
     # and persistent per-step rain. Equal to the scheme's
     # table row (gpuwm.core.column_cumulus), held there by
     # tests/test_nsas_admission.py.
-    94: SAS_ALGORITHM_IDENTITIES["strict" if _strict_numerics() else "fast"],
+    94: SAS_ALGORITHM_IDENTITIES["strict" if _numerics_mode() == "strict" else "fast"],
     96: "new-sas-nscv-wrf461-cu_nsas-v1",
     2: "betts-miller-janjic-wrf461-bmjdrv-v1",
     93: "grell-devenyi-wrf461-grelldrv-stock-v1",

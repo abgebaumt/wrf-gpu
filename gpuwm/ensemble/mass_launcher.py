@@ -252,7 +252,7 @@ class ThinCapture:
             self.common = CommonWind(cyclone_request)
         #: This member's any-point column store (:class:`gpuwm.live_columns.MemberColumns`), under its own attempt
         #: folder (``columns/members/member-NNNN/<domain>/*.wcol``), armed on its first frame, off with
-        #: GPUWM_COLUMNS=off. THE BREAKAGE IT CLOSES: a branched ensemble (WOOF run_6a0d19f802e9bb6c, 20 members)
+        #: GPUWM_COLUMNS=off. THE BREAKAGE IT CLOSES: a branched ensemble (a recorded run, 20 members)
         #: kept only these thin planes, so no member had a column store and the ensemble sounding (every member,
         #: the P10-P90 band, the mean) had nothing to read; only the parent's soundings existed.
         self.columns = None
@@ -452,7 +452,7 @@ def member_sharing(mode, root, cards):
 
 
 def _card_worker(connection, card, parents, root, hours, amplitude, keep_member_files=False, cyclone_request=None,
-                 sharing_env=None, slot=0):
+                 sharing_env=None, slot=0, hydro_options=None, hydro_settings=None):
     """No CUDA import before the physical card's visibility is set."""
     os.environ.update(sharing_env or {})
     os.environ['CUDA_VISIBLE_DEVICES'] = card
@@ -479,6 +479,7 @@ def _card_worker(connection, card, parents, root, hours, amplitude, keep_member_
                 directory = member_root/f'attempt-{attempt:03d}'
                 directory.mkdir(parents=True, exist_ok=True)
                 capture = ThinCapture(directory, member, writes, cyclone_request)
+                nextgen_capture = None
                 inputs = original = payload = None
                 initializer = BranchInitialization(None, member, amplitude, capture)
                 row = {**member, 'attempt': attempt, 'card': card, 'card_slot': slot,
@@ -501,15 +502,28 @@ def _card_worker(connection, card, parents, root, hours, amplitude, keep_member_
                     if expected is not None and expected != payload.sha256:
                         raise ValueError('parent checkpoint changed since its ancestry manifest was sealed')
                     row['checkpoint_sha256'] = payload.sha256
+                    # Hydro members: bind this member's admitted routing settings and
+                    # capture its reach discharge for the set's NextGen products.
+                    from gpuwm.ensemble.optional_routing import enabled_for, member_settings_scope
+                    inherited = (hydro_settings or {}).get(member['member_id'])
+                    if enabled_for(inputs, inherited_settings=inherited):
+                        from gpuwm.ensemble.nextgen_mass import MemberReachCapture
+                        nextgen_capture = MemberReachCapture(capture, member_id=member['member_id'],
+                            directory=directory, options=hydro_options, array_module=cp)
+                        capture = nextgen_capture
                     initializer = BranchInitialization(original, member, amplitude, capture)
                     from gpuwm.io.restart_prefetch import restart_payload_scope
-                    with restart_payload_scope((payload,)), member_output_scope(MemberOutputCapture(capture, member['member_id'],
+                    with member_settings_scope(inputs, inherited_settings=inherited), \
+                            restart_payload_scope((payload,)), member_output_scope(MemberOutputCapture(capture, member['member_id'],
                             keep_member_files=keep_member_files, provenance=member['provenance'])):
                         report = run_prepared_tree(inputs, output_directory=directory, io_mode='history',
                             restart=Path(member['checkpoint']), initialization=original, restored_callback=initializer.after_restore,
                             progress_options=ProgressOptions(progress_every=80))
                     row.update(status='completed', forecast=report, frames=capture.finish(),
                                perturbation=initializer.receipt)
+                    if nextgen_capture is not None:
+                        row['nextgen_points'] = nextgen_capture.seal()
+                        row['nextgen_directory'] = str(directory.relative_to(root))
                     if capture.common is not None:
                         row['common_wind'] = capture.common.finish(directory/'common-wind')
                 except Exception as error:
@@ -526,7 +540,7 @@ def _card_worker(connection, card, parents, root, hours, amplitude, keep_member_
                 atomic_json(directory/'receipt.json', row)
                 atomic_json(member_root/'receipt.json', {**row, 'receipt': str(directory/'receipt.json')})
                 # Drop all borrowed state before admitting the next member.
-                del capture, initializer
+                del capture, initializer, nextgen_capture
                 release_finished_member(cp)
                 summary = {key: value for key, value in row.items()
                            if key not in ('forecast', 'traceback')}
@@ -697,7 +711,7 @@ def run(args):
     # dry-run roster is printed, a card is queried or the run folder exists.
     from gpuwm.ensemble.optional_routing import mass_member_settings, read_product_options
     products = read_product_options(getattr(args, 'config', None))
-    mass_member_settings(parents, members, products_requested=products is not None)
+    hydro_settings = mass_member_settings(parents, members, products_requested=products is not None)
     hours = args.branch_hours
     if not math.isfinite(hours) or hours <= 0:
         raise ValueError('--branch-hours must be positive finite forecast hours')
@@ -717,6 +731,8 @@ def run(args):
                'cyclone_products': cyclone_request,
                'cards': [card.uuid for card in cards], 'branch_hours': hours, 'completed': [],
                'command': __import__('sys').argv}
+    if products is not None:
+        receipt['nextgen_options'] = products
     if resume:
         previous = json.loads((root/'ensemble-set.json').read_text())
         if previous.get('cyclone_products') != cyclone_request:
@@ -787,7 +803,8 @@ def run(args):
                     connection, child = context.Pipe()
                     process = context.Process(target=_card_worker, args=(child, card.uuid, parents,
                                               str(root), hours, amplitude, bool(getattr(args, 'keep_member_files', False)),
-                                              cyclone_request, sharing.get('env', {}), slot))
+                                              cyclone_request, sharing.get('env', {}), slot,
+                                              products, hydro_settings))
                     process.start(); child.close()
                     processes.append(process); channels[connection] = (card.uuid, process)
             while channels:
@@ -839,6 +856,10 @@ def run(args):
             else:
                 from gpuwm.ensemble.cyclone_products import render
                 receipt['products'] = render(root, receipt, cyclone_request)
+            if any('nextgen_points' in row for row in receipt['completed']):
+                from gpuwm.ensemble.nextgen_mass import reduce_members
+                receipt['nextgen'] = reduce_members(root, receipt['completed'],
+                    expected_member_ids=[member['member_id'] for member in members], options=products)
             receipt['product_seconds'] = time.perf_counter()-products_started
             receipt['status'] = 'completed'
         except BaseException as error:

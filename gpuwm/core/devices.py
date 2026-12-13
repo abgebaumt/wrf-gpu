@@ -10,6 +10,7 @@ THE SURFACE
     # ids = [0, 1]         # the card each rank runs on; default 0 .. count-1
     # transport = "auto"   # how halos cross between cards
     # domains = [1, 2]     # a nested tree: which grids are split; default all
+    # hosts = "a:0-7,b:0-7" # EXPERIMENTAL: the ranks on several machines
 
 ``domains`` (a nested tree only) names the grids that run split, each with
 the same ``count``/``grid``/``ids``; a grid left out runs resident on the
@@ -46,6 +47,17 @@ shared clock, the joined output) except the physical link between two cards.
                  device, in two copies.
     Two slabs on the SAME card always use a plain device-to-device copy.
 
+``hosts`` (EXPERIMENTAL, off unless given)
+    ``"hostA:0-7,hostB:0-7"``: the ranks run on several machines, one
+    process per host, ranks dealt to hosts in rank order and to each host's
+    listed cards in order (``count`` must equal the cards listed; ``ids``
+    is not given).  The first host is the one the command runs on; the
+    others are started over ``ssh`` with the same command (``local<N>``
+    names a virtual host on the same machine).  Halos between hosts move
+    over NCCL; every host holds the same host store.  One domain only (no
+    nested tree), no fire or chemistry, threads step mode.  See
+    :mod:`gpuwm.core.multihost`.
+
 WHAT IT CONTRIBUTES TO THE RESTART IDENTITY: NOTHING
 ----------------------------------------------------
 Same law as ``[tiles]`` (:func:`gpuwm.core.streaming.identity_payload_entry`):
@@ -62,7 +74,8 @@ from typing import Any
 
 
 #: The keys a ``[devices]`` table may carry.
-DEVICE_KEYS = frozenset({"count", "grid", "ids", "transport", "domains", "shares"})
+DEVICE_KEYS = frozenset({"count", "grid", "ids", "transport", "domains", "shares",
+                         "hosts"})
 
 #: The transports ``transport`` may name; see the module docstring.
 DEVICE_TRANSPORTS = ("auto", "peer", "staged", "host")
@@ -138,6 +151,9 @@ class DeviceOptions:
     #: For a tree whose resident grids live on the first card, a smaller first
     #: share moves split columns off the card that also carries the parents.
     shares: tuple[float, ...] | None = None
+    #: EXPERIMENTAL, opt-in: ``((host, (card, ...)), ...)``, the ranks on
+    #: several machines (gpuwm.core.multihost).  Absent: one machine.
+    hosts: tuple | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.count, bool) or not isinstance(self.count, int):
@@ -184,6 +200,28 @@ class DeviceOptions:
                     f"[devices] shares = {self.shares!r} must list one positive "
                     "finite width per slab along the split axis")
             object.__setattr__(self, "shares", tuple(float(v) for v in self.shares))
+        if self.hosts is not None:
+            from gpuwm.core.multihost import parse_hosts
+            if (isinstance(self.hosts, tuple) and self.hosts
+                    and all(isinstance(h, tuple) and len(h) == 2 for h in self.hosts)):
+                parsed = tuple((str(n), tuple(int(c) for c in cards)) for n, cards in self.hosts)
+            else:
+                parsed = tuple((h.name, h.cards) for h in parse_hosts(self.hosts))
+            if len(parsed) < 2:
+                raise ValueError(
+                    f"[devices] hosts = {self.hosts!r} names one host; ranks on one "
+                    "machine are ids, not hosts")
+            total = sum(len(cards) for _name, cards in parsed)
+            if self.count != total:
+                raise ValueError(
+                    f"[devices] hosts lists {total} cards but count = {self.count}; "
+                    "one rank per listed card")
+            if self.ids is not None:
+                raise ValueError("[devices] hosts names each host's cards; leave ids out")
+            if self.domains is not None:
+                raise ValueError("[devices] hosts runs one domain; a split tree on "
+                                 "several hosts is not built")
+            object.__setattr__(self, "hosts", parsed)
         if self.count == 1:
             # A SURFACE THAT IS OFF MUST BE EMPTY, the [tiles] and
             # [relocation] discipline.  The breakage it prevents: a table
@@ -224,8 +262,32 @@ class DeviceOptions:
         return self.count > 1
 
     def device_ids(self) -> tuple[int, ...]:
-        """The card each rank runs on, rank order (row-major over the grid)."""
+        """The card each rank runs on, rank order (row-major over the grid).
+
+        With ``hosts``, each card number is on that rank's own host."""
+        if self.hosts is not None:
+            return tuple(card for _name, cards in self.hosts for card in cards)
         return self.ids if self.ids is not None else tuple(range(self.count))
+
+    def host_of_rank(self) -> tuple[int, ...]:
+        """The host each rank runs on (all 0 without ``hosts``)."""
+        if self.hosts is None:
+            return (0,) * len(self.device_ids())
+        return tuple(index for index, (_name, cards) in enumerate(self.hosts)
+                     for _card in cards)
+
+    def local_ranks(self) -> tuple[int, ...]:
+        """The ranks of the host this process runs on."""
+        if self.hosts is None:
+            return tuple(range(len(self.device_ids())))
+        from gpuwm.core.multihost import host_index
+        here = host_index()
+        return tuple(rank for rank, host in enumerate(self.host_of_rank()) if host == here)
+
+    def local_device_ids(self) -> tuple[int, ...]:
+        """The cards of this host's ranks, rank order."""
+        ids = self.device_ids()
+        return tuple(ids[rank] for rank in self.local_ranks())
 
     def split_grid_ids(self, grid_ids) -> tuple[int, ...]:
         """Which of a tree's ``grid_ids`` run split, in the tree's order.
@@ -302,7 +364,15 @@ class DeviceOptions:
             out["domains"] = list(self.domains)
         if self.shares is not None:
             out["shares"] = list(self.shares)
+        if self.hosts is not None:
+            out["hosts"] = self.hosts_text()
         return out
+
+    def hosts_text(self) -> str | None:
+        if self.hosts is None:
+            return None
+        return ",".join(f"{name}:{'+'.join(str(c) for c in cards)}"
+                        for name, cards in self.hosts)
 
     def to_json(self) -> dict[str, object]:
         """The receipt form."""
@@ -315,6 +385,9 @@ class DeviceOptions:
             out["domains"] = list(self.domains)
         if self.shares is not None:
             out["shares"] = list(self.shares)
+        if self.hosts is not None:
+            out["hosts"] = self.hosts_text()
+            out["experimental"] = "hosts"
         return out
 
 
@@ -527,11 +600,34 @@ def refuse_unrouted_devices(exp, route):
 
 
 def validate_device_count(options, visible_count):
-    ids = options.device_ids()
+    # On several hosts each host checks the cards of its own ranks.
+    ids = (options.local_device_ids() if getattr(options, "hosts", None)
+           else options.device_ids())
     if options.enabled and any(dev >= visible_count for dev in ids):
         raise DevicesRefused(
             f"[devices] ids = {list(ids)} but visible card count = {visible_count}; "
             "refused before allocation on a nonexistent card")
+
+
+def override_hosts(options, hosts, *, log=print):
+    """``--hosts`` (EXPERIMENTAL): the split's ranks on the machines named.
+
+    ``count`` becomes the cards listed and ``ids`` gives way to the hosts; a
+    ``grid`` that no longer multiplies to the count is refused by the table's
+    own check."""
+    if hosts is None:
+        return options
+    from dataclasses import replace
+    from gpuwm.core.multihost import parse_hosts
+    try:
+        parsed = parse_hosts(hosts)
+        updated = replace(options, count=sum(len(h.cards) for h in parsed), ids=None,
+                          hosts=tuple((h.name, h.cards) for h in parsed))
+    except ValueError as error:
+        raise DevicesRefused(f"--hosts {hosts} refused: {error}") from error
+    log(f"--hosts {updated.hosts_text()} (experimental): {updated.count} ranks on "
+        f"{len(updated.hosts)} hosts replace [devices] {options.to_mapping()}")
+    return updated
 
 
 def override_device_count(options, count, *, log=print):
@@ -584,5 +680,5 @@ def probe_devices():
     return json.loads(completed.stdout)
 
 __all__ += ["DevicesRefused", "validate_device_road", "refuse_unrouted_devices",
-            "validate_device_count", "override_device_count", "probe_devices",
+            "validate_device_count", "override_device_count", "override_hosts", "probe_devices",
             "validate_tree_devices"]

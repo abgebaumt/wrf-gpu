@@ -1498,7 +1498,7 @@ def packaged_authority_sha256(profile_id: str) -> Mapping[str, str]:
 #: (three pinned documents); the front door picks the one whose layered
 #: soil selectors the first input file satisfies, and the forecast runner
 #: accepts a preparation bound to any of them by its composition pin.
-#: THE BREAKAGE THIS PREVENTS (WOOF run_0368311be596aa52, 2026-11-10): an
+#: THE BREAKAGE THIS PREVENTS (a recorded run, 2026-11-10): an
 #: ArWen downscale of a hex run on the RRFS v2 suite was refused at prep,
 #: "soil_temperature selector layer_value=10.0 matches 0 entries of
 #: 'soil_layers_stag' ([0.0, 0.5, 3.0, 7.5, ...])", because the only
@@ -1556,7 +1556,8 @@ def packaged_variant_for_inputs(profile_id: str, files) -> str:
     # -- leaves the profile as named, and its own decode refuses with why.
     from gpuwm.netcdf_bridge import Dataset, NetcdfBridgeMissing, NetcdfDecodeError
     try:
-        with Dataset(first) as dataset:
+        from gpuwm.io.netcdf_serialization import netcdf4_session  # one thread in HDF5 at a time
+        with netcdf4_session(), Dataset(first) as dataset:
             names = [name for name in dataset.variables if name in dataset.dimensions]
             dataset.prefetch(names)
             coordinates = {name: {float(v) for v in dataset.variables[name][:].ravel().tolist()}

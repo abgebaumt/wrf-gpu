@@ -240,7 +240,21 @@ def apply_warm_start(child, cfg, driver, *, checkpoint, shift,
 
     land = {}
     fields = getattr(driver, "fields", None) or {}
-    for name in LAND_SURFACE_CONTINUATION_FIELDS:
+    continuation = list(LAND_SURFACE_CONTINUATION_FIELDS)
+    if getattr(cfg, "sf_surface_mosaic", 0):
+        # Tile identity, weights and prognostics move together. Newly exposed
+        # ground keeps the cold start built from the new land-use fractions.
+        from gpuwm.core.noah_mosaic import mosaic_array_shapes
+        tiles = mosaic_array_shapes(cfg.mosaic_cat, cfg.ny, cfg.nx,
+                                    urban=bool(cfg.sf_urban_physics))
+        missing = [name for name in tiles if f"fields/{name}" not in stored
+                   or name not in fields]
+        if missing:
+            raise WarmStartRefusal(
+                f"Noah mosaic warm start lacks tile state {missing}. "
+                "Use a checkpoint from a child with the same mosaic settings.")
+        continuation.extend(tiles)
+    for name in continuation:
         source = stored.get(f"fields/{name}")
         target = fields.get(name) if hasattr(fields, "get") else None
         if source is None or target is None:

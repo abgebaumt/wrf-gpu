@@ -332,7 +332,7 @@ HIGHRES_DEFAULT_BY_DX: tuple[HighresDefaultRow, ...] = (
 #: 250 m soil, terrain-only where the land cover reaches no part of the
 #: footprint), as a downscaled child this fine already does
 #: (:data:`gpuwm.offline_child_geography.CHILD_LAND_COVER_MAX_DX_M`).
-#: Breakage it prevents (WOOF run_16ac1140cf20cde6, 2026-11-11, a 1 km ->
+#: Breakage it prevents (a recorded run, 2026-11-11, a 1 km ->
 #: 333 m -> 111 m HRRR domain tree): the 111 m grid's LU_INDEX was 7 x 8-9
 #: cell blocks of 30-arc-second land use, and its 2 m temperature at +1 h
 #: showed those blocks as sharp-edged warm rectangles 1-2 km across.

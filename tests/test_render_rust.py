@@ -1261,7 +1261,9 @@ def test_list_products_reports_the_full_catalog(wrfout, tmp_path, capsys):
     # The 600 hPa temperature, height and winds map every gpuwm-hex global
     # products view asks for (7bcb652ee8, 600mb_temperature_height_winds):
     # 442 + 1 = 443.
-    assert "total=443" in out
+    # The 9 winter-type entries the 3.0.15 renderer adds (freezing rain, ice pellets and rain
+    # accumulation among them): 443 + 9 = 452.
+    assert "total=452" in out
     for slug in ("uh_0to1km", "uh_0to2km", "uh_0to3km",
                  "composite_reflectivity_uh0to1km",
                  "composite_reflectivity_uh0to2km",
@@ -1842,6 +1844,81 @@ def test_the_first_hour_after_a_move_draws_its_1h_rain(tmp_path, capsys):
     assert "different ground" in captured.out + captured.err, captured.out + captured.err
 
 
+def _map_extents(out):
+    """``{(product, lead token): projected plot extent}`` of every picture
+    the render filed in ``out``'s ``render-georef.json``."""
+    import json
+
+    (manifest,) = out.rglob("render-georef.json")
+    panels = json.loads(manifest.read_text(encoding="utf-8"))["panels"]
+    extents = {}
+    for name, panel in panels.items():
+        parts = Path(name).parts
+        lead = re.search(r"_(f\d{3})", parts[-1]).group(1)
+        extent = panel["extent"]
+        extents[(parts[-3], lead)] = (extent["x_min"], extent["x_max"],
+                                      extent["y_min"], extent["y_max"])
+    return extents
+
+
+@needs_renderer
+def test_a_moving_nests_maps_follow_the_nest_frame_by_frame(tmp_path, capsys):
+    """THE DEFECT (3.0.15 E2, a 2 h 1 km nest moved four times): a moving
+    nest's frames are stored on the union of the places it has visited, and
+    every map was framed on that store grid.  A frame after a move was drawn
+    on the union, with a blank strip on the ground the nest had left, and
+    the map jumped between the frames before the move (one place) and those
+    after it (the union).  Each frame's map now follows the nest's place at
+    that frame, as the frame drawn alone is; a run-total swath keeps the
+    whole track it covers."""
+
+    stamps = ("1974-04-03_18:00:00", "1974-04-03_19:00:00")
+    first = _write_wrfout(tmp_path / "wrfout_d02_1974-04-03_18:00:00", stamps[:1])
+    # Three parent cells east: nine of the sixteen nest columns.
+    moved = _write_moved_wrfout(tmp_path / "wrfout_d02_1974-04-03_19:00:00",
+                                stamps[1:], i_parent_start=8, seed_offset=1)
+    series_out, alone_out = tmp_path / "series", tmp_path / "alone"
+    rc = cli.main(["render", str(first), str(moved), "--engine", "rust", "--series",
+                   "--products", "2m_temperature,qpf_1h,qpf_total", "--size", "400x300",
+                   "--run-stamp", "off", "--out", str(series_out)])
+    captured = capsys.readouterr()
+    assert rc == 0, captured.out + captured.err
+    alone = tmp_path / "alone-history"
+    alone.mkdir()
+    rc = cli.main(["render", str(_write_moved_wrfout(
+                       alone / "wrfout_d02_1974-04-03_19:00:00", stamps[1:],
+                       i_parent_start=8, seed_offset=1)),
+                   "--engine", "rust", "--products", "2m_temperature",
+                   "--size", "400x300", "--run-stamp", "off", "--out", str(alone_out)])
+    captured = capsys.readouterr()
+    assert rc == 0, captured.out + captured.err
+    # The same nest never moved, at the place it moved to.
+    still = tmp_path / "still-history"
+    still.mkdir()
+    still_out = tmp_path / "still"
+    rc = cli.main(["render", *(str(_write_moved_wrfout(
+                       still / f"wrfout_d02_{stamp}", (stamp,), i_parent_start=8,
+                       seed_offset=index)) for index, stamp in enumerate(stamps)),
+                   "--engine", "rust", "--series", "--products", "2m_temperature,qpf_1h",
+                   "--size", "400x300", "--run-stamp", "off", "--out", str(still_out)])
+    captured = capsys.readouterr()
+    assert rc == 0, captured.out + captured.err
+    series, own = _map_extents(series_out), _map_extents(alone_out)
+    unmoved = _map_extents(still_out)
+    after_move = series[("2m_temperature", "f001")]
+    assert after_move == pytest.approx(own[("2m_temperature", "f001")], abs=1.0), (
+        "the frame after the move is not framed on the nest's place", series, own)
+    before_move = series[("2m_temperature", "f000")]
+    assert after_move[0] > before_move[0] + 1000.0 and after_move[1] > before_move[1] + 1000.0, (
+        "the map did not move east with the nest", series)
+    assert after_move == pytest.approx(unmoved[("2m_temperature", "f001")], abs=1.0), unmoved
+    assert series[("qpf_1h", "f001")] == pytest.approx(unmoved[("qpf_1h", "f001")], abs=1.0), (
+        series, unmoved)
+    # The run total covers both places: framed on the whole track, not on one place.
+    track = series[("qpf_total", "f001")]
+    assert track[0] < after_move[0] - 1000.0 and track[1] > before_move[1] + 1000.0, series
+
+
 def _write_ridden_wrfout(path, stamps, *, cells, seed_offset=0):
     """A frame of the nest of :func:`_write_wrfout` at the SAME recorded
     place, on ground ``cells`` nest cells east: a nest fixed in a parent
@@ -1860,7 +1937,7 @@ def _write_ridden_wrfout(path, stamps, *, cells, seed_offset=0):
 @needs_renderer
 def test_a_nest_fixed_in_a_moving_parent_draws_its_1h_rain_after_the_parent_moves(
         tmp_path, capsys):
-    """THE DEFECT (run_c12e1e07306546b4, run_57345a967992018e): a cyclone
+    """THE DEFECT (two recorded runs): a cyclone
     run's 1 km d03 sits fixed in its following 3 km d02, so every frame
     records one place while its ground moves with d02.  Keyed on the
     recorded place, the frames on either side of a d02 move were unrelated

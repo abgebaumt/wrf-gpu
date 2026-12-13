@@ -523,7 +523,7 @@ def _continuation_head_bundle(root: Path) -> dict | None:
     the seal in last.  So it is bound exactly as the original chained
     forecast was, at its head (``--prepared-head-sha256``).
 
-    THE BREAKAGE (run_515470d250a1060a, 2026-10-26, GFS streamed 3 km,
+    THE BREAKAGE (the recorded run, 2026-10-26, GFS streamed 3 km,
     gpuwm 2.9.7): ``go --prepared-root PREFIX --restart`` refused such a
     prefix as "carries none of proof.json, receipt.json", so a forecast
     that failed mid-run, or a spot resume on a new box, could not continue
@@ -956,7 +956,7 @@ def sim_command(bundle: dict, *, experiment_config: Path,
                 render_products: str | None = None,
                 render_dir: Path | None = None,
                 tiles=None, stream_init: str | None = None, devices: int | None = None, devices_options=None,
-                simulated_radar=None,
+                simulated_radar=None, edge_hold=None,
                 memory_gate: bool = True) -> list[str]:
     """The exact runner command this prepared tree needs.
 
@@ -986,6 +986,8 @@ def sim_command(bundle: dict, *, experiment_config: Path,
         raise StageRefusal(f"unknown runner arm {layout!r}")
     stream_flags = streaming_flags(layout, tiles=tiles, stream_init=stream_init)
     stream_flags += devices_flags(layout, options=devices_options)
+    if edge_hold is not None:
+        stream_flags += ["--edge-hold", str(edge_hold)]
     from gpuwm.simulated_radar_config import execution_flags as radar_flags
     try:
         stream_flags += radar_flags(simulated_radar)
@@ -1208,6 +1210,8 @@ def claim_run_dir(args, bundle: dict, *, claim: bool = True) -> Path:
 def sim_main(args) -> int:
     """``gpuwm sim``: the forecast, alone.
 
+    ``--hosts`` (EXPERIMENTAL) reaches the runner as ``GPUWM_HOSTS``.
+
     Nothing is fetched. Rendering stays off unless products are requested;
     that opt-in draws each output frame of every grid as it lands, on the
     runner's own render worker.  The line ``gpuwm prep`` prints asks for
@@ -1217,6 +1221,9 @@ def sim_main(args) -> int:
     happens instead of behind a pipe -- the whole point of running the
     simulation on its own is watching it run.
     """
+    if getattr(args, "hosts", None):
+        import os as _os
+        _os.environ["GPUWM_HOSTS"] = str(args.hosts)
 
     from gpuwm.explain import explain_enabled, render
 
@@ -1272,6 +1279,7 @@ def sim_main(args) -> int:
             health_debug=getattr(args, "health_debug", False),
             render_products=getattr(args, "render_products", None),
             render_dir=getattr(args, "render_dir", None),
+            **({"edge_hold": args.edge_hold} if getattr(args, "edge_hold", None) is not None else {}),
             tiles=getattr(args, "tiles", None),
             devices=getattr(args, "devices", None),
             devices_options=_devices_table_argument(
@@ -1349,7 +1357,7 @@ def _finish_sim_pictures(outdir: Path, products: str, render_dir, *, explain: bo
     The runner draws each frame as it lands with at most one hour of earlier frames beside it, so the maps that fold
     the whole series (``uh_2to5km_run_max``, ``uh_2to5km_3h_max``, ``qpf_6h``, the run and daily extremes) were drawn
     only by ``gpuwm go``'s end-of-run windowed pass, which ``gpuwm sim`` never ran.  THE BREAKAGE THIS PREVENTS (WOOF
-    canary run_6048ab38808a0625, 2026-11-10): a Hex with Regional 1 km nest, which runs through ``gpuwm sim``, drew
+    a trial run, 2026-11-10): a Hex with Regional 1 km nest, which runs through ``gpuwm sim``, drew
     ``uh_2to5km_run_max`` at F001 and F002 only and no ``uh_2to5km_3h_max``, while a ``gpuwm go`` run of the same
     request drew both at every hour.  The stage fills only what is missing: frames drawn while the forecast ran are
     verified by digest and kept (measured: 1 s for a 7-frame 3 km run).  A failure here leaves the forecast's result
@@ -1452,12 +1460,22 @@ def register_cli(subparsers) -> None:
     sim.add_argument("--devices", type=int, default=None, metavar="N",
                      help="resident slab count; replaces [devices] count "
                           "(on a tree, for every grid [devices] domains names)")
+    sim.add_argument("--hosts", default=None, metavar="HOST:CARDS,...",
+                     help=("EXPERIMENTAL: run the [devices] split's ranks on several machines, "
+                          "e.g. hostA:0-7,hostB:0-7: one rank per card listed, the first host "
+                          "is this one, the others are started over ssh with the same command "
+                          "and need the same installation and inputs at the same paths and "
+                          "NCCL (nvidia-nccl-cu13); replaces [devices] count and ids"))
     sim.add_argument("--devices-table", default=None, metavar="JSON",
                      dest="devices_table",
                      help="[devices] table as JSON (count, grid, ids, transport, "
                           "and on a tree domains); validated by the runner, "
                           "without modifying the prepared configuration or its "
                           "digests")
+    from gpuwm.cli_numbers import nonnegative_float
+    sim.add_argument("--edge-hold", type=nonnegative_float, metavar="KM",
+                     help="Override the prepared root's hydrometeor envelope in km. "
+                          "Zero preserves the linear boundary tables.")
     sim.add_argument("--tiles", default=None, metavar="JSON",
                      help="single-domain streaming override as a JSON [tiles] "
                           "mapping; validated by the runner, without modifying "

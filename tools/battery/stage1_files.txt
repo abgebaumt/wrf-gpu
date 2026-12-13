@@ -892,6 +892,7 @@ tilestream/test_hostmem.py
 # ~0.4 s, CPU-only; the behavioural half is GPU-marked and runs on the
 # rented card.
 tests/test_mpas_column_batch.py
+tests/test_mpas_column_emission.py
 
 # The NOAHMP_GLACIER port (MPAS collaborator, real x4 case): the
 # CPU-hermetic half pins the transcription's own WRF balance gates, the
@@ -1058,6 +1059,7 @@ tests/test_wif_climatology_equivalence.py
 tests/test_ruc_source_matrix.py
 tests/test_soil_layer_geometry.py
 tests/test_ruc_soil_wiring.py
+tests/test_ruc_soil_ice_column.py
 tests/test_physics_compat.py
 tests/test_wif_dataset_contract.py
 tests/test_physics_md_aerosol_claims.py
@@ -1365,6 +1367,7 @@ tests/test_ad_reach.py
 # 3.0.7: the regional adjoint (seams inert until attached, refusals by name, generated-kernel
 # source pins and wording, written-down kernel outputs).
 tests/test_ad_regional_seams.py
+tests/test_ad_regional_rank_exchange.py
 tests/test_ad_regional_suite.py
 tests/test_ad_regional_generated.py
 tests/test_ad_regional_outputs.py
@@ -2300,6 +2303,7 @@ tests/test_ensemble_batch_physics.py
 tests/test_ensemble_batch_physics_init.py
 tests/test_ensemble_batch_products.py
 tests/test_ensemble_batch_product_spool.py
+tests/test_ensemble_totals_since.py
 tests/test_ensemble_batch_profile.py
 tests/test_ensemble_admission_packing.py
 tests/test_ensemble_prepared_batch.py
@@ -2944,6 +2948,10 @@ tests/test_wsm6_wrf461_column_exact.py
 tests/test_kessler_wrf461_parity.py
 tests/test_kessler_refute_columns.py
 tests/test_dudhia_sw_wrf461_parity.py
+tests/test_dudhia_history.py
+tests/test_stock_wrf_namelist.py
+tests/test_p3_single_history.py
+tests/test_pd_vertical_source.py
 tests/test_rrtm_lw_wrf461_parity.py
 tests/test_myjpbl_wrf461_parity.py
 tests/test_milbrandt2_wrf461_exact_gpu.py
@@ -2997,6 +3005,9 @@ tests/test_urban480_import.py
 tests/test_urban480_input_static.py
 tests/test_urban48_ground_water.py
 tests/test_urban48_oracle_driver.py
+# No tool or product file fetches NCAR/noahmp outside its v4.x pins (prevents an oracle fetching or
+# compiling UCAR-licensed Noah-MP v5, WRF v4.8.0's phys/noahmp gitlink, as three did up to 3.0.14).
+tests/test_no_walled_noahmp_fetch.py
 tests/test_urban48_root_uptake.py
 tests/test_urban_bem_regime_wrf461.py
 tests/test_urban_bep_wrf461_column_oracle.py
@@ -3531,6 +3542,12 @@ tests/test_gfs_v17_start_fast_switch.py
 tests/test_dycore_fast_switches.py
 tests/test_prepared_store_ice_prescan.py
 tests/test_ranked_live_clock.py
+tests/test_ranked_child_binds_its_slabs.py
+tests/test_ranked_history_windows.py
+tests/test_restart_columns.py
+tests/test_split_equals_whole.py
+tests/test_split_run_diagnostics.py
+tests/test_split_suites.py
 tests/test_radiation_guard_any_set.py
 # 3.0.12: a split run's per-step refresh reads each carrier where restart's
 # manifest builders read it.  Prevents a refresh that walks every step, a
@@ -3617,3 +3634,45 @@ tests/test_go_disk_admission.py
 # gpuwm les-batch's first history frame waits one step for the first radiation call's OLR and is otherwise the
 # start state's frame (prevents a first frame of zeros in T2, TH2, Q2 and OLR).
 tests/test_les_batch_first_frame.py
+# 3.0.15: a forecast the card refuses resident says so in one line and in its receipt, a shared card is asked
+# again for about a minute first, and --no-memory-gate reaches the module doors and leg executor legs (prevents a
+# whole forecast streamed through host memory, several times slower, for a few seconds of a busy card).
+tests/test_resident_fallback.py
+tests/test_bridge_startup.py
+tests/test_offline_child_edge.py
+tests/test_offline_motion.py
+tests/test_offline_child_mosaic.py
+tests/test_offline_child_mosaic_execution.py
+tests/test_downscale_declared_budget.py
+tests/test_tile_budget.py
+tests/test_wrf_edge_hold.py
+tests/test_wrfinput_boundary_numbers.py
+
+# CPU checks for the child manifest digest and the unchanged vertical grid.
+# The device cases in test_offline_child are also on the device shard.
+tests/test_offline_child.py
+tests/test_vertical_coordinate_seam.py
+
+# Audit the complete selector range and resolve every shipped run config.
+tests/test_mynn_tke_advection.py
+tests/test_noahmp_surface_interval.py
+
+# Local page flows verify that event plans keep the priced output intervals.
+# The server checks also run on hosts without Playwright.
+tests/test_gui_create_draft.py
+tests/test_gui_queue_refresh_browser.py
+tests/test_gui_downscale_review_browser.py
+tests/test_gui_map_late_picture_browser.py
+
+# 3.0.15 restart: point forecasts read earlier precipitation by type beside a restart, a resumed roster files the
+# sealed group, and the restart comparator keeps grids, clocks and signs (prevents totals restarting from zero).
+tests/test_restart_equivalence.py
+tests/test_restart_roster_path.py
+# 3.0.15: default RRFS starts keep the five condensates from the index through the packed start (prevents an RRFS
+# start without its echoes).
+tests/test_rrfs_start.py
+# The paired reflectivity power diagnostic: height brackets, bulk radar, ring means and native-field refusal.
+tests/test_compare_agl_power.py
+# 3.0.15: a streamed (tiled) domain's analysis REFL_10CM asks each scheme's melting rule as the resident road does
+# (prevents a t=0 REFL_10CM up to 15.7 dBZ off the resident run's under Morrison and TEMPO when a forecast streams).
+tests/test_streamed_analysis_refl_melting.py

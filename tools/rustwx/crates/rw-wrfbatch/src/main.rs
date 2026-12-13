@@ -50,6 +50,11 @@ mod run_difference;
 mod sheet;
 mod store_render;
 use rw_wrfbatch::sfire;
+// The NBM ratio planes the snowfall import reads (one module for the
+// library and this binary, so both keep their choice in one place).
+use rw_wrfbatch::nbm_slr;
+// The single run's amounts by type are the ensemble members' own (one module for the library and this binary).
+use rw_wrfbatch::ptype_series;
 mod viewer_profile;
 mod worker;
 mod keep_profile;
@@ -427,7 +432,8 @@ fn requested_product_count(spec: &str) -> usize {
 fn print_product_catalog() -> Result<(), CliError> {
     let slugs = rusty_weather::render_all::known_product_slugs();
     println!(
-        "group keywords: all, direct, derived, heavy, windowed, {VARIABLES_KEYWORD}"
+        "group keywords: all, direct, derived, heavy, windowed, {VARIABLES_KEYWORD}, {}",
+        rustwx_products::plot_design::EXPERIMENTAL_KEYWORD
     );
     // The generic family's vocabulary belongs to the STORE, not this
     // build, so no slug list can be printed here; the store-aware listing
@@ -537,7 +543,7 @@ fn named_product_request(products: &str) -> bool {
     let known = rusty_weather::render_all::known_product_slugs();
     let terms: Vec<_> = products.split(',').map(str::trim).collect();
     !terms.is_empty() && terms.iter().all(|term| {
-        matches!(*term, "all" | "direct" | "derived" | "windowed")
+        matches!(*term, "all" | "direct" | "derived" | "windowed" | "experimental")
             || known.iter().any(|slug| slug == term)
     })
 }
@@ -546,7 +552,7 @@ fn named_product_request(products: &str) -> bool {
 /// group keywords [`named_product_request`] accepts.
 fn names_a_product(products: &str) -> bool {
     products.split(',').map(str::trim).any(|term| {
-        !term.is_empty() && !matches!(term, "all" | "direct" | "derived" | "windowed")
+        !term.is_empty() && !matches!(term, "all" | "direct" | "derived" | "windowed" | "experimental")
     })
 }
 
@@ -680,12 +686,19 @@ fn wrfout_lane_rows() -> Vec<WrfoutLaneRow> {
                         )),
                     })
                     .collect();
+                // An experimental row is its own kind here, so a door's `all` leaves it out and its
+                // `experimental` keyword counts it (gpuwm.disk_budget prices pictures from these rows).
+                let kind = if rustwx_products::plot_design::row_is_experimental(&spec.slug) {
+                    "experimental"
+                } else {
+                    "direct"
+                };
                 if missing.is_empty() {
-                    put(&spec.slug, "direct", "drawable", Some(0), spec.title.clone());
+                    put(&spec.slug, kind, "drawable", Some(0), spec.title.clone());
                 } else {
                     put(
                         &spec.slug,
-                        "direct",
+                        kind,
                         "missing",
                         None,
                         format!("a wrfout import writes no {}", missing.join(", ")),
@@ -784,8 +797,11 @@ fn expand_catalog_keywords(
                 wants(VARIABLES_KEYWORD) && (heavy || !wrf_process::is_heavy_plane_name(&product.slug))
             }
             BatchProductKind::Windowed => wants("all") || wants("windowed"),
-            // A row drawn only when named is in the catalog (so a store draws it when named) but never in `all`.
-            _ => wants("all") && !rustwx_products::direct::direct_recipe_is_named_only(&product.slug),
+            // A row drawn only when named is in the catalog (so a store draws it when named) but never in `all`;
+            // the experimental rows are drawn by the `experimental` keyword too.
+            _ => (wants("all") && !rustwx_products::direct::direct_recipe_is_named_only(&product.slug))
+                || (wants(rustwx_products::plot_design::EXPERIMENTAL_KEYWORD)
+                    && rustwx_products::plot_design::row_is_experimental(&product.slug)),
         })
         .map(|product| product.slug.as_str())
         .collect();
@@ -809,7 +825,7 @@ fn is_catalog_keyword_spec(spec: &str) -> bool {
         .collect();
     !tokens.is_empty()
         && tokens.iter().all(|token| {
-            ["all", "windowed", VARIABLES_KEYWORD]
+            ["all", "windowed", VARIABLES_KEYWORD, rustwx_products::plot_design::EXPERIMENTAL_KEYWORD]
                 .iter()
                 .any(|keyword| token.eq_ignore_ascii_case(keyword))
         })
@@ -1592,7 +1608,7 @@ const GRID_LABEL_ATTRIBUTE: &str = "GPUWM_GRID_LABEL";
 /// the subtitle alone (`gpuwm.runtime` writes it from `GPUWM_GRID_NAME`).
 ///
 /// THE BREAKAGE THIS PREVENTS (WOOF Hex with Regional, 2026-10-28,
-/// hexreg-nest canary run_9a0796b2e9c8e251): a nest added to a hex run is
+/// hexreg-nest a trial run): a nest added to a hex run is
 /// its own one-domain ArWen run, so its file says `GRID_ID = 1` and every
 /// nest map was headlined `d01 3 km` while the site files it as d05.  It is
 /// not `GPUWM_GRID_LABEL` because that one also renames the domain folder
@@ -1714,6 +1730,19 @@ fn with_refc_note(
     for recipe in REFC_RECIPES {
         annotations.title_notes.entry(recipe.to_string()).or_insert_with(|| note.clone());
     }
+    Some(annotations)
+}
+
+/// The NBM-ratio snowfall map's title names the NBM cycle and domain its
+/// ratio came from (`nbm_slr::inputs_title_note`), so it is never read as
+/// the model's own snowfall or another cycle's.
+fn with_nbm_note(
+    annotations: Option<rustwx_products::geographic_overlays::PanelAnnotations>,
+    note: Option<String>,
+) -> Option<rustwx_products::geographic_overlays::PanelAnnotations> {
+    let Some(note) = note else { return annotations };
+    let mut annotations = annotations.unwrap_or_default();
+    annotations.title_notes.entry("snow_nbm_window".to_string()).or_insert(note);
     Some(annotations)
 }
 
@@ -2056,6 +2085,9 @@ fn run(mut args: Args) -> Result<(), String> {
         grid_label: annotated_grid_label(args.annotations.as_ref(), &identity),
     };
     let refc_note = run_refc_note(&args);
+    // Read after the import below has settled any NBM choice; the inputs
+    // are cloned here because the request takes `args` apart.
+    let nbm_inputs = args.inputs.clone();
     let imported = match &args.from_import {
         Some(path) => saved_import(path)?,
         None => {
@@ -2129,6 +2161,7 @@ fn run(mut args: Args) -> Result<(), String> {
     if args.from_import.is_some() && product_spec.contains("cloud") {
         refuse_old_store_cloud_masks(&args.store_root, &import_model, &import_run_slug, &drawn_slots)?;
     }
+    let nbm_note = nbm_slr::inputs_title_note(&nbm_inputs);
     println!(
         "CATALOG products={} stored_hours={:?}",
         catalog.products.len(),
@@ -2151,7 +2184,7 @@ fn run(mut args: Args) -> Result<(), String> {
         source_label: args.source_label,
         title_provenance,
         geographic_overlays: args.overlays,
-        panel_annotations: with_refc_note(args.annotations, refc_note),
+        panel_annotations: with_nbm_note(with_refc_note(args.annotations, refc_note), nbm_note),
         width: args.width,
         height: args.height,
         render_bounds: args.render_bounds,
@@ -3056,6 +3089,10 @@ const NAMED_ONLY_CODE: &str = "opt-in-named-row";
 /// The one line of prose that goes with it.
 const NAMED_ONLY_REASON: &str = "a new row: never included by 'all', name the slug explicitly";
 
+/// The prose of an experimental row (`plot_design::EXPERIMENTAL_ROWS`), whose code is [`NAMED_ONLY_CODE`].
+const EXPERIMENTAL_REASON: &str =
+    "experimental (opt-in): never included by 'all'; drawn by the 'experimental' keyword or by name";
+
 fn list_products(
     store_root: &std::path::Path,
     model_slug: &str,
@@ -3145,6 +3182,8 @@ fn list_products(
                     let named_only = rustwx_products::direct::direct_recipe_is_named_only(&spec.slug);
                     let detail = if opt_in {
                         format!("{detail}; {OPT_IN_REASON}")
+                    } else if rustwx_products::plot_design::row_is_experimental(&spec.slug) {
+                        format!("{detail}; {EXPERIMENTAL_REASON}")
                     } else if named_only {
                         format!("{detail}; {NAMED_ONLY_REASON}")
                     } else {
@@ -3895,6 +3934,39 @@ mod tests {
         assert!(NAMED_ONLY_CODE.starts_with("opt-in"));
     }
 
+    /// The experimental rows (3.0.15's new winter maps): `all` draws none of them, so `--products all` draws what
+    /// 3.0.14 drew; the `experimental` keyword adds exactly them, alone or beside `all`; each is drawn when named.
+    #[test]
+    fn the_experimental_keyword_adds_exactly_the_experimental_rows() {
+        use rusty_weather::batch_render::{BatchProductKind, BatchProductOption, BatchRenderCatalog};
+        use rustwx_products::plot_design::{EXPERIMENTAL_KEYWORD, EXPERIMENTAL_ROWS};
+        let option = |slug: &str| BatchProductOption {
+            slug: slug.to_string(),
+            kind: BatchProductKind::Direct,
+            source_fields: Vec::new(),
+            units: None,
+        };
+        let mut products = vec![option("total_qpf"), option("snow_10to1_window")];
+        products.extend(EXPERIMENTAL_ROWS.iter().map(|slug| option(slug)));
+        let catalog = BatchRenderCatalog { products, stored_hours: vec![0] };
+        assert_eq!(expand_catalog_keywords("all", &catalog, false).unwrap(), "total_qpf,snow_10to1_window");
+        assert_eq!(expand_catalog_keywords(EXPERIMENTAL_KEYWORD, &catalog, false).unwrap(), EXPERIMENTAL_ROWS.join(","));
+        let both = expand_catalog_keywords("all,experimental", &catalog, false).unwrap();
+        assert_eq!(both, format!("total_qpf,snow_10to1_window,{}", EXPERIMENTAL_ROWS.join(",")));
+        assert_eq!(expand_catalog_keywords("rain_accumulation", &catalog, false).unwrap(), "rain_accumulation");
+        let all_slugs = rustwx_products::direct::store_direct_recipe_slugs_for_all();
+        let catalog_slugs = rustwx_products::direct::store_direct_recipe_slugs();
+        for slug in EXPERIMENTAL_ROWS {
+            assert!(!all_slugs.iter().any(|s| s == slug), "{slug} is not in all");
+            assert!(catalog_slugs.iter().any(|s| s == slug), "{slug} is drawable when named");
+        }
+        let lane = wrfout_lane_rows();
+        for slug in EXPERIMENTAL_ROWS {
+            let row = lane.iter().find(|row| row.slug == *slug).expect("listed");
+            assert_eq!(row.kind, "experimental", "{slug}");
+        }
+    }
+
     #[test]
     fn an_opt_in_family_is_selectable_by_name_and_still_outside_all() {
         // The families a user is TOLD to name explicitly must be
@@ -4294,7 +4366,7 @@ mod cli_contracts;
 /// The steal depth is a scheduling outcome, not a property of the data, so
 /// the pool gets room for it; the computed values do not depend on it.
 /// Pages are touched only as deep as a chain reaches.
-const RAYON_WORKER_STACK_BYTES: usize = 32 << 20;
+const RAYON_WORKER_STACK_BYTES: usize = rustwx_render::threads::WORKER_STACK_BYTES;
 
 /// Build the global rayon pool with [`RAYON_WORKER_STACK_BYTES`] (or a larger
 /// `RUST_MIN_STACK`) before anything uses it.  The thread count stays

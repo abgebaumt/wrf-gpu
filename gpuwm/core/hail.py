@@ -99,6 +99,11 @@ def tempo_feeds_gsd_hail(cfg):
     hail PSD (gpuwm/core/tempo.py), as the fork's Thompson does from its."""
     return bool(cfg.gsd_diagnostics) and int(cfg.mp_physics or 0) == 900
 
+def gsd_owns_psd(cfg):
+    """gsd_diagnostics fills HAIL_MAXK1/HAIL_MAX2D itself (fork Thompson table, TEMPO's PSD); every other
+    scheme's row is filled here, under gsd_diagnostics as without it."""
+    return bool(cfg.gsd_diagnostics) and int(cfg.mp_physics or 0) in (8, 28, 900)
+
 def enabled(cfg):
     return bool(cfg.gsd_diagnostics) or integrates(cfg)
 
@@ -187,7 +192,7 @@ def update(state, cfg):
     state.scratch(plane,"hailcast_wup_mask")[...] = mask
     state.scratch(plane,"hailcast_wdur")[...] = dur
     row=psd_parameters(cfg)
-    if row is not None and not cfg.gsd_diagnostics and not getattr(state, "_native_nwp_prepared", False):
+    if row is not None and not gsd_owns_psd(cfg) and not getattr(state, "_native_nwp_prepared", False):
         ng=row.get("number_g", "ng");nh=row.get("number_h", "nh")
         vg="qvolg";vh="qvolh"
         get_kernel("hail","hail_psd")(grid,block,

@@ -117,7 +117,7 @@
  "dynamics": {
   "hexfile:ad/compiled/kernels/mpas_dycore_ad.py": "4adcaa445e7ba79c8d5edc166f83fecb4b57f766bb93cf4ee1f0f6b1200058a7",
   "hexfile:ad/external_tendency.py": "3e180890b6490a337161f1195a833b545a51f2db1a66b2ea49962f8247989121",
-  "hexfile:cuda_driver.py": "648818a9910b291756cbef42f829c489d1de6cec61c9a7f36675d6805ad5a7a5",
+  "hexfile:cuda_driver.py": "ac828869d861b7ae1f575591996bccd36be79d7141a673ee2d9140e7afeb7c07",
   "hexfile:cuda_physics_prep_v841.py": "2a4a0a0473cdb074e9a7efb2c1922513d4e4e30b42359643e6b06b80f6fbed11",
   "hexfile:cuda_physics_v841.py": "22b72d289edc7b6a93c561c47a03ff671b5dd1eba6eab59445f78fea33a68785",
   "hexfile:lagged_heating_v841.py": "42220ef2c28077e5ed0e9ee3ec55f09185b09c3df52e199823251b60f465f6df"

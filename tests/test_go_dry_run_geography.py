@@ -20,6 +20,9 @@ from gpuwm.cli import main
 #: the default root as staged, for the default-root negative control.
 REAL_GEOGRAPHY_REFUSAL = go_cli.geography_refusal
 
+# These checks vary geography, keeping the archived cycle available.
+pytestmark = pytest.mark.usefixtures("_posted_gfs_cycle")
+
 _POINT = {"gfs": "--point=39,-98", "hrrr": "--point=39,-98",
           "icon-eu": "--point=50.1,8.7"}
 

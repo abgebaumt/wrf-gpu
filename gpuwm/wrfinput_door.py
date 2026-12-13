@@ -60,6 +60,7 @@ class WrfinputRun:
     #: What ``--lake-state`` chose, as one sentence for plan review; None
     #: when the flag was not given (the run keeps lake_state_source=auto).
     lake_state_note: str | None = None
+    edge_hold: float | None = None
 
     @property
     def grid_ids(self) -> tuple[int, ...]:
@@ -494,7 +495,8 @@ def require_preserved_wrf_selectors(report):
 #: the config validator already knows.  ``ruc_soilprop`` picks the RUC
 #: SOILPROP lineage: the engine default is the operational form, stock WRF
 #: 4.6.1-4.8.0 runs ``wrf_461`` (gpuwm.wrf_reference.REFERENCE_STOCK_SELECTORS),
-#: so a bitwise proof of a RUC recipe against stock WRF has to name it.
+#: and the importer infers it for stock 4.6.1. Select it explicitly when
+#: the source version or lineage does not identify that release.
 SCHEME_SELECTORS = frozenset({
     "solar_generation", "ysu_version", "shinhong_version", "cu_gf_version",
     "bl_mynn_version", "mynn_sfclay_variant", "gwdo_version",
@@ -511,6 +513,21 @@ def check_scheme_selectors(selectors) -> None:
             f"the door accepts {sorted(SCHEME_SELECTORS)}")
 
 
+def add_edge_hold_argument(parser):
+    if "--edge-hold" in parser._option_string_actions:
+        return
+
+    from gpuwm.cli_numbers import nonnegative_float
+
+    parser.add_argument(
+        "--edge-hold", type=nonnegative_float, metavar="KM",
+        help="Hydrometeor envelope in km (0 keeps the linear table). With "
+             "WRF inputs, opt into linear GPUWM wrfbdy hydrometeor tables. "
+             "Prepare them with lbc_hydrometeor_envelope_km = 0. Experimental "
+             "Morrison handover derives missing number tables in correct mode. Without "
+             "the flag WRF inputs retain flow-dependent condensate.")
+
+
 def resolve_wrfinput_run(directory: str | Path, *, name: str | None = None,
                          acknowledgements: Sequence[str] = (),
                          rrtmg_variant: str | None = None,
@@ -521,6 +538,7 @@ def resolve_wrfinput_run(directory: str | Path, *, name: str | None = None,
                          urban_controls: dict | None = None,
                          check_projection: bool = True,
                          restart_from: str | Path | None = None,
+                         edge_hold: float | None = None,
                          lake_state: str | None = None,
                          lake_state_path: str | Path | None = None) -> WrfinputRun:
     """Read, translate and CHECK one real.exe handoff.  No field is decoded.
@@ -662,6 +680,9 @@ def resolve_wrfinput_run(directory: str | Path, *, name: str | None = None,
         from gpuwm.verify_exact.replay import set_toml_key
         for key, value in scheme_selectors.items():
             toml_text = set_toml_key(toml_text, key, value)
+    if edge_hold is not None:
+        from gpuwm.verify_exact.replay import set_toml_key
+        toml_text = set_toml_key(toml_text, "lbc_hydrometeor_envelope_km", edge_hold)
     # --lake-state, through the one function the met_em door calls too.
     from gpuwm.ingest.lake_state import select_lake_state
     toml_text, lake_state_note = select_lake_state(toml_text, lake_state, lake_state_path)
@@ -713,7 +734,7 @@ def resolve_wrfinput_run(directory: str | Path, *, name: str | None = None,
         restart_paths=(None if restart_paths is None
                        else MappingProxyType(dict(sorted(restart_paths.items())))),
         restart_clock=restart_clock, restart_notes=restart_notes,
-        lake_state_note=lake_state_note)
+        lake_state_note=lake_state_note, edge_hold=edge_hold)
 
 
 #: WRF's &dynamics base-state constants and their Registry defaults

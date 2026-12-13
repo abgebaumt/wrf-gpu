@@ -33,6 +33,32 @@ pub(crate) const fn qpf_legend_mode() -> LegendMode {
     LegendMode::Thresholds
 }
 
+/// The total precipitation scale (the `total_qpf` recipe, the run-total window
+/// and the ensemble's rain totals): [`qpf_inches_scale`]'s bands with 15-20,
+/// 20-25 and 25-30 in above them, each drawn and shown on the bar.
+///
+/// THE BREAKAGE THIS PREVENTS (a storm-scale ensemble, 10 Dec 2026): a flood
+/// event of about 22 in drew its cores past the bar's 15 in top, in a colour
+/// the legend did not show.  Every shorter window keeps [`qpf_inches_scale`].
+pub(crate) fn qpf_total_inches_scale() -> DiscreteColorScale {
+    let mut levels = qpf_inches_levels();
+    levels.extend([20.00, 25.00, 30.00]);
+    let mut colors = qpf_band_colors();
+    // Above the dark browns: deep rose to pale pink, a family no lower band uses, so a core over 15 in cannot be read as the 1-2 in purples.
+    colors.extend(["#d61f69", "#ff6fae", "#ffc2df"].iter().map(|hex| Color::from(Rgba::from_hex(hex))));
+    DiscreteColorScale {
+        levels,
+        colors,
+        extend: ExtendMode::Max,
+        mask_below: Some(0.01),
+    }
+}
+
+/// The recipes drawn on [`qpf_total_inches_scale`].
+pub(crate) fn is_total_qpf_recipe(slug: &str) -> bool {
+    slug == "total_qpf"
+}
+
 pub(crate) fn qpf_inches_levels() -> Vec<f64> {
     vec![
         0.01, 0.05, 0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90, 1.00, 1.20, 1.40, 1.60,
@@ -86,6 +112,23 @@ pub(crate) fn snowfall_inches_scale() -> DiscreteColorScale {
         vec![0.1,0.5,1.,2.,3.,4.,6.,8.,10.,12.,18.,24.,30.,36.,48.,60.],
         ExtendMode::Max, Some(0.1))
 }
+
+/// Sleet and freezing-rain liquid (and FRAM ice) in inches: the ice-accretion
+/// ladder from a trace (0.01 in) to 2 in.  One definition for the single
+/// run's recipes (RenderStyle::WeatherIceLiquid) and the ensemble's maps of
+/// the same fields (rw-wrfbatch ensemble_products), so a member's map and the
+/// single run's map carry the same colours.
+pub(crate) fn ice_liquid_inches_scale() -> DiscreteColorScale {
+    use rustwx_render::Color;
+    DiscreteColorScale {
+        levels: vec![0.01, 0.05, 0.10, 0.25, 0.50, 0.75, 1.0, 1.5, 2.0],
+        colors: [[220,240,255],[150,210,245],[80,165,220],[45,105,180],
+                 [95,60,170],[155,45,155],[210,45,115],[250,90,75]]
+            .iter().map(|c| Color::rgba(c[0],c[1],c[2],255)).collect(),
+        extend: ExtendMode::Max, mask_below: Some(0.01),
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -164,6 +207,26 @@ mod tests {
         assert!(r > g && b > g, "1.5 in is purple: {:?}", (r, g, b));
         let (r, g, b) = hue_family(2.25);
         assert!(r > g && r > b, "2.25 in is red: {:?}", (r, g, b));
+    }
+
+    #[test]
+    fn the_total_scale_reaches_30_in_with_its_own_bands() {
+        let total = qpf_total_inches_scale();
+        let short = qpf_inches_scale();
+        assert_eq!(total.levels.last(), Some(&30.0));
+        assert_eq!(total.colors.len(), total.levels.len() - 1);
+        assert_eq!(&total.levels[..short.levels.len()], &short.levels[..]);
+        assert_eq!(&total.colors[..short.colors.len()], &short.colors[..]);
+        let cmap = build_colormap(
+            &ColorScale::Discrete(total),
+            ColormapBuildOptions {
+                legend: LegendControls { mode: qpf_legend_mode(), ..LegendControls::default() },
+                ..ColormapBuildOptions::default()
+            },
+        );
+        let (c10, c17, c22, c27, c40) = (cmap.map(12.0), cmap.map(17.0), cmap.map(22.0), cmap.map(27.0), cmap.map(40.0));
+        assert!(c10 != c17 && c17 != c22 && c22 != c27, "each band above 15 in has its own colour");
+        assert_eq!(c40, c27, "above 30 in draws the top band's colour");
     }
 
     #[test]

@@ -80,18 +80,25 @@ def _readers():
 def test_a_decision_reading_sees_garbage_as_free(reader, make, collector_off):
     """The reading gains the garbage back, measured against a raw reading just before it.
 
-    Both comparisons are differential, taken milliseconds apart, so another
-    tenant of a shared card cannot move them by more than the slack.
+    Both comparisons are differential, taken milliseconds apart.  Another
+    tenant of a shared card (the release gate runs several processes per card)
+    can still allocate between the raw reading and the decision reading; the
+    3.0.15 E5 gate saw 0.35 of the 0.5 GiB once that way.  So the pair is
+    measured up to three times and one undisturbed pair must show the garbage
+    read as free; the bound itself is unchanged.
     """
     import cupy as cp
     read = _readers()[reader]
     read()                                # first-call module loads happen here, not below
     baseline = _clean_free()
-    make()
-    raw = int(cp.cuda.runtime.memGetInfo()[0])
-    assert raw <= baseline - _GARBAGE_BYTES + _SLACK_BYTES, (
-        "control: the garbage this test builds must occupy the card before the reading")
-    reading = int(read())
+    for _attempt in range(3):
+        make()
+        raw = int(cp.cuda.runtime.memGetInfo()[0])
+        assert raw <= baseline - _GARBAGE_BYTES + _SLACK_BYTES, (
+            "control: the garbage this test builds must occupy the card before the reading")
+        reading = int(read())
+        if reading >= raw + _GARBAGE_BYTES - _SLACK_BYTES:
+            break
     assert reading >= raw + _GARBAGE_BYTES - _SLACK_BYTES, (
         f"{reader} read {reading / 2**30:.3f} GiB with {_GARBAGE_BYTES >> 20} MiB of this "
         f"process's garbage on the card, where the raw driver figure was {raw / 2**30:.3f} GiB")

@@ -2,7 +2,7 @@ THIRD-PARTY LICENCES FOR THE ARWEN BRIDGE BUNDLE
 ==============================================================================
 
 This file is the binary-form notice for the compiled artefacts distributed
-in this bundle and staged into ArWen platform wheels: 98 Rust executables and
+in this bundle and staged into ArWen platform wheels: 99 Rust executables and
 libraries, plus the map assets beside it and two embedded fonts.
 
 Those binaries are built from two kinds of source, and both carry third-party
@@ -17542,8 +17542,8 @@ All LICENSE, LICENCE, COPYING, COPYRIGHT and NOTICE files at each
 resolved vendored package root are reproduced, deduplicated by raw SHA-256.
 The TUI itself uses the repository Apache-2.0 licence.
 
-tools/arwen-tui/Cargo.toml sha256 8b07e75109595cd3ae879a898675fd660ec369275fa790c521e51d0c51016bea
-tools/arwen-tui/Cargo.lock sha256 fed695288781b84508f00d52927be8667c6e97b49e73837b97daa4ae68f1a3d6
+tools/arwen-tui/Cargo.toml sha256 4c77df22abb3e5b80fc0a442139a914cf52fd0158384d81163d420aa9a277f38
+tools/arwen-tui/Cargo.lock sha256 b49250896eafd69de2ab45ee6bc5c03e955abb4a5b57967cf9bf7dc3f1d544e3
 x86_64-unknown-linux-gnu: 70 external packages
 x86_64-pc-windows-msvc: 67 external packages
 

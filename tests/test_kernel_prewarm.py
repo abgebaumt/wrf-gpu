@@ -597,7 +597,7 @@ def test_hydro_routing_units_are_in_the_static_plan_unless_hydro_is_off(monkeypa
 
 
 def test_les_nest_column_drops_inflow_perturbation():
-    # WOOF 2026-11-10, run_c8297bf7540c928d: a five-domain 9 km -> 40 m ladder
+    # WOOF 2026-11-10, the recorded run: a five-domain 9 km -> 40 m ladder
     # whose 120 m and 40 m LES nests carry inflow_perturbation failed the
     # whole pre-warm ("inflow_perturbation is a nest-boundary mechanism ...
     # requires nested=true"), so no domain's kernels were warmed.  The column

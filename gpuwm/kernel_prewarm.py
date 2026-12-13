@@ -921,11 +921,34 @@ def main(argv=None) -> int:
         print(f"kernel pre-warm skipped: {gap}; the forecast compiles or loads its kernels when it starts",
               flush=True)
         return 0
+    _report_pack()
     experiment = load_experiment(args.config)
     receipt = warm_static(experiment, say=lambda line: print(line, flush=True),
                           preparation=True, forecast=True, hydro=hydro_wanted())
     print(json.dumps(receipt, sort_keys=True, default=str))
     return 1 if receipt["errors"] else 0
+
+
+def _report_pack() -> None:
+    """Say which prebuilt pack serves this compiler, in the log and the run's timeline, before compiling.
+
+    The pre-warm is the first process of a run that loads the compiler; its status line is where a box's
+    kernel-pack mismatch shows before the first step (gpuwm.kernel_aot.pack_status).
+    """
+    import json
+
+    try:
+        from gpuwm.kernel_aot import pack_status
+        from gpuwm.timeline.ledger import emit
+
+        status = pack_status()
+        print("kernel-prewarm: pack " + json.dumps(status, sort_keys=True), flush=True)
+        if status.get("status") == "mismatched":
+            print(f"kernel-prewarm: {status['reason']}. Next: {status['remedy']}", flush=True)
+        emit("boot.kernel_pack", "mark", attrs={key: status.get(key) for key in (
+            "status", "reason", "remedy", "compiler", "served_by") if key in status})
+    except Exception as error:  # noqa: BLE001 - a report never fails the warm-up
+        print(f"kernel-prewarm: pack status unavailable ({type(error).__name__}: {error})", flush=True)
 
 
 def start_plan(experiment) -> dict | None:

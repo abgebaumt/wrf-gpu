@@ -30,7 +30,7 @@ theta (latent heating) and the active water mass/number moments in place;
 surface precipitation accumulates in persistent ``mp_*`` scratch slots
 (mm, matching WRF's RAINNC/SNOWNC/GRAUPELNC and per-call ``*NCV`` fields).
 
-h_diabatic (audit finding R7): each scheme adapter brackets its column
+h_diabatic: each scheme adapter brackets its column
 kernel with WRF's prep/finish pair.  :func:`save_pre_mp_theta` parks the
 pre-microphysics full theta in ``state.h_diabatic`` (moist_physics_prep_em,
 module_big_step_utilities_em.F:5503/:5523-5526) and
@@ -352,6 +352,15 @@ def _restore_spec_zone_ring(state: DomainState, slices, saved,
             continue
         for slc in slices:
             put(arr, slc, None)
+    # P3 writes these diagnostics afresh on each call. WRF clips the
+    # microphysics tile (solve_em.F:3618-3639), so their specified strip
+    # stays at its allocated zero. No previous value needs a snapshot.
+    for slot in ("p3_vmi", "p3_di", "p3_rhopo",
+                 "p3_vmi2", "p3_di2", "p3_rhopo2"):
+        arr = state.existing_scratch(slot)
+        if arr is not None:
+            for slc in slices:
+                put(arr, slc, None)
     if state.h_diabatic is not None:
         for slc in slices:
             put(state.h_diabatic, slc, None)

@@ -87,8 +87,11 @@ jobs:
       matrix:
         os: [ubuntu-24.04, windows-2025]
         include:
+          # Four on both legs: the hosted runners have 4 vCPU. The ubuntu leg ran two until 3.0.14; with two it was
+          # cancelled at its 300-minute limit at [ 96%] in public ci 48102746724. The memory-heavy files run alone
+          # after the parallel passes (tools/battery/stage1_serial_files.txt), on both legs.
           - os: ubuntu-24.04
-            workers: 2
+            workers: 4
             numpy: "2.4.6"
             platform: linux
           - os: windows-2025
@@ -101,6 +104,9 @@ jobs:
     # 47286369032 was cancelled at [ 94%] (build-native took 25 of its 180 min), as were the two push runs before it
     # and the nightly runs of 3 and 4 Dec 2026 (one at [ 79%] after a 39 min native build);
     # 3.0.11 selects 1,268 files to 3.0.10's 1,260. The bound is 300, under the hosted runner's 360 min job limit.
+    # 3.0.13 (public ci 48102746724) hit it on ubuntu at [ 96%], and windows took 262 min. Since 3.0.14 the long
+    # files run test by test (tools/battery/stage1_by_test_files.txt) and ubuntu runs four workers, which is meant
+    # to bring both legs under 200 min; the bound stays at 300 so a slow runner day is not a red.
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

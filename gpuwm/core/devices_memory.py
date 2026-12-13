@@ -247,10 +247,14 @@ def estimate_devices(exp, *, options=None, max_map_factor=1.0,
                 f"frame {active}; refused to prevent a seam reading a neighbor's "
                 "halo or a boundary frame without a unique interior")
     ids = options.device_ids()
-    cards = {dev: {"card": dev, "ranks": [], "resident_bytes": 0,
-                   "seam_bytes": 0, "template_bytes": 0,
-                   "frame_snapshot_bytes": 0, "context_and_stack_bytes": 0}
-             for dev in ids}
+    # [devices] hosts: each host admits its own ranks on its own cards (the
+    # other hosts admit theirs); without hosts every rank is local.
+    local = set(options.local_ranks())
+    first = ids[min(local)]
+    cards = {ids[rank]: {"card": ids[rank], "ranks": [], "resident_bytes": 0,
+                         "seam_bytes": 0, "template_bytes": 0,
+                         "frame_snapshot_bytes": 0, "context_and_stack_bytes": 0}
+             for rank in sorted(local)}
     lake_counts = (None if lake_mask is None
                    or int(getattr(cfg, "sf_lake_physics", 0) or 0) != 1
                    else rank_lake_column_bounds(specs, lake_mask))
@@ -324,11 +328,12 @@ def estimate_devices(exp, *, options=None, max_map_factor=1.0,
                             mynn_chunk=initial_mynn_chunk,
                             lake_columns=(None if lake_counts is None
                                           else lake_counts[rank]))
-        cards[dev]["ranks"].append(rank)
-        cards[dev]["resident_bytes"] += estimate.peak_envelope_bytes
-        cards[dev]["context_and_stack_bytes"] = max(
-            cards[dev]["context_and_stack_bytes"],
-            estimate.non_pool_device_bytes - estimate.column_workspace_bytes)
+        if rank in local:
+            cards[dev]["ranks"].append(rank)
+            cards[dev]["resident_bytes"] += estimate.peak_envelope_bytes
+            cards[dev]["context_and_stack_bytes"] = max(
+                cards[dev]["context_and_stack_bytes"],
+                estimate.non_pool_device_bytes - estimate.column_workspace_bytes)
         if inventory is None:
             arrays.append(_arrays(run))
         else:
@@ -356,7 +361,8 @@ def estimate_devices(exp, *, options=None, max_map_factor=1.0,
         snapshot = min(snapshot_budget,
                        sum(prod(array.shape) * array.dtype.itemsize
                            for array in arrays[-1].values()))
-        cards[dev]["frame_snapshot_bytes"] += snapshot
+        if rank in local:
+            cards[dev]["frame_snapshot_bytes"] += snapshot
         ranks[-1]["frame_snapshot_bytes"] = snapshot
         ranks[-1]["frame_snapshot_budget_bytes"] = snapshot_budget
     staging = 0
@@ -371,9 +377,12 @@ def estimate_devices(exp, *, options=None, max_map_factor=1.0,
                 f"[devices] cannot price the seam from rank {seam.src_gpu} on "
                 f"card {ids[seam.src_gpu]} to rank {seam.dst_gpu} on "
                 f"card {ids[seam.dst_gpu]}: {error}") from error
-        # A channel owns one source send buffer and one destination receive buffer.
-        cards[ids[seam.src_gpu]]["seam_bytes"] += size
-        cards[ids[seam.dst_gpu]]["seam_bytes"] += size
+        # A channel owns one source send buffer and one destination receive
+        # buffer (on several hosts, each host holds the ends of its ranks).
+        if seam.src_gpu in local:
+            cards[ids[seam.src_gpu]]["seam_bytes"] += size
+        if seam.dst_gpu in local:
+            cards[ids[seam.dst_gpu]]["seam_bytes"] += size
         # Explicit host transport allocates one pinned band per channel.
         # CUDA's staged peer-copy path owns its staging internally; reserve
         # the same full-band upper bound for it, including auto before peer
@@ -381,14 +390,15 @@ def estimate_devices(exp, *, options=None, max_map_factor=1.0,
         # no host staging. Omitting auto hid staged transfers from host RAM
         # admission on cards without peer access.
         if (options.transport in ("host", "staged", "auto")
-                and ids[seam.src_gpu] != ids[seam.dst_gpu]):
+                and ids[seam.src_gpu] != ids[seam.dst_gpu]
+                and seam.src_gpu in local and seam.dst_gpu in local):
             staging += size
     rows = default_slab_rows(cfg.nx, cfg.ny)
     last = cfg.ny % rows or rows
-    template = resident(tile_config(cfg, cfg.nx, last), ids[0], loader=True)
+    template = resident(tile_config(cfg, cfg.nx, last), first, loader=True)
     # The retained template keeps resident arrays, not a second step envelope.
-    cards[ids[0]]["template_bytes"] = template.domains[0].resident_bytes
-    loader_estimate = resident(tile_config(cfg, cfg.nx, rows), ids[0], loader=True)
+    cards[first]["template_bytes"] = template.domains[0].resident_bytes
+    loader_estimate = resident(tile_config(cfg, cfg.nx, rows), first, loader=True)
     loader = loader_estimate.peak_envelope_bytes
     for row in cards.values():
         # WHAT THE CARD NEEDS, kept apart from what it is given (open-defects
@@ -403,7 +413,7 @@ def estimate_devices(exp, *, options=None, max_map_factor=1.0,
         row["required_resident_bytes"] = row["resident_bytes"]
         required = sum(row[key] for key in
                        ("resident_bytes", "seam_bytes", "template_bytes"))
-        row["required_bytes"] = (max(required, loader) if row["card"] == ids[0]
+        row["required_bytes"] = (max(required, loader) if row["card"] == first
                                  else required)
         budget = None if budgets is None else budgets.get(row["card"])
         if budget is not None and len(mynn_candidates) > 1:
@@ -422,7 +432,7 @@ def estimate_devices(exp, *, options=None, max_map_factor=1.0,
                 candidate_resident = sum(proposed.values())
                 candidate_required = required - row["resident_bytes"] + candidate_resident
                 if max(candidate_required,
-                       loader if row["card"] == ids[0] else 0) > int(budget):
+                       loader if row["card"] == first else 0) > int(budget):
                     continue
                 row["resident_bytes"] = candidate_resident
                 required = candidate_required
@@ -448,7 +458,7 @@ def estimate_devices(exp, *, options=None, max_map_factor=1.0,
         row["total_bytes"] = sum(row[key] for key in
                                  ("resident_bytes", "seam_bytes", "template_bytes",
                                   "frame_snapshot_bytes"))
-        if row["card"] == ids[0]:
+        if row["card"] == first:
             row["loader_peak_bytes"] = loader
             row["total_bytes"] = max(row["total_bytes"], loader)
             # Either loader or ranks may bind. Both phases include this
@@ -671,6 +681,13 @@ def devices_gate(estimate, *, budgets=None, host_budget=None):
         over = budget is not None and row["total_bytes"] > budget
         refused |= over
         verdict = "UNMEASURED" if budget is None else "REFUSED" if over else "ADMITTED"
+        # Machine-readable admission per card for `gpuwm check --json`: the
+        # budget the card was admitted against and the verdict, beside the
+        # per-grid prices already in row["grids"] (a tree) and the card's
+        # total_bytes.  A planner that places grids on cards (the WOOF site's
+        # area runs) reads these instead of parsing the verdict text.
+        row["budget_bytes"] = None if budget is None else int(budget)
+        row["admission"] = verdict
         subtotal = sum(row[key] for key in ("resident_bytes", "seam_bytes",
                                            "template_bytes", "frame_snapshot_bytes"))
         loader_binds = row.get("loader_peak_bytes", 0) > subtotal

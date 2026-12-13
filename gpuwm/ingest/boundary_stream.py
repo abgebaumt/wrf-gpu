@@ -2541,7 +2541,9 @@ class PreparedTreeWriter:
         intervals are still added, written and released here in index order.
         Each time's build is the same call on the same inputs, so the
         written bytes are those of the serial loop; at most ``workers`` + 1
-        times are held.  Named breakage: a GEFS member preparation on a
+        times are held.  Time 1 is built alone and interval 0 written before
+        the others start, so a chained forecast's first step waits for one
+        time's build, not for a share of all of them.  Named breakage: a GEFS member preparation on a
         rented RTX PRO 6000 spent 42 s of its 70 s here on one core, nine
         independent forcing times in a row, with the card at 39 % and 17 of
         30 cores idle (KCCX 2026-10-16).
@@ -2590,22 +2592,39 @@ class PreparedTreeWriter:
         following = 1
         with ThreadPoolExecutor(max_workers=workers,
                                 thread_name_prefix="forcing-time") as pool:
-            def submit_next():
+            def submit_next(*, beside_others=True):
                 nonlocal following
                 if following < count:
                     # A fresh copy per task: the preparation's math scope,
                     # setup owners and posted context are context variables.
                     context = contextvars.copy_context()
-                    context.run(_CONCURRENT_FORCING_BUILD.set, True)
+                    context.run(_CONCURRENT_FORCING_BUILD.set, beside_others)
                     pending[following] = pool.submit(context.run, timed, following)
                     following += 1
 
-            try:
+            def fill():
                 while len(pending) < workers and following < count:
                     submit_next()
+
+            try:
+                # Interval 0 first: time 1 is built ALONE, with the whole
+                # card and host, and interval 0 is written before any later
+                # time starts; only then do the other times fan out.  A
+                # chained forecast waits on interval 0 and on nothing after
+                # it until its first seam, so this is the one time its start
+                # depends on.  Named breakage: built 16-wide beside the other
+                # fifteen, forcing time 1 of a 518 x 380 x 49 area at 3 km
+                # took 87.9 s against 13.9 s for time 0 alone, and the
+                # forecast's first step waited 80.8 s for interval 0
+                # (storm-scale member a8ifs, 2026-12-10, waits.jsonl and
+                # preparation-runtime.json; 195.8 s on m2).  The bytes are
+                # unchanged: the same builds, added and written in index
+                # order.
+                submit_next(beside_others=False)
                 for index in range(1, count):
                     (met, initialized), seconds = pending.pop(index).result()
-                    submit_next()
+                    if index > 1:
+                        fill()
                     forcing.add_state(initialized.state, index=index)
                     del met, initialized
                     if release is not None:
@@ -2617,6 +2636,8 @@ class PreparedTreeWriter:
                     forcing.release(index - 1)
                     prep_progress("root_boundaries", label="Boundary times",
                                   done=index, count=count - 1)
+                    if index == 1:
+                        fill()
             except BaseException:
                 for future in pending.values():
                     future.cancel()

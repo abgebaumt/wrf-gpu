@@ -3882,7 +3882,7 @@ fn run(mut args: Args) -> Result<(), String> {
 
     // Each frame owns its fields and matching cache. Workers share only the
     // immutable import and product plan; PNG bytes do not depend on scheduling.
-    let pool = rayon::ThreadPoolBuilder::new()
+    let pool = rustwx_render::threads::pool_builder()
         .num_threads(rayon::current_num_threads().min(8))
         .build().map_err(|error| format!("comparison workers: {error}"))?;
     let counts: Result<Vec<(usize, usize, usize)>, String> = pool.install(||

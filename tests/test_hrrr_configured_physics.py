@@ -788,3 +788,24 @@ def test_the_root_preparation_keeps_a_written_generation_and_the_generic_default
         namelist_input=namelist, start_time=exp.start_time, run_seconds=exp.run_seconds,
         experiment_config=config, wps_namelist=wps)
     assert asdict(actual.root.run) == asdict(exp.root.run)
+
+
+@pytest.mark.parametrize("domains,kept", [([2], None), ([1, 2], [1]), (None, None)])
+def test_root_preparation_projects_split_domains(tmp_path, domains, kept):
+    raw, target = _grell_tree_tables(root_cu=0, child_cu=0)
+    devices = {"count": 2, "ids": [0, 0]}
+    if domains is not None:
+        devices["domains"] = domains
+    raw["devices"] = devices
+    tree = build_experiment(copy.deepcopy(raw), source="split tree")
+    config = tmp_path / "experiment.toml"
+    config.write_text(render_experiment_document(raw), encoding="utf-8")
+    actual, tables = resolve_root_experiment(
+        target=target, vertical=tree.vertical, namelist_input=tmp_path / "namelist.input",
+        start_time=tree.start_time, run_seconds=tree.run_seconds, experiment_config=config)
+    if domains == [2]:
+        assert "devices" not in tables
+        assert not actual.devices.enabled
+    else:
+        assert tables["devices"] == (dict(devices, domains=kept) if kept else devices)
+        assert actual.devices.enabled

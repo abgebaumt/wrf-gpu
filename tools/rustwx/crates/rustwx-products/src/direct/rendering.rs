@@ -57,7 +57,11 @@ pub(crate) fn direct_recipe_render_controls(
     } else if matches!(recipe.style, RenderStyle::WeatherHail) {
         // Every hail step labelled: the inch steps (25.4, 38.1, 50.8, 76.2 ...) must be read off the bar.
         (Some(LegendMode::Thresholds), None)
-    } else if matches!(recipe.style, RenderStyle::AirQualityPm25 | RenderStyle::AirQualityOzone | RenderStyle::WeatherSnowfall | RenderStyle::WeatherSnowDepthChange) || filled_selector.field == CanonicalField::SnowfallLiquidEquivalent {
+    } else if matches!(recipe.style, RenderStyle::AirQualityPm25 | RenderStyle::AirQualityOzone | RenderStyle::WeatherSnowfall | RenderStyle::WeatherIceLiquid | RenderStyle::WeatherSnowDepthChange)
+        || matches!(filled_selector.field, CanonicalField::SnowfallLiquidEquivalent | CanonicalField::SnowLiquidAccumulation | CanonicalField::RainAccumulation)
+    {
+        // Amounts read by class: each class one flat colour, the bar labelled at the class breaks (a blended fill
+        // under a linear bar read one class high against its flat swatches).
         (Some(LegendMode::Thresholds), None)
     } else if matches!(recipe.style, RenderStyle::WeatherHaines) {
         (Some(LegendMode::Categories), None)
@@ -105,9 +109,12 @@ pub(crate) fn empty_note_for_recipe(recipe: &PlotRecipe, selector: FieldSelector
         CanonicalField::HainesHigh => {
             return Some("Haines high undefined: 700 hPa is below ground here".into());
         }
-        CanonicalField::SnowfallLiquidEquivalent => {
+        CanonicalField::SnowfallLiquidEquivalent | CanonicalField::SnowLiquidAccumulation => {
             return Some("No snowfall accumulated in this window".into());
         }
+        CanonicalField::IcePelletsAccumulation => return Some("No sleet since the start".into()),
+        CanonicalField::FreezingRainAccumulation => return Some("No freezing rain since the start".into()),
+        CanonicalField::RainAccumulation => return Some("No rain (above freezing) since the start".into()),
         _ => {}
     }
     match recipe.style {
@@ -701,7 +708,10 @@ pub(crate) fn direct_fill_unit_conversion(
         } else {
             (UnitConvert::None, Some("mm"))
         }
-    } else if matches!(selector.field, CanonicalField::ModelSnowfall | CanonicalField::Snowfall10to1 | CanonicalField::SnowfallKuchera | CanonicalField::SnowfallLiquidEquivalent | CanonicalField::SnowDepth | CanonicalField::SnowDepthChange) {
+    } else if matches!(selector.field, CanonicalField::ModelSnowfall | CanonicalField::Snowfall10to1 | CanonicalField::SnowfallKuchera | CanonicalField::SnowfallLiquidEquivalent | CanonicalField::SnowfallNbmRatio | CanonicalField::SnowDepth | CanonicalField::SnowDepthChange) {
+        (UnitConvert::MmToInches, Some("in"))
+    } else if winter_single_mm(selector.field) {
+        // Stored in mm (of snow for the 24 h snowfalls, of liquid for the amounts by type), drawn in inches (/25.4).
         (UnitConvert::MmToInches, Some("in"))
     } else if matches!(recipe.style, RenderStyle::WeatherHail) {
         // Hail size in mm on the scale's inch steps (25.4, 38.1, 50.8, 76.2, 101.6 mm = 1, 1.5, 2, 3, 4 in), every
@@ -711,6 +721,50 @@ pub(crate) fn direct_fill_unit_conversion(
     } else {
         (UnitConvert::None, None)
     }
+}
+
+/// How a single run's amount recipe (a snowfall, a snow depth, a liquid amount by type) is drawn: its colour classes,
+/// its legend (flat classes, the bar labelled at the class breaks) and its display conversion and units.  The single
+/// run's direct lane draws the recipe with exactly these (scale_for_filled_selector_in, direct_recipe_render_controls,
+/// direct_fill_unit_conversion); the ensemble's maps of the same quantity (rw-wrfbatch ensemble_products, rw_ensbatch)
+/// take them from here, so a member's map and the single run's map share one colour table, one fill and one bar.
+///
+/// WHAT BREAKAGE THIS PREVENTS (amount check, 23 Nov 2026): the ensemble snowfall maps took the snowfall levels
+/// through a stepped legend, which densifies the classes and samples the rain palette by value: a cell part way through
+/// a class was painted toward the next class's colour, under a bar ticked linearly 0, 5, 10 ... 60, and 89 % of the
+/// cells whose 2-member mean 10:1 was 8-10 in were painted in the 10-12 in class.
+#[derive(Debug, Clone)]
+pub struct AmountPresentation {
+    pub scale: ColorScale,
+    pub legend: rustwx_render::LegendControls,
+    pub convert: crate::viewer::UnitConvert,
+    pub display_units: String,
+}
+
+/// [`AmountPresentation`] of the amount recipe `slug`; None for a slug that is not an amount drawn by class.
+pub fn amount_presentation(slug: &str) -> Option<AmountPresentation> {
+    let recipe = rustwx_models::plot_recipe(slug)?;
+    let selector = recipe.filled.selector?;
+    let (mode, _) = direct_recipe_render_controls(recipe, selector);
+    if mode != Some(LegendMode::Thresholds) {
+        return None;
+    }
+    let (convert, units) = direct_fill_unit_conversion(recipe, selector);
+    Some(AmountPresentation {
+        scale: scale_for_filled_selector_in(recipe, selector, &[], Hemisphere::Northern),
+        legend: rustwx_render::LegendControls { density: LevelDensity::default(), mode: LegendMode::Thresholds },
+        convert,
+        display_units: units.unwrap_or("").to_string(),
+    })
+}
+
+/// The single run's winter fields stored in mm and drawn in inches: the 24 h snowfalls and the liquid since the start
+/// by precipitation type.
+pub fn winter_single_mm(field: CanonicalField) -> bool {
+    matches!(field, CanonicalField::Snowfall10to1Day | CanonicalField::SnowfallKucheraDay
+        | CanonicalField::ModelSnowfallDay | CanonicalField::SnowfallNbmRatioDay
+        | CanonicalField::SnowLiquidAccumulation | CanonicalField::IcePelletsAccumulation
+        | CanonicalField::FreezingRainAccumulation | CanonicalField::RainAccumulation)
 }
 
 pub(super) fn convert_filled_field(

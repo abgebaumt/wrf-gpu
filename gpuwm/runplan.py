@@ -887,7 +887,7 @@ def build_plan(raw: Mapping[str, Any], *, source: str,
     _reject_unknown(options, known_options, "run plan 'run_options'")
     resolved_options: dict[str, Any] = {}
     for key in sorted(known_options):
-        if key == "devices" and key not in options:
+        if key in ("devices", "edge_hold") and key not in options:
             continue
         if key in options:
             resolved_options[key] = _run_option(key, options[key], base)
@@ -897,6 +897,9 @@ def build_plan(raw: Mapping[str, Any], *, source: str,
             "scope": "run_options", "key": key,
             "value": _RUN_OPTION_DEFAULTS[key], "basis": "schema_default"})
 
+    if "edge_hold" in options and not resolved_options.get("prepared_root"):
+        raise PlanError("run_options.edge_hold needs a prepared_root. "
+                        "For a new preparation set lbc_hydrometeor_envelope_km in [shared].")
     if (config_intent or {}).get("physics_choices") and resolved_options.get("physics_profile"):
         # The preparer holds a config to a named suite switch for switch,
         # and the choices are written over that suite, so the run would be
@@ -1337,6 +1340,10 @@ def _run_option(key: str, value: object, base: Path) -> Any:
         raise PlanError(
             f"{label} must be a nonnegative GPU index or full GPU UUID, "
             f"got {selector!r}")
+    if key == "edge_hold":
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise PlanError(f"{label} must be finite and nonnegative")
+        return float(value)
     if key == "forecast_tiles":
         if value is not None and value not in ("off", "auto", "on"):
             raise PlanError(f"{label} must be 'off', 'auto' or 'on'")
@@ -2755,7 +2762,7 @@ class RunObserver:
         if hook is not None:
             hook(reason)
         if columns is not None:
-            self.arm_columns(columns.out, frames=columns.frames)
+            self.arm_columns(columns.out, frames=columns.frames, restart=columns.restart)
         if self._grib2_export is not None:
             self.stop_grib2(halt=True)
             self._grib2_export = None
@@ -2916,7 +2923,7 @@ class RunObserver:
             out, report=self._grib2_progress, warn=self.warn)
         self._grib2_progress({"event": "armed", "out": str(out), "attempt": self._grib2_attempt})
 
-    def arm_columns(self, out, *, experiment=None, frames=None) -> None:
+    def arm_columns(self, out, *, experiment=None, frames=None, restart=None) -> None:
         """Write the run's any-point column store (rw-store v2) for every output hour as frames land.
 
         ``experiment`` (or ``frames`` itself) names which frames carry the 3-D state
@@ -2929,6 +2936,7 @@ class RunObserver:
                 frames = StateFrames.for_experiment(experiment)
             self._columns = LiveColumns(Path(out), report=self._columns_progress, warn=self.warn,
                                         frames=frames)
+            self._columns.restart = restart
         except Exception as error:  # noqa: BLE001 - a store that cannot start never stops the run
             self.warn("columns_not_armed", f"no column store for this run: {type(error).__name__}: {error}")
 
@@ -5145,26 +5153,29 @@ def _prepared_launch_tiles(plan: RunPlan, exp, bundle: Mapping[str, Any]):
     its [tiles] lives in its experiment table.
     """
 
-    from gpuwm.core.streaming import StreamingOptions
+    from gpuwm.core.streaming import StreamingOptions, with_vram_budget
 
     mode = plan.run_options.get("forecast_tiles")
-    if mode is not None:
-        return StreamingOptions.from_mapping({"mode": mode}, source="gpuwm go --tiles")
-    if bundle.get("layout") != "single":
-        return None
+    override = (None if mode is None else StreamingOptions.from_mapping(
+        {"mode": mode}, source="gpuwm go --tiles"))
+    if bundle.get("layout") != "single" or mode == "off":
+        return override
     declared = getattr(exp, "tiles", None)
     if declared is not None and declared.enabled:
-        return declared
+        return (declared if override is None else
+                with_vram_budget(override, declared.vram_budget_bytes))
     from gpuwm.go_cli import LAUNCH_TILES_NAME
 
     recorded = Path(bundle["document"]).parent / LAUNCH_TILES_NAME
     if not recorded.is_file():
-        return None
+        return override
     try:
         document = json.loads(recorded.read_text(encoding="utf-8"))
         options = StreamingOptions.from_mapping(document["tiles"], source=str(recorded))
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise PlanError(f"{recorded} is not a launch [tiles] record: {error}") from error
+    if override is not None:
+        return with_vram_budget(override, options.vram_budget_bytes)
     print(f"go: [tiles] mode = '{options.mode}' from {recorded} (the "
           "--prepare-only launch's config); --tiles overrides it")
     return options if options.enabled else None
@@ -5191,6 +5202,7 @@ def _existing_prepared_forecast(plan: RunPlan, *, config_path: Path,
         **({"devices": plan.run_options["devices"]}
            if plan.run_options.get("devices") is not None else {}),
         health_debug=bool(plan.run_options.get("health_debug")),
+        **({"edge_hold": plan.run_options["edge_hold"]} if "edge_hold" in plan.run_options else {}),
         tiles=tiles)
     observer.arm_first_products(_chain_render_plan(
         plan, forecast_dir=forecast_dir, run_dir=run_dir))
@@ -5288,7 +5300,7 @@ def _hrrr_chain(plan: RunPlan, *, config_path: Path, exp,
     if disagreeing:
         # A set written before the configuration last changed: the root
         # preparation reads the configuration, so the hierarchy would have
-        # refused this set after the fetch (WOOF canary run_0771cd8814b6e7f8,
+        # refused this set after the fetch (WOOF a trial run,
         # "[shared] gsd_diagnostics = 1" added after `gpuwm domain`).
         observer.warn(
             "route_inputs_rendered",
@@ -6442,28 +6454,29 @@ def _staged_beside_refusal(hints: Mapping[str, Any], exp, *,
       every input file before its decode
       (:func:`gpuwm.source_cli.as_posted_refusal`);
     * an ensemble member: its member is verified over every input file
-      before the preparation (:func:`gpuwm.forcing_member.verify_handoff`);
-    * a separate initial analysis (``--initial-inputs`` or the recipe's
-      ``[fetch] initial_source``): the mapped preparation checks it against
-      the complete forcing window before the start (``mapped_direct``).
+      before the preparation (:func:`gpuwm.forcing_member.verify_handoff`).
+
+    A separate initial analysis (``--initial-inputs`` or the recipe's
+    ``[fetch] initial_source``) is not a reason: it is fetched beside the
+    window and joined before the preparation, which starts on it and the
+    window's start needs.
     """
 
     if hints.get("as_posted") is False:
         return "the run asked for the whole cycle"
-    if separate_initial:
-        # Named breakage (2.9.4, HRRR recipe from NOAA's HRRR f00 + RAP
-        # boundaries): the default as-posted fetch either dropped the
-        # separate analysis (the run started from RAP's 13 km state: 2.4x
-        # the cloud water, f01 surface shortwave -23 W/m2 against NOAA) or,
-        # once the analysis reached the preparation, was refused there.
-        return ("its separate initial analysis is checked against the "
-                "complete forcing window before the start")
+    # A separate initial analysis prepares beside the as-posted fetch too
+    # (``separate_initial`` no longer keeps the window whole): the chain
+    # passes it with ``--as-posted`` (the 2.9.4 drop is fixed) and the
+    # single-domain preparation starts on the analysis and the window's
+    # start needs.  The breakage the retired guard caused (a storm-scale
+    # ensemble, 10 Dec 2026): every HRRR-inside start under GFS or ECMWF edges
+    # decoded only after the window's last lead was down.
     from gpuwm.source_cli import as_posted_refusal
 
     refusal = as_posted_refusal(str(hints.get("source")))
     if refusal is not None:
         return refusal
-    # Retired guard (2026-10-29, WOOF canary run_9498bc66b5fdd08c): a
+    # Retired guard (2026-10-29, WOOF a trial run): a
     # domain tree used to fetch its whole window first here, written
     # 2026-09-30 when mapped_direct refused an as-posted tree.  That refusal
     # was retired on 2026-10-02 (d7ab2f3d7f: the tree's head binds the input
@@ -6516,6 +6529,47 @@ class _FetchBesideEvents:
         if event == "warning" and fields.get("code") == "preparation_progress":
             return None
         return self._events.emit(event, **fields)
+
+
+class _InitialFetch:
+    """A separate start's analysis fetch, on its own thread beside the boundary fetch.
+
+    It runs ``gpuwm fetch``'s own handler exactly as the serial stage did
+    (:func:`_run_fetch`, no sink of its own: the boundary fetch's sink is
+    ambient and carries its transfers to the run's stream) and then writes
+    the initial-inputs declaration.  :meth:`result` joins it and re-raises
+    its failure on the caller's thread."""
+
+    def __init__(self, arguments, run_dir, *, source, folder, destination, blend=None):
+        self._outcome = None
+        self._error = None
+        self.seconds = None
+        self._thread = threading.Thread(
+            target=self._run, args=(arguments, run_dir, source, folder, destination, blend),
+            name="initial-analysis-fetch", daemon=True)
+        self._thread.start()
+
+    def _run(self, arguments, run_dir, source, folder, destination, blend):
+        from gpuwm.initial_source import initial_inputs_from_fetch
+        started = time.perf_counter()
+        try:
+            report = _run_fetch(arguments, run_dir, events=None)
+            inputs = initial_inputs_from_fetch(source, folder, destination, blend=blend)
+            self._outcome = (report, inputs)
+        except BaseException as error:  # re-raised by result() on the chain's thread
+            self._error = error
+        finally:
+            self.seconds = round(time.perf_counter() - started, 3)
+
+    def result(self):
+        self._thread.join()
+        if self._error is not None:
+            raise self._error
+        return self._outcome
+
+    def wait(self) -> None:
+        """Until the analysis is down (or its fetch has failed: :meth:`result` says so)."""
+        self._thread.join()
 
 
 class _PostedFetch:
@@ -6903,23 +6957,57 @@ def _staged_chain(plan: RunPlan, *, config_path: Path, exp,
 
     # The analysis uses the same acquisition and handoff as every mapped
     # source. An explicit inventory wins over the recipe's automatic fetch.
-    from gpuwm.initial_source import initial_fetch_request, initial_inputs_from_fetch
+    from gpuwm.initial_source import (initial_blend_name, initial_fetch_request,
+                                      initial_inputs_from_fetch, initial_state_profile,
+                                      own_start_request)
     initial_inputs = plan.run_options.get("initial_inputs")
+    if initial_inputs is None and (raw.get("fetch") or {}).get("initial_inputs"):
+        # EXPERIMENTAL (roster analysis start): a local analysis inventory, relative to the config.
+        initial_inputs = str((Path(config_path).resolve().parent / str(raw["fetch"]["initial_inputs"])).resolve())
     initial_hints = initial_fetch_request(raw.get("fetch", {}))
+    if (initial_hints is None and initial_inputs is None
+            and not (raw.get("fetch") or {}).get("initial_source")):
+        # A plain RRFS run: its start is its own first lead read with the
+        # state profile (the five condensates); its boundary rows keep water
+        # vapour only, as in 3.0.14.
+        initial_hints = own_start_request(hints)
+    blend = initial_blend_name(raw.get("fetch", {}))
+    if (raw.get("fetch") or {}).get("initial_source") and initial_inputs is None:
+        # A separate start this domain cannot take is refused before anything
+        # is downloaded, on the grid the preparation itself builds: a blend
+        # that adds nothing (gpuwm.initial_blend.refusal), or a plain source
+        # whose grid does not hold the domain.
+        from gpuwm.initial_blend import BlendRefusal, check_initial_source_domain
+        from gpuwm.native_wrf_contract import validate_native_lambert_contract
+        try:
+            check_initial_source_domain(raw["fetch"]["initial_source"], validate_native_lambert_contract(
+                exp, namelist, source_name="mapped source"),
+                spec_bdy_width=int(exp.root.run.spec_bdy_width))
+        except BlendRefusal as refusal:
+            raise PlanError(str(refusal)) from None
+    #: The analysis' fetch, running beside the boundary fetch (_InitialFetch).
+    initial_fetch = None
     if initial_inputs is None and initial_hints is not None and not defer_initial:
         initial_hints = _pinned_fetch_hints(plan, initial_hints, pin_cycle=False)
         # An analysis is one complete object set, never a streaming window.
         initial_hints["as_posted"] = False
         initial_hints.pop("late_after_minutes", None)
+        # The start takes its state profile's records (RRFS: the five
+        # condensates and 2 m RH); the boundary fetch keeps the route's own.
+        state_profile = initial_state_profile(initial_hints["source"])
+        if state_profile:
+            initial_hints["record_profile"] = state_profile
         initial_dir = managed_download_dir(run_dir, initial_hints)
-        observer.enter_stage("fetch", phase="initial-fetch")
-        initial_report = _run_fetch(
+        # BESIDE the boundary fetch, not before it: the two are independent
+        # object sets.  Breakage it closes: an HRRR start under GFS edges
+        # fetched HRRR's analysis (24 s on a home link) and only then began
+        # the GFS window.  Its transfer events reach the run's stream through
+        # the boundary fetch's own sink; it is joined before preparation, and
+        # its failure is the run's failure.
+        initial_fetch = _InitialFetch(
             _fetch_arguments_from_hints(initial_hints, out=initial_dir), run_dir,
-            events=getattr(observer, "events", None))
-        initial_inputs = initial_inputs_from_fetch(
-            initial_hints["source"], initial_dir,
-            run_dir / "chain" / "initial-inputs.json")
-        observer.finish_stage(fetch=initial_report, initial_inputs=str(initial_inputs))
+            source=initial_hints["source"], folder=initial_dir,
+            destination=run_dir / "chain" / "initial-inputs.json", blend=blend)
 
     # -- fetch ---------------------------------------------------------
     observer.enter_stage("fetch", phase="fetch")
@@ -6977,14 +7065,24 @@ def _staged_chain(plan: RunPlan, *, config_path: Path, exp,
         data_dir = io_path(data_dir)
         fetch_arguments = _fetch_arguments_from_hints(hints, out=data_dir)
         if _staged_beside_refusal(hints, exp,
-                                  separate_initial=initial_inputs is not None) is None:
+                                  separate_initial=(initial_inputs is not None
+                                                    or initial_fetch is not None)) is None:
             # AS POSTED (DESIGN A136 2.5): the fetch runs beside the
             # preparation, which starts on the window's start needs and
             # waits for each later lead's marker; its seal writes the input
             # manifest, and the forecast starts at its head.
-            beside = _PostedFetch(fetch_arguments, run_dir,
-                                  data_dir=data_dir, hints=hints,
-                                  observer=observer)
+            # The separate start's analysis is a start need too: the window's
+            # later leads move once it is down, not beside it (they share the
+            # link, and the preparation waits for the analysis).
+            later = (None if initial_fetch is None else
+                     fetch_routes.LATER_LEADS_AFTER.set(initial_fetch.wait))
+            try:
+                beside = _PostedFetch(fetch_arguments, run_dir,
+                                      data_dir=data_dir, hints=hints,
+                                      observer=observer)
+            finally:
+                if later is not None:
+                    fetch_routes.LATER_LEADS_AFTER.reset(later)
             events = getattr(observer, "events", None)
             if events is not None:
                 from gpuwm.chain_events import HostedPostingRelay
@@ -7082,7 +7180,16 @@ def _staged_chain(plan: RunPlan, *, config_path: Path, exp,
         # selected tree the preparer will consume, never to the prior upstream list.
         bound_handoff = dict(handoff, argv=arguments)
         member_receipt = verify_handoff(hints, bound_handoff, out=data_dir)
-        observer.finish_stage(fetch=fetch_report, member_verification=member_receipt)
+        initial_receipt = {}
+        if initial_fetch is not None:
+            # The analysis fetched beside the window: joined here, before
+            # preparation reads it, and reported with this stage.
+            initial_report, initial_inputs = initial_fetch.result()
+            initial_receipt = {"initial_fetch": initial_report,
+                               "initial_inputs": str(initial_inputs),
+                               "initial_fetch_seconds": initial_fetch.seconds}
+        observer.finish_stage(fetch=fetch_report, member_verification=member_receipt,
+                              **initial_receipt)
 
         # -- prepare -------------------------------------------------------
         observer.enter_stage("prepare", phase="prepare")
@@ -7104,6 +7211,11 @@ def _staged_chain(plan: RunPlan, *, config_path: Path, exp,
                       for token in ("--supplement", binding)]
         if initial_inputs is not None:
             arguments += ["--initial-inputs", str(initial_inputs)]
+        member_anomaly = (raw.get("fetch") or {}).get("anomaly")
+        if member_anomaly:
+            # Relative to the config, as every [fetch] path is.
+            arguments += ["--member-anomaly", str((Path(config_path).resolve().parent
+                                                  / str(member_anomaly)).resolve())]
         arguments += plan.run_options.get("storm_merge_arguments", [])
         arguments += plan.run_options.get("vortex_arguments", [])
         arguments += [
@@ -7375,8 +7487,13 @@ def _chain_summary(chain: Path, *,
     capsule_path = forecast / "certification-capsule.json"
     capsule = _read_json_object(capsule_path)
     # Readiness JSON receipts repeat the history basename under ready/.
-    wrfouts = sorted(path for path in forecast.glob("**/wrfout_*")
-                     if path.is_file() and path.suffix != ".json")
+    # A resumed run writes the frames after its checkpoint again in its
+    # own segment folder; each valid time counts once.
+    from gpuwm.stage_reuse import drop_superseded_frames
+
+    wrfouts = drop_superseded_frames(forecast, sorted(
+        path for path in forecast.glob("**/wrfout_*")
+        if path.is_file() and path.suffix != ".json"))
 
     frames = capsule.get("output", {}).get("frames")
     restart_contract = report.get("restart_contract") or {}
@@ -7687,7 +7804,7 @@ ROUTES: dict[str, Route] = {
                 "manifest, preparation, forecast and render, in the "
                 "documented order (what `gpuwm go CONFIG` executes) -- "
                 "for sources the config-driven route cannot decode",
-        run_options=frozenset({*_RUN_OPTION_DEFAULTS, "data_dir",
+        run_options=frozenset({*_RUN_OPTION_DEFAULTS, "data_dir", "edge_hold",
                                "geog_root", "physics_profile",
                                "render_products"}),
         needs_case_data=False,
@@ -8255,7 +8372,7 @@ def execute_plan(plan: RunPlan, *, events: EventStream) -> int:
             observer.arm_grib2(run_dir / "grib2")
         from gpuwm.live_columns import columns_enabled
         if columns_enabled(plan.run_options):
-            observer.arm_columns(run_dir / "columns", experiment=exp)
+            observer.arm_columns(run_dir / "columns", experiment=exp, restart=plan.run_options.get("restart"))
         heartbeat.starting()
 
         if fetch_arguments is not None:
@@ -8319,7 +8436,12 @@ def execute_plan(plan: RunPlan, *, events: EventStream) -> int:
             override=plan.run_options.get("ensemble"))
         with _kernel_compile_relay(observer), verification_scope(
                 plan.run_options.get("verify_visuals", True)), production_run_scope(
-                ensemble_request, output_directory=run_dir):
+                ensemble_request, output_directory=run_dir,
+                # The plan's render_products `none` draws no ensemble map either (production.ensemble_maps_off).
+                # THE BREAKAGE THIS PREVENTS (12 Dec 2026): the experiment route opens no session of its own, so a
+                # `gpuwm run-plan` with run_options {ensemble, render_products: "none"} still had the in-forecast
+                # collector draw its ensemble maps every hour. The prepared route reached it only through go.
+                render_products=plan.run_options.get("render_products")):
             summary = ROUTES[plan.route].execute(
                 plan, exp=exp, data=data, config_path=config_path,
                 observer=observer)
@@ -9311,10 +9433,13 @@ def _execution_estimate(phases, exp, machine) -> dict[str, Any]:
     }
 
 
-def _ring_plan(exp, species, interval_seconds):
+def _ring_plan(exp, species, interval_seconds, edge_hold=None):
     from gpuwm.ingest.lateral_bc import hydrometeor_ring_plan
 
-    return hydrometeor_ring_plan(exp.domains[0].run, species, interval_seconds)
+    cfg = exp.domains[0].run
+    if edge_hold is not None:
+        cfg = dataclasses.replace(cfg, lbc_hydrometeor_envelope_km=edge_hold)
+    return hydrometeor_ring_plan(cfg, species, interval_seconds)
 
 
 def estimate_plan(plan: RunPlan) -> dict[str, Any]:
@@ -9487,7 +9612,7 @@ def estimate_plan(plan: RunPlan) -> dict[str, Any]:
         "lateral_boundary_hydrometeors": _ring_plan(
             exp, source_boundary_species(boundary_source),
             forcing_interval if forcing_interval is not None
-            else DEFAULT_FORCING_INTERVAL_SECONDS),
+            else DEFAULT_FORCING_INTERVAL_SECONDS, plan.run_options.get("edge_hold")),
         # THE WHOLE DISK, the download and the preparation included: the
         # projection run-plan refuses on before its download.  This used to
         # be null beside a download that was "no [fetch] in this plan"

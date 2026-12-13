@@ -610,11 +610,14 @@ def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
                                  'bottom_top': root_cfg.nz, 'bottom_top_stag': root_cfg.nz + 1,
                                  'soil_layers_stag': soil_layer_count(root_cfg)},
             **({} if soil_source is None else {'soil_source': soil_source}))
+    derived_numbers = set()
     boundaries = read_wrfbdy(run.wrfbdy_path, run_seconds=exp.run_seconds,
                             restored=bundles[0].restored,
+                            derived_numbers=derived_numbers,
                             forcing_interval_seconds=run.coverage.forcing_interval_seconds,
                             spec_bdy_width=exp.root.run.spec_bdy_width,
-                            cfg=exp.root.run, pair_restored=pair_restored)
+                            cfg=exp.root.run, pair_restored=pair_restored,
+                            use_linear_export=getattr(run, "edge_hold", None) is not None)
     from gpuwm.ingest.wrfinput_radar import prepare as prepare_radar_tendency
     radar_tendencies = prepare_radar_tendency(run, exp)
     for name, path in paths.items():
@@ -669,6 +672,15 @@ def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
                   if radar_tendencies else {}),
                'namelist_translation':asdict(run.substitution_report),
                'namelist_translation_text':run.substitution_report.format()}
+    if getattr(run, "edge_hold", None) is not None:
+        from gpuwm.ingest.lateral_bc import _HYDROMETEOR_RING_FIELDS
+        fields = sorted(_HYDROMETEOR_RING_FIELDS.intersection(boundaries.intervals[0].fields))
+        receipt["edge_hold"] = {"envelope_km": run.edge_hold, "fields": fields}
+        status = " ".join(fields) if fields else "inactive, no linear condensate supplied"
+        if derived_numbers:
+            receipt["edge_hold"]["experimental_morrison_numbers"] = sorted(derived_numbers)
+            status += ", experimental Morrison number closure for " + " ".join(sorted(derived_numbers))
+        print(f"WRF edge hold {run.edge_hold:g} km, {status}", flush=True)
     if warm:
         clock = run.restart_clock
         receipt['initial_temperature'] = (
@@ -699,7 +711,9 @@ def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
                          tuple((t-exp.start_time).total_seconds()/3600 for t in (*run.coverage.times, run.coverage.end)),
                          int(run.coverage.forcing_interval_seconds),
                          MappingProxyType({'handoff': 'WRF restart' if warm else 'WRF real.exe',
-                                           'forcing_origin':'not declared by input files'}),
+                                           'forcing_origin':'not declared by input files',
+                                           **({'edge_hold': receipt['edge_hold']}
+                                              if 'edge_hold' in receipt else {})}),
                          resolve_execution_plan(exp), MappingProxyType(hashes),
                          MappingProxyType(paths), boundaries,
                          radar_tendencies=MappingProxyType(radar_tendencies),
@@ -958,6 +972,8 @@ def build_parser(*, prog=None):
     parser.add_argument('--rrtmg-variant', choices=('rrtmg_legacy','rte-rrtmgp'), default=None, help='preserve WRF RRTMG by default; choose rte-rrtmgp explicitly to change radiation')
     from gpuwm.ingest.lake_state import add_lake_state_arguments
     add_lake_state_arguments(parser)
+    from gpuwm.wrfinput_door import add_edge_hold_argument
+    add_edge_hold_argument(parser)
     parser.add_argument('--thompson-version', choices=('wrf_461','wrf_44'), default=None)
     parser.add_argument('--cu-gf-version', choices=('gfl_873b414','wrf_461'), default=None,
                         help="cu_physics=3: the previous pin GFDRV (default) or WRF v4.8.0 Grell-Freitas-Li")
@@ -994,6 +1010,15 @@ def build_parser(*, prog=None):
     add_progress_arguments(parser)
     parser.add_argument('--allow-shared-gpu', action='store_true',
                         help='proceed when another CUDA compute process holds the selected GPU. The requested configuration is retained')
+    # THE BREAKAGE IT PREVENTS: this module is a door of its own (a leg
+    # executor leg's argv, `python -m gpuwm.wrfinput_forecast`), and without
+    # the flag a leg could not skip the priced envelope that `gpuwm run
+    # --wrfinput --no-memory-gate` skips, so a briefly busy card refused it
+    # resident and the whole leg streamed through host memory.
+    parser.add_argument('--no-memory-gate', action='store_true', dest='no_memory_gate',
+                        help='run a case whose priced peak envelope exceeds this card\'s free memory '
+                             'anyway, as `gpuwm run --no-memory-gate` does: the envelope is an upper '
+                             'bound and the card\'s own allocation then decides')
     parser.add_argument('--no-supervise', action='store_true',
                         help='integrate in this process without reserving an exclusive GPU')
     parser.add_argument('--benchmark', action='store_true',
@@ -1026,7 +1051,7 @@ def run_wrf_forecast(directory, outdir, *, run_seconds=None, restart=None,
                      progress_options=None, relaunched=False, allow_shared_gpu=False,
                      output_owner=None, soil_source=None, ensemble_request=None,
                      restart_from=None, benchmark=False, analysis=None,
-                     checkpoint_at=None, lake_state=None, lake_state_path=None):
+                     checkpoint_at=None, lake_state=None, lake_state_path=None, edge_hold=None):
     import os
     import subprocess
     import sys
@@ -1100,6 +1125,7 @@ def run_wrf_forecast(directory, outdir, *, run_seconds=None, restart=None,
                                cu_gf_version=cu_gf_version,
                                scheme_selectors=scheme_selectors,
                                lake_state=lake_state, lake_state_path=lake_state_path,
+                               **({} if edge_hold is None else {"edge_hold": edge_hold}),
                                **({} if thompson_version is None else {"thompson_version":thompson_version}))
     lake_state_note = getattr(run, 'lake_state_note', None)
     if lake_state_note is not None and not relaunched:
@@ -1149,6 +1175,8 @@ def run_wrf_forecast(directory, outdir, *, run_seconds=None, restart=None,
                        '--_output-owner', output_claim.token]
             if rrtmg_variant is not None:
                 command += ['--rrtmg-variant', rrtmg_variant]
+            if edge_hold is not None:
+                command += ['--edge-hold', str(edge_hold)]
             if lake_state is not None:
                 command += ['--lake-state', lake_state]
             if lake_state_path is not None:
@@ -1193,6 +1221,11 @@ def run_wrf_forecast(directory, outdir, *, run_seconds=None, restart=None,
             urban_columns = wrfinput_urban_columns(run)
             pricing = ({} if urban_columns is None else
                        {'urban_columns': urban_columns})
+            if edge_hold is not None:
+                # The worker will validate the producer's inventory. Reserve
+                # for all five possible masses and their scheme's moments.
+                from gpuwm.boundary_fields import BOUNDARY_HYDROMETEOR_MASSES
+                pricing['source'] = BOUNDARY_HYDROMETEOR_MASSES
             # An explicit hidden-device mask is a process constraint. Do
             # not select/reserve a physical card or reveal it on relaunch.
             from contextlib import nullcontext
@@ -1258,7 +1291,7 @@ def run_wrf_forecast(directory, outdir, *, run_seconds=None, restart=None,
                                 render_dir=None if render_dir is None else io_path(render_dir),
                                 init=inputs.experiment.start_time,
                                 can_draw=missing is None)
-        with production_run_scope(request, output_directory=worker_output):
+        with production_run_scope(request, output_directory=worker_output, render_products=render_products):
             first_products = arm_door_first_products(plan, outdir=worker_output, started=started)
             try:
                 with checkpoint_schedule.selected(checkpoint_instants):
@@ -1319,31 +1352,40 @@ def main(argv=None, *, in_process=False, prog=None):
         request = request_for_inputs(
             override=None if args.ensemble_request is None else json.loads(args.ensemble_request),
             members=args.members, keep_member_files=args.keep_member_files)
-        return run_wrf_forecast(args.wrfinput, args.outdir, run_seconds=args.run_seconds,
-                               restart=args.restart, io_mode=args.io_mode,
-                               health_debug=args.health_debug,
-                               exclusive_gpu=not (args._worker or in_process or args.no_supervise),
-                               rrtmg_variant=args.rrtmg_variant,
-                               thompson_version=args.thompson_version,
-                               cu_gf_version=args.cu_gf_version,
-                               scheme_selectors=parse_scheme_selectors(args.scheme),
-                               urban_ucm_generation=args.urban_ucm_generation,
-                               urban_controls={key:getattr(args,key) for key in ("urban_treeoption","urban_ttscheme","urban_fvg","urban_table_dir") if getattr(args,key) is not None},
-                               render_products=args.render_products,
-                               render_dir=args.render_dir,
-                               progress_options=ProgressOptions.from_args(args),
-                               relaunched=args._worker,
-                               allow_shared_gpu=args.allow_shared_gpu,
-                               output_owner=args._output_owner, soil_source=args.soil_source,
-                               restart_from=args.restart_from, benchmark=args.benchmark,
-                               analysis=analysis_request(args),
-                               checkpoint_at=args.checkpoint_at,
-                               lake_state=args.lake_state, lake_state_path=args.lake_state_path,
-                               **({} if request is None else {"ensemble_request": request.receipt()}))
+        # The flags reach the resident admission in this process and in the
+        # worker it starts (gpuwm.core.resident_admission), as from `gpuwm run`.
+        from gpuwm.core.resident_admission import memory_gate_override, shared_gpu_scope
+        with memory_gate_override(args.no_memory_gate), shared_gpu_scope(args.allow_shared_gpu):
+            return _run_from_args(args, request, in_process=in_process)
     except (ValueError, OSError) as error:
         import sys
         print(f'{DOOR}: {error}', file=sys.stderr)
         return 2
+
+
+def _run_from_args(args, request, *, in_process):
+    return run_wrf_forecast(args.wrfinput, args.outdir, run_seconds=args.run_seconds,
+                           restart=args.restart, io_mode=args.io_mode,
+                           health_debug=args.health_debug,
+                           exclusive_gpu=not (args._worker or in_process or args.no_supervise),
+                           rrtmg_variant=args.rrtmg_variant,
+                           thompson_version=args.thompson_version,
+                           cu_gf_version=args.cu_gf_version,
+                           scheme_selectors=parse_scheme_selectors(args.scheme),
+                           urban_ucm_generation=args.urban_ucm_generation,
+                           urban_controls={key:getattr(args,key) for key in ("urban_treeoption","urban_ttscheme","urban_fvg","urban_table_dir") if getattr(args,key) is not None},
+                           render_products=args.render_products,
+                           render_dir=args.render_dir,
+                           progress_options=ProgressOptions.from_args(args),
+                           relaunched=args._worker,
+                           allow_shared_gpu=args.allow_shared_gpu,
+                           output_owner=args._output_owner, soil_source=args.soil_source,
+                           restart_from=args.restart_from, benchmark=args.benchmark,
+                           analysis=analysis_request(args),
+                           checkpoint_at=args.checkpoint_at,
+                           lake_state=args.lake_state, lake_state_path=args.lake_state_path,
+                           edge_hold=args.edge_hold,
+                           **({} if request is None else {"ensemble_request": request.receipt()}))
 
 
 if __name__ == '__main__':

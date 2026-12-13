@@ -2053,7 +2053,7 @@ _PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/grims.py'] = {'zero_raincv': 1, '__cal
 # misc_diag_print: per update 14 float and 3 int partials per reduction
 # block plus their 14/3-word results; drain stacks the queued 14-word
 # vectors.  Bounded by the block count, independent of the level count.
-_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/misc_diag_print.py'] = {'update': 4, 'drain': 1}
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/misc_diag_print.py'] = {'_reduce': 4, 'drain': 1}
 # Fractional sea ice: one (ny, nx) saturation plane per call.
 _PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/noah_fractional_seaice.py'] = {'qsat': 1}
 # Noah surface diagnostics refresh: three (ny, nx) output planes per call

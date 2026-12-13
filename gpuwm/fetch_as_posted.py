@@ -866,7 +866,7 @@ class PostingLoop:
                 # waits were spent: the source is not behind, the transfer
                 # failed, so the refusal (each host and why) ends the fetch,
                 # never SourceBehind's exit 75.  Breakage it prevents (WOOF
-                # 2026-10-29, run_19793057ff2979e3): ECMWF's AWS mirror
+                # 2026-10-29, the recorded run): ECMWF's AWS mirror
                 # throttled one file of a cycle posted hours before and the
                 # run failed "did not verify by 03:30Z, 60 min after its
                 # scheduled time".

@@ -1938,9 +1938,17 @@ mod tests {
         let hourly = style_for("apcp_1h", &selector, "kg/m^2").expect("1h resolves");
         assert_eq!(total.convert, UnitConvert::MmToInches);
         assert_eq!(total.display_units, "in");
+        // The run total draws on the total scale (to 30 in); the 1-h window
+        // keeps the shorter-window scale, whose bands the total scale opens with.
         assert_eq!(
-            total.scale, hourly.scale,
-            "both windows share the QPF scale"
+            total.scale.resolved_discrete(),
+            crate::qpf::qpf_total_inches_scale(),
+            "the run total draws on the total QPF scale"
+        );
+        assert_eq!(
+            hourly.scale.resolved_discrete(),
+            crate::qpf::qpf_inches_scale(),
+            "the 1-h window keeps the shorter-window QPF scale"
         );
         assert_eq!(total.title, "Total QPF");
         assert_eq!(hourly.title, "1-h QPF", "titles pin the window identity");

@@ -654,6 +654,7 @@ STATE_INFRA_ATTRS = frozenset({
     "_canonical_store", "_canonical_geography", "_canonical_scalars",
     "_scratch_allocator", "cfg", "nx", "ny", "nz",
     "use_theta_m",  # derived from the fingerprinted RunConfig selector
+    "stock_pd_vertical",  # derived from strict mode and the fingerprinted dynamics source
     "physics", "lateral_boundaries", "_lateral_boundary_device",
     # Member-local spectral forcing is serialized in its own optional
     # stochastic namespace and header. An off run adds neither.
@@ -4191,7 +4192,6 @@ def physics_setup_identity(state, cfg) -> dict:
         }
     if int(cfg.mp_physics) == 40:
         from gpuwm.core.morrison_aero import constant_words
-        import hashlib
         microphysics["morrison_aero"]={"morr_rimed_ice":int(cfg.morr_rimed_ice),"aercu_opt":int(cfg.aercu_opt),"activation_temperature":"wrf","constant_words_sha256":hashlib.sha256(constant_words(cfg.morr_rimed_ice).tobytes()).hexdigest()}
     if int(cfg.mp_physics) == 8:
         microphysics["thompson"] = _thompson_setup_identity(cfg)
@@ -7818,11 +7818,18 @@ class PendingTreeCheckpoint:
         self._released.set()
 
 
+def fixed_step_header(step_ticks, tick_den):
+    """Exact integration step for offline descendants, independent of kernel precision."""
+    from fractions import Fraction
+    dt = Fraction(int(step_ticks), int(tick_den))
+    return {"step_num": dt.numerator, "step_den": dt.denominator}
+
+
 def write_tree_restart(directory, model, valid_time: datetime, *,
                        run_trackers_by_grid_id=None,
                        sealed_forcing_extension: bool = False,
                        auto_epssm=None, defer_publish: bool = False,
-                       reproducible: bool = False):
+                       reproducible: bool = False, hydrometeor_ring=None):
     """Publish one immutable generation per domain, with d01 last.
 
     ``defer_publish=True`` takes the same snapshot and returns a
@@ -8020,6 +8027,10 @@ def write_tree_restart(directory, model, valid_time: datetime, *,
                 model.schedule.clock.start_time
                 if node.cfg.start_time is None
                 else node.cfg.start_time)
+            strips = getattr(model, "_parent_strips", None) if node is model.root else None
+            step_ticks = node.clock.spec.step_ticks
+            # Keep ordinary integral-step checkpoints byte compatible.
+            exact = not node.cfg.run.use_adaptive_time_step and (strips or step_ticks % tick_den)
             tree_header = {
                 "experiment_fingerprint": model.experiment_fingerprint,
                 # The named components the fingerprint is a digest of,
@@ -8037,6 +8048,8 @@ def write_tree_restart(directory, model, valid_time: datetime, *,
                 "domain_ids": ids,
                 "elapsed_ticks": ticks,
                 "tick_den": tick_den,
+                **(fixed_step_header(step_ticks, tick_den) if exact else {}),
+                **({"parent_strips": strips} if strips else {}),
                 "phase": PERIOD_BEGIN,
                 "domain_start_time": domain_start_time.isoformat(),
                 "domain_start_ticks": int(node.clock.spec.start_ticks),
@@ -8101,6 +8114,8 @@ def write_tree_restart(directory, model, valid_time: datetime, *,
             # The lifecycle block is a WHOLE-TREE fact and rides the root,
             # which is the set's commit marker; children carry nothing, so
             # a child member can never disagree with its parent.
+            if hydrometeor_ring and node.parent is None:
+                tree_header["hydrometeor_ring"] = hydrometeor_ring
             if nest_lifecycle is not None and node.parent is None:
                 tree_header[NEST_LIFECYCLE_HEADER_KEY] = nest_lifecycle
             base = Path(restart_filename(valid_time, f"d{gid:02d}"))

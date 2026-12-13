@@ -107,6 +107,7 @@ use rendering::{
     should_render_overlay_only, visual_mode_for_direct_recipe,
 };
 pub(crate) use rendering::{direct_fill_unit_conversion, direct_recipe_render_controls};
+pub use rendering::{AmountPresentation, amount_presentation, winter_single_mm};
 #[cfg(test)]
 use titles::{apply_native_stat_title_prefix, native_stat_label_for_request};
 use titles::{direct_panel_title_for_request, direct_title_for_planned_product};
@@ -567,7 +568,7 @@ fn render_cropped_direct_recipes(
             let projected_map_cache = Arc::clone(projected_map_cache);
             let prepared_projected_maps = Arc::clone(prepared_projected_maps);
             let next_index = &next_index;
-            handles.push(scope.spawn(
+            handles.push(rustwx_render::threads::spawn_scoped(scope,
                 move || -> Result<Vec<(usize, DirectRenderedRecipe)>, std::io::Error> {
                     let mut worker_rendered = Vec::new();
                     loop {

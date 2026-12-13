@@ -603,8 +603,9 @@ def _picture_products(render_products, *, run_hours=None, measured=False):
         elif word in groups or word in GROUP_KEYWORDS:
             if local is None:
                 return None
+            # `all` leaves the experimental rows out (the renderer's `all` does), and `experimental` is their kind.
             members = [(name, kind, first) for name, kind, first in local
-                       if word == "all" or kind == word]
+                       if (word == "all" and kind != "experimental") or kind == word]
             if not members and word != "all":
                 if not measured:
                     return None

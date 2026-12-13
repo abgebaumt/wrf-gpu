@@ -35,8 +35,11 @@ def test_shared_loader_is_pinned_after_qualified_port_merges():
     # Re-pinned on exact/3.0.13 (b64262be94): the strict classic Thompson unit composes
     # glibc_flt32_fma.cuh; no default unit's source moves (tests/test_flg_wiring.py, and the default
     # 3 km HRRR-route forecasts are byte-identical to 2c146f5f3d).
+    # Re-pinned at 3.0.15 E3: cb694668ea (KF-CuP strict compiles WRF's arithmetic) and 9e9ce3ed86 (one stable
+    # function per symbol on the direct driver route); the legacy word replays read 0 differing words between
+    # 32c0ee8df0 and 885bd9d549 in all three families (source-extension.json).
     root = Path(__file__).resolve().parents[1]
-    assert hashlib.sha256((root / "gpuwm/core/kernels/__init__.py").read_bytes()).hexdigest() == "4ec90c7f4b3f57770b1b1366b109d4814e0961258780db2bade89be6ca016ca2"
+    assert hashlib.sha256((root / "gpuwm/core/kernels/__init__.py").read_bytes()).hexdigest() == "e4539d9521a88160066fb1fa70b254b02d51ce195dde7b1a2dc6e2706093fe68"
 
 
 def test_fast_transcendentals_leave_the_strict_replay_image_unchanged(monkeypatch):

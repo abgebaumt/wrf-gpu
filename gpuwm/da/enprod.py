@@ -1774,7 +1774,13 @@ class MemberFrames:
 
 
 def _wrfout_candidates(directory: Path) -> list[Path]:
-    return sorted(p for p in directory.rglob("wrfout*") if p.is_file())
+    # A member resumed from a checkpoint writes the frames after it again
+    # in its own segment folder; the resumed copy is the forecast.
+    from gpuwm.stage_reuse import drop_superseded_frames
+
+    return sorted(drop_superseded_frames(directory, (
+        p for p in directory.rglob("wrfout*") if p.is_file())),
+        key=lambda p: (p.name, str(p)))
 
 
 def index_member_frames(member: EnsembleMember, *, wrf,

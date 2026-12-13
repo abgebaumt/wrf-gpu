@@ -1137,20 +1137,43 @@ def _hook_bg_radii(_orig_bg_radii, effc, effi, cldfra, tlay, xland, *args, **kwa
     ec_out, ei_out = _orig_bg_radii(effc, effi, cldfra, tlay, xland, *args, **kwargs)
     e = _eng()
     if e is not None:
-        ec_in_snap = effc.copy()
-        ei_in_snap = effi.copy()
-        ec_out_snap = ec_out.copy()
-        ei_out_snap = ei_out.copy()
-        e.pin(effc); e.pin(effi); e.pin(ec_out); e.pin(ei_out)
+        from gpuwm.core import rrtmgp as rad
+
+        # Save the predicates. A prescribed radius may equal the input by
+        # coincidence, and the input buffers can be reused before reverse.
+        cloudy = cp.asarray(cldfra, dtype=rad.DTYPE) > 0
+        land = cp.asarray(xland, dtype=rad.DTYPE).reshape(-1, 1)
+        liquid = effc.astype(rad.DTYPE, copy=False) <= rad._CLOUDY_BACKGROUND_LIQUID_MAX_UM
+        if kwargs.get("supplied_liquid") is not None:
+            liquid |= cp.asarray(kwargs["supplied_liquid"])
+        liquid &= cloudy & ((land > 1.5) | (land < 1.5))
+        redo = None
+        if kwargs["scheme"] != "p3":
+            redo = effi.astype(rad.DTYPE, copy=False) <= rad._CLOUDY_BACKGROUND_ICE_MAX_UM
+            if kwargs.get("supplied_ice") is not None:
+                redo |= cp.asarray(kwargs["supplied_ice"])
+            redo &= cloudy
+            t = cp.asarray(tlay, dtype=rad.DTYPE)
+            idx = cp.clip(cp.trunc(t - rad.DTYPE(179)).astype(cp.int32), 1, 75)
+            active = redo & (ei_out > 5)
+            e.pin(tlay)
+        for a in (effc, effi, ec_out, ei_out):
+            e.pin(a)
+
         def _bwd_bg():
             c_ec = e.take_and_zero_grad(ec_out)
             if c_ec is not None:
-                same = (ec_out_snap == ec_in_snap)
-                e.add_grad(effc, cp.where(same, c_ec, 0.0))
+                e.add_grad(effc, cp.where(liquid, 0.0, c_ec))
             c_ei = e.take_and_zero_grad(ei_out)
             if c_ei is not None:
-                same = (ei_out_snap == ei_in_snap)
-                e.add_grad(effi, cp.where(same, c_ei, 0.0))
+                if redo is None:
+                    e.add_grad(effi, c_ei)
+                else:
+                    e.add_grad(effi, cp.where(redo, 0.0, c_ei))
+                    table = rad._cloud_ice_radius_table().astype(cp.float64)
+                    slope = table[idx] - table[idx - 1]
+                    e.add_grad(tlay, cp.where(active, c_ei * slope, 0.0))
+
         e.record_custom_op("seam::rrtmgp_cloudy_bg_radii", _bwd_bg)
     return ec_out, ei_out
 

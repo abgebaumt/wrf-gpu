@@ -941,6 +941,9 @@ def test_a_bridge_that_predates_the_contract_is_missing_not_ok(
                      # resolves through GPUWM_ENSEMBLE_RENDERER, so it is
                      # off BRIDGE_ENV for the MPAS binaries' reason.
                      "rw_ensbatch",
+                     # The NBM snow ratio step (3.0.14 site rows) builds in the same
+                     # crate and resolves through the ensemble products, likewise.
+                     "rw_nbm_slr",
                      # The global globe packer (2.8.9) builds in tools/rustwx
                      # and resolves through GPUWM_RW_GLOBE_PACK, likewise.
                      "rw_globe_pack",
@@ -2769,9 +2772,13 @@ def test_quiet_loader_errors_restores_what_it_found():
 
     from gpuwm import bridges as bridges_module
 
-    if os.name != "nt":
+    # No platform may turn a failed probe into a successful one.
+    failure = OSError("probe failed")
+    with pytest.raises(OSError) as raised:
         with bridges_module.quiet_loader_errors():
-            pass
+            raise failure
+    assert raised.value is failure
+    if os.name != "nt":
         return
     import ctypes
 

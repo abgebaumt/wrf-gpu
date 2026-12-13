@@ -220,6 +220,9 @@ pub fn legend_color_at_rel(cmap: &LeveledColormap, mode: LegendMode, rel: f64) -
                 None => Rgba::TRANSPARENT,
             }
         }
+        LegendMode::Cropped => cmap.legend_value_at(rel)
+            .map(|value| cmap.map(value))
+            .unwrap_or(Rgba::TRANSPARENT),
         LegendMode::SmoothRamp if cmap.levels.len() > 1 && !cmap.colors.is_empty() => {
             smooth_color_at_rel(&cmap.levels, &cmap.colors, rel)
         }

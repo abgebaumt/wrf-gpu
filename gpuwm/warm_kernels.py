@@ -299,7 +299,7 @@ def forecast_column_config(run):
     # LES-nest inflow seeding perturbs the boundary tables a NestCoupler
     # refreshes; the column is no nest child (nested=False above), so the
     # mechanism has nothing to act on and validate_run_config refuses it.
-    # Breakage (WOOF 2026-11-10, run_c8297bf7540c928d): a five-domain ladder
+    # Breakage (WOOF 2026-11-10, the recorded run): a five-domain ladder
     # with 120 m and 40 m LES nests failed the whole pre-warm on "inflow_
     # perturbation ... requires nested=true", so no domain's kernels warmed.
     if getattr(run, "inflow_perturbation", False):

@@ -1671,6 +1671,14 @@ class ExperimentConfig:
             tuple(sorted(follower_slots.items())),
             follower_slots.get(int(self.root.grid_id), ())) if follower_slots else None)
         validate_device_road(self.devices, self.tiles, self.domains)
+        if self.tiles.enabled or any(dc.tiles is not None and dc.tiles.enabled
+                                     for dc in self.domains):
+            from gpuwm.core.resident_admission import TILE_BUDGET_ENV
+            import os
+            limit = os.environ.get(TILE_BUDGET_ENV)
+            if limit is not None:
+                object.__setattr__(self, "tiles", streaming_module.with_vram_budget(
+                    self.tiles, int(limit)))
         if context is not None or self.tiles.follower_context is not None:
             object.__setattr__(self, "tiles", replace(self.tiles, follower_context=context))
         object.__setattr__(self, "domains", tuple(

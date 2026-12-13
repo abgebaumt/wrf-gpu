@@ -1,6 +1,6 @@
 """DWD objects move on kept-alive connections, ten in flight, wider on a slow hour, waited out on 429/503.
 
-THE BREAKAGE THIS PREVENTS: WOOF run_7e63dba1265397ed (26 Nov 2026; ICON-D2 Regional, ArWen, 600 x 500 km at
+THE BREAKAGE THIS PREVENTS: a recorded run (26 Nov 2026; ICON-D2 Regional, ArWen, 600 x 500 km at
 51.0N 9.5E, 3 km, 6 h, a us-east-2 box) spent 15.5 of its 18 minutes fetching.  Its 4,796 objects are one GRIB2
 message each, 0.07-0.8 MB; ``gpuwm go`` moved ten at a time, each in its own Rust object-door process
 (``fetch._route_stream_downloader``) on a new TCP and TLS connection, so every object paid about 1.2 s before its

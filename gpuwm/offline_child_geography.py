@@ -96,7 +96,7 @@ PARENT_GEOREFERENCE_TOLERANCE_DEG = 2.0e-4
 #: resolution (``fields = "auto"``: CGLC-MODIS-LCZ 100 m land cover and
 #: SoilGrids 250 m soil, terrain-only where the land cover reaches no part
 #: of the footprint) on top of the Copernicus terrain every sub-km grid
-#: already gets.  Breakage it prevents (WOOF run_373d64f91dce7cdb, a 333 m
+#: already gets.  Breakage it prevents (a recorded run, a 333 m
 #: nest-down from a 1 km child, 2026-10-29): its 2 m temperature at +1 h was
 #: made of 2-3 cell squares, 90 % of its small-scale variance explained by
 #: the 30-arc-second cells its LU_INDEX, ISLTYP, ALBBCK and EMISS were

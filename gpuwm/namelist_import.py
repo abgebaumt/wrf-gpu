@@ -3420,6 +3420,13 @@ def _translate_namelists_read(wps: dict, inp: dict, *, wps_path: Path,
     release_generations = {
         key: value for key, value in wrf_release_generations(wrf_version).items()
         if key not in source_defaults}
+    operational_ruc_requested = bool(operational_fork_ruc_defaults(inp))
+    surface = inp.get("physics", {}).get("sf_surface_physics", ())
+    # Stock 4.6.1 SOILPROP uses total porosity. Keep operational forks
+    # and explicit table or comment selectors on their own lineage.
+    if (surface and surface[0] == 3 and wrf_release_of(wrf_version) == (4, 6, 1)
+            and not operational_ruc_requested and "ruc_soilprop" not in source_defaults):
+        release_generations["ruc_soilprop"] = "wrf_461"
     source_defaults.update(release_generations)
     if rrtmg_variant is not _AUTO_RRTMG_VARIANT:
         # Coupled modern imports omit this key and read the RunConfig
@@ -3430,7 +3437,6 @@ def _translate_namelists_read(wps: dict, inp: dict, *, wps_path: Path,
         # An explicit modern mapping has no legacy cloud wrapper. Retain
         # an explicit comment for validation, but omit the source default.
         source_defaults.pop("rrtmg_cloud_optics_form", None)
-    operational_ruc_requested = bool(operational_fork_ruc_defaults(inp))
     prescribed_surface_supplied = {
         key for key in ("rdlai2d", "usemonalb")
         if key in inp.get("physics", {})}
@@ -6012,15 +6018,33 @@ def _translate_namelists_read(wps: dict, inp: dict, *, wps_path: Path,
                 f"the only implemented value in the {adapter_label} "
                 f"adapter ({why})")
 
-    if any_rrtmg or any_cam or any_gsfc:
+    # RRTMLongwaveRadiation and RRTMDudhiaRadiation both read this key.
+    # Preserve the existing RRTM default for files without the selector.
+    explicit_rrtm_lw = ("ghg_input" in ph.entries and
+                        any(lw == 1 for lw, _ in radiation_pairs))
+    if any_rrtmg or any_cam or any_gsfc or explicit_rrtm_lw:
+        from gpuwm.hrrr_route_inputs import native_pair_fixed_gases
+
         raw_ghg = ph.take("ghg_input")
         if raw_ghg is not None:
-            ghg_input = int(_uniform("physics", "ghg_input",
-                                     raw_ghg if isinstance(raw_ghg, list) else [raw_ghg]))
+            values = raw_ghg if isinstance(raw_ghg, list) else [raw_ghg]
+            if explicit_rrtm_lw and any(type(v) is not int for v in values):
+                raise _err("physics", "ghg_input", raw_ghg,
+                           "WRF defines ghg_input as an integer, 0 or 1.")
+            ghg_input = int(_uniform("physics", "ghg_input", values))
             if ghg_input not in (0, 1):
                 raise _err("physics", "ghg_input", raw_ghg,
                            "WRF defines ghg_input 0 (fixed gases) and 1 "
                            "(CAMtr time-varying gases).")
+        elif (any_rrtmg and not any_modern_rrtmg and not any_cam
+              and wrf_version_source is not None and wrf_line_of(wrf_version) == "4"
+              and native_pair_fixed_gases(source_text or "")):
+            # A WRF v4 file TITLE identifies the writer. The paired native
+            # namelist already specifies the radiation convention by omission.
+            defaults_applied.append(AppliedDefault(
+                key="ghg_input", value=0,
+                reason="the generated HRRR native pair uses fixed gases "
+                       "as specified by ghg_input=0 in its stock counterpart"))
         elif (any_cam or (wrf_version_source is not None and wrf_line_of(wrf_version) == "4"
               and not any_modern_rrtmg)):
             # Only for a namelist NAMED as V4 (the WRF files' TITLE through
@@ -6040,7 +6064,7 @@ def _translate_namelists_read(wps: dict, inp: dict, *, wps_path: Path,
                        "CAMtr_volume_mixing_ratio, SSP245 as WRF ships it)"))
         if ghg_input == 0:
             ghg_input = None  # the engine default: write nothing
-    if not (any_rrtmg or any_cam) and any(5 in pair for pair in radiation_pairs):
+    elif any(5 in pair for pair in radiation_pairs):
         drop('physics', 'ghg_input', ph.take('ghg_input'),
              'New Goddard uses its fixed module gas concentrations; ghg_input belongs to RRTMG')
     if not any_rrtmg:

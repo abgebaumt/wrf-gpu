@@ -753,10 +753,12 @@ def _extra_header_text(name: str, kernel_dir: Path = _KDIR, *, fast_libm: bool |
         text += "#define GPUWM_WIND480_FAST 1\n#define glibc_sinf sinf\n#define glibc_cosf cosf\n#define glibc_asinf asinf\n"
     if not ENABLED and name in ("wind_mav", "wind_legacy"):
         text += "#define GPUWM_WIND_FAST 1\n#define glibc_sinf sinf\n#define glibc_cosf cosf\n#define glibc_asinf asinf\n#define glibc_acosf acosf\n#define gfk_exp expf\n#define plm_exp exp\n#define uw_acos acos\n"
-    if not ENABLED and name == "kfcup":
+    if name == "kfcup" and not _sas_strict_numerics():
         # Default forecasts use REAL32 CUDA arithmetic, including constant
-        # divisor folding and contraction. Only strict native replay needs
-        # the explicitly rounded operators and software elementary functions.
+        # divisor folding and contraction. Strict native replay, under
+        # GPUWM_WRF_EXACT=1 or GPUWM_NUMERICS=strict, keeps the explicitly
+        # rounded operators and software elementary functions its column
+        # oracle grades word for word.
         text += ("#define gfk_exp expf\n#define gfk_log logf\n#define gfk_pow powf\n"
                  "#define __fadd_rn(a,b) ((a)+(b))\n#define __fsub_rn(a,b) ((a)-(b))\n"
                  "#define __fmul_rn(a,b) ((a)*(b))\n#define __fdiv_rn(a,b) ((a)/(b))\n")
@@ -1160,7 +1162,7 @@ def module_options(name: str) -> tuple[str, ...]:
         return (("-std=c++17", "--ftz=false", "--fmad=false") if ENABLED
                 else ("-std=c++17", "--ftz=false"))
     if name == "kfcup":
-        return (("-std=c++17", "--fmad=false", "--ftz=false") if ENABLED
+        return (("-std=c++17", "--fmad=false", "--ftz=false") if _sas_strict_numerics()
                 else ("-std=c++17", "--fmad=true", "--ftz=false"))
     if name in _NO_FTZ_MODULES:
         return ("-std=c++17", "--fmad=false", "--ftz=false")
@@ -1277,11 +1279,26 @@ class _DriverKernel:
 
 
 class _DriverModule:
+    """A direct CUDA module; one :class:`_DriverKernel` per function name.
+
+    THE BREAKAGE: :func:`get_kernel` promises one stable function per
+    symbol, and the CuPy route keeps it (RawModule caches its functions).
+    This route built a new wrapper, and asked the driver for the function
+    again, on every lookup, so every no-FTZ unit (MYNN surface, YSU 4.8,
+    the port IEEE-division units...) paid a cuModuleGetFunction per call
+    and no two lookups were the same object.
+    """
+
     def __init__(self, module):
         self._module = module
+        self._functions = {}
 
     def get_function(self, name):
-        return _watch(_DriverKernel(self._module.get_function(name)), "", name)
+        function = self._functions.get(name)
+        if function is None:
+            function = self._functions[name] = _DriverKernel(
+                self._module.get_function(name))
+        return _watch(function, "", name)
 
     def __getattr__(self, name):
         return getattr(self._module, name)

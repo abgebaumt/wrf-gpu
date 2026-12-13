@@ -153,14 +153,23 @@ CEILING_METADATA_BYTES_PER_DOMAIN = 61440
 #: started 12 workers and its memory limit killed them (BrokenProcessPool, 4 Dec
 #: 2026); a hosted 4-CPU, 16 GB runner gets 2.
 CENSUS_WORKER_BYTES = 3 * 1024 ** 3
+#: Windows commits what a process allocates, untouched pages included, and has no overcommit to lend. The
+#: neighbourhood arm's worker peaked at 3.93 GB resident on Linux (a 24-core host, 9 Dec 2026, 2 workers, 383 s), and on
+#: the hosted windows-2025 runner (16 GB) two of them, alone after the parallel passes, failed with
+#: ArrayMemoryError for 67.3 MiB (public ci 48251380541, 3 setup errors). On Windows a worker is budgeted 8 GB
+#: and one worker is allowed, so that runner gets 1.
+CENSUS_WORKER_BYTES_WINDOWS = 8 * 1024 ** 3
 
 
-def census_workers(cores=None, available=None):
+def census_workers(cores=None, available=None, windows=None):
     cores = cpu_budget()["available_cpus"] if cores is None else cores
-    by_cores = min(16, max(2, (cores or 8) // 2))
+    windows = (os.name == "nt") if windows is None else windows
+    floor = 1 if windows else 2
+    by_cores = min(16, max(floor, (cores or 8) // 2))
     if available is None:
         return by_cores
-    return max(2, min(by_cores, available // CENSUS_WORKER_BYTES))
+    per_worker = CENSUS_WORKER_BYTES_WINDOWS if windows else CENSUS_WORKER_BYTES
+    return max(floor, min(by_cores, available // per_worker))
 
 
 CENSUS_WORKERS = census_workers(available=host_available_bytes())
@@ -311,11 +320,15 @@ def test_the_scheduled_receipt_is_accepted_only_for_the_tree_it_measured(tmp_pat
 def test_the_census_pool_fits_the_host_memory():
     """A 30 GB, 24-core host gets the pool its memory holds, not half its cores."""
     gib = 1024 ** 3
-    assert census_workers(cores=24, available=16 * gib) == 5
-    assert census_workers(cores=24, available=100 * gib) == 12
-    assert census_workers(cores=64, available=500 * gib) == 16
-    assert census_workers(cores=24, available=2 * gib) == 2
-    assert census_workers(cores=24, available=None) == 12
+    assert census_workers(cores=24, available=16 * gib, windows=False) == 5
+    assert census_workers(cores=24, available=100 * gib, windows=False) == 12
+    assert census_workers(cores=64, available=500 * gib, windows=False) == 16
+    assert census_workers(cores=24, available=2 * gib, windows=False) == 2
+    assert census_workers(cores=24, available=None, windows=False) == 12
+    # The hosted windows-2025 runner: 4 vCPU, 16 GB, about 12 GB available when the serial pass starts.
+    assert census_workers(cores=4, available=12 * gib, windows=True) == 1
+    assert census_workers(cores=24, available=100 * gib, windows=True) == 12
+    assert census_workers(cores=24, available=2 * gib, windows=True) == 1
 
 def test_parallel_batches_keep_every_measurement_and_refusal(tmp_path):
     """Cross a batch boundary with real constructors and invalid selectors."""

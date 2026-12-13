@@ -367,7 +367,7 @@ def test_a_set_written_before_the_configuration_changed_is_not_what_runs(
         tmp_path, monkeypatch, authored):
     """``[shared] gsd_diagnostics = 1`` added after the door wrote the set.
 
-    WOOF canary run_0771cd8814b6e7f8 (HRRR 2026-03-10 12Z, 3 km + 1 km):
+    WOOF a trial run (HRRR 2026-03-10 12Z, 3 km + 1 km):
     ``gpuwm domain`` wrote the configuration and its complete set, the
     worker then turned on the hourly storm maxima in the TOML, and the run
     read the stale set.  The root preparation reads the TOML, the

@@ -565,7 +565,7 @@ def paced_urlopen(request: Request | str, *, timeout: float | None = None,
                     # first left the body unreadable, so ECMWF's AWS mirror's
                     # 503 SlowDown never matched its 600 s throttle row and an
                     # IFS 0.1-degree fetch gave up after 5 rounds in 30 s
-                    # (WOOF run_19793057ff2979e3, exit 75, 2026-10-29).
+                    # (a recorded run, exit 75, 2026-10-29).
                     from gpuwm.fetch_endpoints import answer_code
                     answer_code(error)
                 error.close()

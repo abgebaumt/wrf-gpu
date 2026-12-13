@@ -747,8 +747,9 @@ def _restart_words(path):
 def _history_words(path):
     import netCDF4
     import numpy as np
+    from gpuwm.io.netcdf_serialization import netcdf4_session
     words = {}
-    with netCDF4.Dataset(path) as ds:
+    with netcdf4_session(), netCDF4.Dataset(path) as ds:
         ds.set_auto_maskandscale(False)
         for name, variable in ds.variables.items():
             words[name] = np.ascontiguousarray(variable[...]).tobytes()

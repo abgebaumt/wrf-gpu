@@ -390,7 +390,8 @@ def managed_download_dir(case_root: Path, fetch_table: dict) -> Path:
                         fetch_routes.check_prior_request(
                             candidate, source=source, cycle=cycle,
                             host=request.get("transport"), member=request.get("member"),
-                            source_parameters=request.get("source_parameters"))
+                            source_parameters=request.get("source_parameters"),
+                            record_profile=request.get("record_profile"))
                         return candidate
                     manifest = candidate / fetch.FETCH_MANIFEST_NAME
                     if manifest.is_file():
@@ -413,7 +414,8 @@ def managed_download_dir(case_root: Path, fetch_table: dict) -> Path:
                             fetch_routes.check_prior_request(
                                 candidate, source=source, cycle=cycle,
                                 host=request.get("transport"), member=request.get("member"),
-                            source_parameters=request.get("source_parameters"))
+                            source_parameters=request.get("source_parameters"),
+                            record_profile=request.get("record_profile"))
                         else:
                             fetch.check_prior_request(candidate, source=source,
                                                       cycle=cycle, area=area)
@@ -755,6 +757,9 @@ def plan_from_config(config: Path, *, outdir: Path | None = None,
                 f"({tiles_options.store} store) rides the hash-bound "
                 f"experiment config into the forecast stage: {outcome}"),
         }
+        if tiles_options.vram_budget_bytes is not None:
+            tiles_plan["vram_budget_bytes"] = tiles_options.vram_budget_bytes
+            tiles_plan["sentence"] += f" within {tiles_options.vram_budget_bytes:,} bytes"
     for key in ("cycle", "hours", "area"):
         if key not in fetch_table:
             raise GoRefusal(
@@ -968,6 +973,10 @@ def plan_from_config(config: Path, *, outdir: Path | None = None,
     if any(domain.run.chem_sets for domain in experiment.domains):
         plan["chem_data_store_sources"] = chem_data_store_sources(experiment)
         plan["chem_window"] = chem_window(experiment, forcing_hours=plan["hours"])
+    if os.environ.get("GPUWM_HOSTS"):
+        from gpuwm.core.devices import override_hosts
+        experiment = replace(experiment, devices=override_hosts(
+            experiment.devices, os.environ["GPUWM_HOSTS"], log=lambda *_: None))
     if getattr(getattr(experiment, "devices", None), "enabled", False) or devices is not None:
         from gpuwm.core.devices import describe_split
         options = experiment.devices
@@ -4149,6 +4158,10 @@ def memory_refusal_text(gate: dict) -> str:
     if gate.get("devices") is not None:
         return ("[devices] memory admission refused before download: prevent "
                 "a card or pinned host allocation failure\n" + gate["verdict"])
+    if gate.get("tile_budget_bytes") is not None:
+        return (f"the tiled forecast is refused with a budget of "
+                f"{gate['tile_budget_bytes']:,} bytes. {gate['verdict']} "
+                "Use a smaller grid or raise the declared tile budget.")
     free = gate.get("free_bytes")
     free_words = ("" if free is None or gate.get("pool_lease_note") else
                   f", and the card has {free / (1024 ** 3):.2f} GiB "
@@ -4276,6 +4289,14 @@ def memory_gate(plan: dict, *, vram_gib: float | None = None,
         from dataclasses import replace
         from gpuwm.core.devices import DeviceOptions
         exp = replace(exp, devices=DeviceOptions.from_mapping(plan["devices"]))
+    if os.environ.get("GPUWM_HOSTS"):
+        # --hosts (EXPERIMENTAL) is priced as the run splits: this host's ranks on this host's cards.  Without
+        # it a fresh `gpuwm go --hosts a:0,b:0` was refused before the fetch, both ranks counted on this
+        # machine's one card.
+        from dataclasses import replace
+        from gpuwm.core.devices import override_hosts
+        exp = replace(exp, devices=override_hosts(exp.devices, os.environ["GPUWM_HOSTS"],
+                                                  log=lambda *_: None))
     if getattr(getattr(exp, "devices", None), "enabled", False):
         from gpuwm.core.devices import probe_devices, validate_device_count
         from gpuwm.core.devices_memory import (devices_fit_advice, devices_gate,
@@ -4365,7 +4386,14 @@ def memory_gate(plan: dict, *, vram_gib: float | None = None,
     # probe already taken above rather than letting autoplan.Machine.detect
     # stand a CUDA context up in this process -- the same reason the probe
     # is a subprocess at all (0.486 GiB held for the whole run, MEASURED).
-    machine = _planner_machine(probe, profile)
+    tile_cap = getattr(getattr(exp, "tiles", None), "vram_budget_bytes", None)
+    declared = probe is None and tile_cap is not None
+    if declared:
+        # A dry review can price the configured target without a local card.
+        from gpuwm.core.streaming import planner_machine
+        machine = planner_machine(vram_bytes=tile_cap, name="declared tile budget")
+    else:
+        machine = _planner_machine(probe, profile)
     # THE FORCING SLOTS THE CHAINED FORECAST HOLDS.  `gpuwm go` runs its
     # preparation chained (run_chained): the forecast starts on the
     # preparation's head and streams the root's lateral intervals through
@@ -4388,7 +4416,18 @@ def memory_gate(plan: dict, *, vram_gib: float | None = None,
     # fallback that would change the prepared child fields.
     preparation_on_cpu_note = None
     tree_road = getattr(phases, "tree_road", None)
-    planner_refuse, planner_note = planner_gate(tree_road, card_seen=probe is not None)
+    planner_refuse, planner_note = planner_gate(
+        tree_road, card_seen=machine is not None or probe is not None)
+    if (tile_cap is not None and machine is not None and len(exp.domains) == 1
+            and not phases.streamed_forecast):
+        # The optional envelope report also returns None when the planner
+        # refused. A resident reference price cannot admit a forced tile.
+        from gpuwm.core import streaming
+        from tilestream.autoplan import CannotPlan
+        try:
+            streaming.cold_single_domain_decision(exp, machine=machine, source=source)
+        except (CannotPlan, streaming.StreamingRefused) as error:
+            planner_refuse, planner_note = True, str(error)
     # THE PREPARATION'S HOST TERM, the one the wizard sizes against.  A CPU
     # preparation holds its whole working set in host RAM, which no device
     # comparison here sees; one larger than the machine's RAM is killed
@@ -4413,7 +4452,7 @@ def memory_gate(plan: dict, *, vram_gib: float | None = None,
         exp, source, host, forcing_intervals=forcing_intervals,
         forcing_interval_seconds=forcing_interval)
 
-    if probe is None:
+    if probe is None and not declared:
         # No numbers: price the phases and print the verdict, but never
         # refuse on a card we cannot see.
         #
@@ -4438,7 +4477,9 @@ def memory_gate(plan: dict, *, vram_gib: float | None = None,
                 "preparation_refusal": preparation_refusal,
                 "preparation_warning": preparation_warning,
                 "card_refuse": planner_refuse}
-    free = int(probe["free_bytes"])
+    free = tile_cap if declared else int(probe["free_bytes"])
+    if tile_cap is not None:
+        free = min(free, tile_cap)
     # THE MYNN WIDTH IS A SPEED CHOICE.  Where the width the run would walk
     # does not fit, the resident door prices the narrowest width and pins
     # the widest that fits (gpuwm.core.streaming.admit_resident_road); this
@@ -4480,11 +4521,13 @@ def memory_gate(plan: dict, *, vram_gib: float | None = None,
         exp, free_bytes=free, vram_gib=vram_gib,
         forcing_interval_seconds=forcing_interval,
         profile=profile)
+    if tile_cap is not None:
+        budget = free
     peak = phases.peak_envelope_bytes
     # The card's budget is the forecast's and the card's alone; the host
     # side is said beside it with its own number (decode clause below).
     verdict = _card_budget_words(phases.verdict(budget))
-    if peak > free:
+    if peak > free and not declared:
         verdict = f"card 0: {verdict}"
     if pool_lease_note:
         verdict = verdict.replace("GiB card budget", "GiB pool lease budget")
@@ -4550,6 +4593,7 @@ def memory_gate(plan: dict, *, vram_gib: float | None = None,
         "free_bytes": free,
         "pool_lease_note": pool_lease_note,
         "budget_bytes": budget,
+        "tile_budget_bytes": tile_cap,
         # Present on every return of this function, so a caller never
         # has to distinguish "the key is absent" from "there was no
         # reason"; None means the probe answered.
@@ -4587,6 +4631,15 @@ def _print_dry_run_fit_advice(args, plan, *, experiment=None):
     """Keep the one-card dry run usable when its optional probe is unavailable."""
     from gpuwm.local_gpu import no_local_gpu
 
+    cap = (plan.get("tiles") or {}).get("vram_budget_bytes")
+    if cap is None:
+        cap = getattr(getattr(experiment, "tiles", None), "vram_budget_bytes", None)
+    if cap is not None:
+        gate = memory_gate(plan, experiment=experiment)
+        print(gate["verdict"])
+        if gate["refuse"]:
+            raise GoRefusal(memory_refusal_text(gate))
+        return
     if getattr(args, "no_memory_gate", False) or no_local_gpu():
         return
     try:
@@ -5008,6 +5061,274 @@ def _prepared_run_bindings(args, config: Path) -> Path | None:
     return bound["experiment_config"]
 
 
+#: How many folders above a checkpoint the run that wrote it keeps its
+#: run-plan record (``events.jsonl``): a plain launch checkpoints into
+#: ``<run>/chain/run/``, the forecast of a ``--prepare-only`` folder into
+#: ``<run>/forecast/chain/run/``.
+_RUN_RECORD_DEPTH = 4
+
+
+def _checkpoint_run_record(checkpoint: Path) -> dict | None:
+    """The run-plan record of the ``gpuwm go`` run that wrote ``checkpoint``.
+
+    Read off the nearest ``events.jsonl`` above the checkpoint that holds a
+    ``resolved_plan`` event: the configuration that run loaded (path,
+    digest and resolved settings) and its run options (the bundle and WPS
+    namelist of a launch on an existing bundle).  A run that prepared its
+    own bundle names it in its prepare stage's ``stage_finished`` event, and
+    a ``--prepare-only`` folder in its ``prepare-only.json``.  ``None`` when
+    no such record is above the checkpoint.
+    """
+
+    folder = checkpoint.parent
+    for _ in range(_RUN_RECORD_DEPTH):
+        events = folder / "events.jsonl"
+        if events.is_file():
+            plan, prepared = None, None
+            try:
+                with events.open(encoding="utf-8") as stream:
+                    for line in stream:
+                        if ('"resolved_plan"' not in line
+                                and '"prepared_root"' not in line):
+                            continue
+                        try:
+                            event = json.loads(line)
+                        except ValueError:
+                            continue
+                        if event.get("event") == "resolved_plan" and plan is None:
+                            plan = event
+                        elif (event.get("event") == "stage_finished"
+                              and event.get("prepared_root")):
+                            prepared = event["prepared_root"]
+            except OSError:
+                plan = None
+            if isinstance(plan, dict):
+                prepare_only = None
+                for above in (folder, *folder.parents[:2]):
+                    prepare_only = _read_prepare_only_record(above)
+                    if prepare_only is not None:
+                        break
+                return {"folder": folder, "plan": plan, "prepared": prepared,
+                        "prepare_only": prepare_only}
+        if folder.parent == folder:
+            break
+        folder = folder.parent
+    return None
+
+
+def _checkpoint_header(checkpoint: Path) -> dict:
+    """``checkpoint``'s restart header, or ``{}`` when it cannot be read here.
+
+    An unreadable checkpoint is the restore's to refuse, in its own words.
+    """
+
+    try:
+        from gpuwm.io.restart import read_restart_header
+
+        header = read_restart_header(checkpoint)
+    except Exception:  # noqa: BLE001 - the restore names the fault
+        return {}
+    return header if isinstance(header, dict) else {}
+
+
+def _json_document(value):
+    from gpuwm.runplan import _jsonable
+
+    return json.loads(json.dumps(value, default=_jsonable))
+
+
+def _flat_settings(value, prefix: str = "") -> dict[str, object]:
+    if isinstance(value, dict):
+        flat: dict[str, object] = {}
+        for key, item in value.items():
+            flat.update(_flat_settings(item, f"{prefix}.{key}" if prefix else str(key)))
+        return flat
+    if isinstance(value, list) and value and all(isinstance(item, dict) for item in value):
+        flat = {}
+        for index, item in enumerate(value):
+            flat.update(_flat_settings(item, f"{prefix}[{index}]"))
+        return flat
+    return {prefix: value}
+
+
+def _setting_differences(config: Path, recorded: dict) -> list[str] | None:
+    """The resolved settings of ``config`` that differ from ``recorded``.
+
+    ``recorded`` is the ``experiment`` document the run that wrote the
+    checkpoint resolved (its ``resolved_plan`` event).  The comparison is
+    of what the model runs, so a comment, the order of keys or a table
+    spelled another way is no difference; each differing setting is named
+    with the run's value and the configuration's.  ``None`` when
+    ``config`` does not load (the load error is the run plan's to say).
+    """
+
+    from gpuwm.experiment import experiment_config_document, load_experiment
+
+    try:
+        launched = _json_document(experiment_config_document(load_experiment(config)))
+    except Exception:  # noqa: BLE001 - the run plan refuses it in its own words
+        return None
+    ran, now = _flat_settings(_json_document(recorded)), _flat_settings(launched)
+    absent = "(not set)"
+    return [f"{key}: the run had {ran.get(key, absent)!r}, {config.name} has "
+            f"{now.get(key, absent)!r}"
+            for key in sorted(set(ran) | set(now))
+            if ran.get(key, absent) != now.get(key, absent)]
+
+
+def _bundle_authority_candidates(prepared: Path, plan: dict, options: dict,
+                                 prepare_only: dict | None) -> list[tuple]:
+    """Every (experiment config, WPS namelist) pair a record says the bundle binds."""
+
+    pairs: list[tuple] = []
+
+    def add(config, wps):
+        if config and wps:
+            pairs.append((Path(config), Path(wps)))
+
+    add(plan.get("config_source"), options.get("wps_namelist"))
+    if prepare_only is not None:
+        add(prepare_only.get("experiment_config"), prepare_only.get("wps_namelist"))
+    for name, keys in (("public-wrapper-result.json", ("portable_bundle",)),
+                       ("proof.json", ("execution_inputs",))):
+        try:
+            document = json.loads((prepared / name).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        for key in keys:
+            table = document.get(key) if isinstance(document, dict) else None
+            if not isinstance(table, dict):
+                continue
+            config, wps = table.get("experiment_config"), table.get("wps_namelist")
+            config = config.get("path") if isinstance(config, dict) else config
+            wps = wps.get("path") if isinstance(wps, dict) else wps
+            add(config, wps)
+    # A bundle moved with its folder still holds its published copies.
+    add(prepared / "experiment.toml", prepared / "namelist.wps")
+    return pairs
+
+
+def _checkpoint_go_run_bindings(args, config: Path) -> Path | None:
+    """The bundle, WPS namelist and configuration a ``gpuwm go`` checkpoint was written under.
+
+    A checkpoint of a ``gpuwm go`` run sits in ``<run>/chain/run/`` (or
+    ``<run>/forecast/chain/run/`` after ``--prepare-only``), and that run's
+    record (``events.jsonl``) names the configuration it loaded, the
+    prepared bundle it ran and the WPS namelist the bundle binds.  Breakage
+    this closes (3.0.15 E2 real cases, RRFS and HRRR 518 x 380 x 49 3 km):
+    ``gpuwm go CONFIG --restart CHECKPOINT`` with the configuration the run
+    was launched with was refused for --prepared-root, then for
+    --wps-namelist, and then, on HRRR, because the user's configuration is
+    not the experiment.toml the HRRR preparation publishes in its bundle
+    ("supplied experiment_config differs from the portable source
+    manifest"), while ``go --help`` said such a checkpoint resumes from its
+    own run folder's bundle.
+
+    The configuration is the run's when its bytes are the ones the run
+    loaded (or the ones its ``--prepare-only`` preparation recorded), or
+    when its resolved settings equal the ones the run recorded; otherwise
+    each differing setting is named.  The bundle's experiment config and
+    WPS namelist are the pair whose digests the checkpoint records.
+    Explicit ``--prepared-root`` and ``--wps-namelist`` are kept as given;
+    a ``--prepared-root`` naming another bundle returns ``None`` and the
+    run plan's own checks speak, unchanged.
+    """
+
+    restart = getattr(args, "restart", None)
+    if restart is None:
+        return None
+    checkpoint = Path(restart).resolve()
+    if not checkpoint.is_file():
+        return None
+    record = _checkpoint_run_record(checkpoint)
+    if record is None:
+        return None
+    plan, folder = record["plan"], record["folder"]
+    options = plan.get("run_options") if isinstance(plan.get("run_options"), dict) else {}
+    prepare_only = record["prepare_only"]
+    prepared = (options.get("prepared_root") or record["prepared"]
+                or (prepare_only or {}).get("prepared_root"))
+    if not prepared or not Path(prepared).is_dir():
+        return None
+    prepared = Path(prepared).resolve()
+    explicit_root = getattr(args, "prepared_root", None)
+    if explicit_root is not None and Path(explicit_root).resolve() != prepared:
+        return None
+
+    launched = _file_sha256(Path(config))
+    known = {plan.get("config_sha256"),
+             ((prepare_only or {}).get("config") or {}).get("sha256")} - {None}
+    if launched not in known:
+        recorded = (plan.get("configuration") or {}).get("experiment")
+        differences = (_setting_differences(Path(config), recorded)
+                       if isinstance(recorded, dict) else None)
+        if differences is None or differences:
+            # Breakage it prevents: a checkpoint resumed under a
+            # configuration other than the one that wrote it.
+            said = ("; ".join(differences[:6])
+                    + (f"; and {len(differences) - 6} more" if len(differences) > 6 else "")
+                    if differences else "its settings could not be compared")
+            raise GoRefusal(
+                f"--restart {checkpoint.name} was written by the run in {folder}, "
+                f"which ran {plan.get('config_source')}; {config} differs from "
+                f"it: {said}. Next: resume with the configuration that wrote "
+                "the checkpoint, or start a fresh run.")
+
+    header = _checkpoint_header(checkpoint)
+    components = header.get("experiment_fingerprint_components")
+    authority = (components.get("authority_sha256")
+                 if isinstance(components, dict) else None) or {}
+    wanted = (authority.get("experiment_config"), authority.get("wps_namelist"))
+    pairs = _bundle_authority_candidates(prepared, plan, options, prepare_only)
+    explicit_wps = getattr(args, "wps_namelist", None)
+    chosen = None
+    for bound_config, bound_wps in pairs:
+        if explicit_wps is not None:
+            bound_wps = Path(explicit_wps)
+        if not (bound_config.is_file() and bound_wps.is_file()):
+            continue
+        if wanted[0] is not None and _file_sha256(bound_config) != wanted[0]:
+            continue
+        if (wanted[1] is not None and explicit_wps is None
+                and _file_sha256(bound_wps) != wanted[1]):
+            continue
+        chosen = (bound_config, bound_wps)
+        break
+    if chosen is None:
+        # Breakage it prevents: a restore bound to files edited after the
+        # run, which the runner refuses only as a digest mismatch that
+        # names neither file.
+        names = ", ".join(sorted({str(path) for pair in pairs for path in pair}))
+        raise GoRefusal(
+            f"--restart {checkpoint.name} was written by the run in {folder} "
+            f"from the prepared bundle {prepared}, and none of the experiment "
+            f"configs and WPS namelists that bundle binds ({names}) still "
+            "carries the digests the checkpoint recorded (experiment config "
+            f"{wanted[0]}, WPS namelist {wanted[1]}): one was edited after the "
+            "run. Next: put back the file the run read, or start a fresh run.")
+
+    elapsed = header.get("elapsed_seconds")
+    stop = (header.get("config") or {}).get("run_seconds")
+    if (isinstance(elapsed, (int, float)) and isinstance(stop, (int, float))
+            and stop > 0 and elapsed >= stop):
+        # Breakage it prevents: a launch that restores the run's last
+        # checkpoint has nothing left to integrate, writes no history, and
+        # exited 1 saying the requested pictures were not produced.
+        raise GoRefusal(
+            f"--restart {checkpoint.name} is the checkpoint at the run's stop "
+            f"({elapsed / 3600:g} h of {stop / 3600:g} h), so nothing is left "
+            "to forecast from it. gpuwm go keeps only the newest checkpoint "
+            "set unless told otherwise. Next: to restart from an earlier "
+            "hour, launch with --keep-checkpoints N (the newest N sets) or "
+            "--keep-checkpoints 0 (every set).")
+
+    if explicit_root is None:
+        args.prepared_root = prepared
+    if explicit_wps is None:
+        args.wps_namelist = chosen[1]
+    return chosen[0]
+
+
 def _file_sha256(path: Path) -> str | None:
     import hashlib
 
@@ -5196,6 +5517,8 @@ def _registered_launch(args, *, config: Path, payload: dict,
         options["devices"] = args.devices
     if getattr(args, "tiles", None) is not None and _prepared_launch(args):
         options["forecast_tiles"] = args.tiles
+    if getattr(args, "edge_hold", None) is not None and _prepared_launch(args):
+        options["edge_hold"] = args.edge_hold
     for key in ("restart", "prepared_root", "wps_namelist"):
         value = getattr(args, key, None)
         if value is not None:
@@ -5241,8 +5564,7 @@ def _registered_launch(args, *, config: Path, payload: dict,
     # What the root's ring will be fed of the source's hydrometeors, and
     # the envelope key that decides it (lateral_bc.hydrometeor_ring_plan).
     from gpuwm.boundary_fields import source_boundary_species
-    from gpuwm.ingest.lateral_bc import hydrometeor_ring_plan
-    ring = hydrometeor_ring_plan(exp.domains[0].run, source_boundary_species(source))
+    ring = runplan._ring_plan(exp, source_boundary_species(source), None, options.get("edge_hold"))
     if ring is not None:
         print(f"go: {ring['sentence']}")
     pinned_line = (transport_note(pinned, pinned_from, fetch.get("transport"))
@@ -5284,13 +5606,16 @@ def _registered_launch(args, *, config: Path, payload: dict,
                 print(note)
         print(f"Output: {output}")
         print("Run: " + printable(["gpuwm", "go", str(config),
+              *(token for key in ("card", "vram_gib", "tiles")
+                if getattr(args, key, None) is not None
+                for token in ("--" + key.replace("_", "-"), str(getattr(args, key)))),
               *([] if args.outdir is None else ["--outdir", str(args.outdir)]),
               *([] if args.data_dir is None else ["--data-dir", str(args.data_dir)]),
               *([] if args.geog_root is None else ["--geog-root", str(args.geog_root)]),
               *([] if flag_transport is None else ["--transport", flag_transport]),
               *(token for binding in options.get("supplement", ())
                 for token in ("--supplement", binding)),
-              *(token for key in ("restart", "prepared_root", "wps_namelist")
+              *(token for key in ("restart", "prepared_root", "wps_namelist", "edge_hold")
                 if getattr(args, key, None) is not None
                 for token in ("--" + key.replace("_", "-"), str(getattr(args, key)))),
               *([] if args.render_products is None else ["--products", args.render_products]),
@@ -5634,6 +5959,8 @@ def _at_flag_tiles(args, config: Path, payload: dict) -> tuple[Path, dict]:
         # Pinned tilings and store choices ride along under 'on'; 'auto' and
         # 'off' take the bare mode, which is what the planner decides from.
         table = dict(raw.get("tiles") or {}) if mode == "on" else {}
+        if mode == "auto" and "vram_budget_bytes" in (raw.get("tiles") or {}):
+            table["vram_budget_bytes"] = raw["tiles"]["vram_budget_bytes"]
         table["mode"] = mode
         raw["tiles"] = table
 
@@ -5739,6 +6066,29 @@ def _at_flag_lake_ice(args, config: Path, payload: dict) -> tuple[Path, dict]:
     print(f"go: --lake-ice {choice}: {config} re-stated with [ingest] "
           f"gfs_lake_ice = '{choice}', as {out}")
     return out, loaded
+
+
+def _at_flag_edge_hold(args, config: Path, payload: dict) -> tuple[Path, dict]:
+    """Only a specified root reads a source boundary. Live nests take their parent's state."""
+    km = getattr(args, "edge_hold", None)
+    if km is None:
+        return config, payload
+    key = "lbc_hydrometeor_envelope_km"
+    fetch = payload.get("fetch")
+    if _prepared_launch(args):
+        # The prepared runner receives the override beside the sealed TOML.
+        return config, payload
+    if ("case_data" in payload or not payload.get("domain")
+            or not isinstance(fetch, dict) or not {"source", "cycle"} <= fetch.keys()):
+        raise GoRefusal(f"--edge-hold needs a fetching config. Set {key} = {km} "
+                        "in [shared] before preparing the run.")
+
+    def edit(raw):
+        raw.setdefault("shared", {})[key] = km
+
+    return _restated_fetching_config(
+        args, config, fetch, flag=f"--edge-hold {km:g}",
+        subdir=Path("edge-hold") / str(km), edit=edit)
 
 
 def _at_flag_lake_state(args, config: Path, payload: dict) -> tuple[Path, dict]:
@@ -5915,6 +6265,15 @@ def _streams_instead(args, gate: dict, config: Path,
           "(identical output; --tiles off restores the refusal)")
     args.tiles = "auto"
     return _at_flag_tiles(args, Path(config), payload)
+
+
+def _refuse_prepared_store(args) -> None:
+    """``--prepared-store`` belongs to the recipe door; a one-run launch refuses it by name."""
+    from gpuwm.ensemble.prepared_store import StoreRefusal, refuse_outside_recipe
+    try:
+        refuse_outside_recipe(args)
+    except StoreRefusal as refusal:
+        raise GoRefusal(str(refusal)) from None
 
 
 #: The execution request a ``--prepare-only`` launch leaves beside the
@@ -6322,6 +6681,7 @@ def _prepared_readiness(args, *, config: Path, payload: dict) -> int:
     # run folder's generated config when the launched one is what that
     # folder ran (the same binding the launch itself makes).
     bound = (_checkpoint_run_bindings(args, config)
+             or _checkpoint_go_run_bindings(args, config)
              or _prepared_run_bindings(args, config))
     document, code = stage_cli.readiness_for_bundle(Path(args.prepared_root),
         experiment_config=bound or config,
@@ -6357,10 +6717,10 @@ _KERNEL_PREWARM: dict = {}
 #: A healthy child is done by then (2-29 s from its spawn on cold RTX PRO 6000
 #: boxes, and it starts before the fetch); the forecast compiles its own plan
 #: on every core anyway (kernel_prewarm.start_plan in each prepared runner).
-#: THE BREAKAGE (WOOF customer-shape gates 2026-10-26, gpuwm 2.9.7 image
+#: THE BREAKAGE (WOOF regional gates 2026-10-26, gpuwm 2.9.7 image
 #: b9f2d801): a child that printed nothing after its first line held the
 #: forecast for the old 300 s bound on two cold boxes (gfs-regional-3km
-#: run_7598e0f80ef30547, ecmwf-regional-12-3 run_9b996f4a5cad6e89); the
+#: the recorded run, a regional IFS run); the
 #: forecast then ran in 8.8 s and 22 s.  Past this bound the child's stacks
 #: go to kernel-prewarm.log and its process group is stopped.
 _KERNEL_PREWARM_WAIT_S = 30.0
@@ -6656,6 +7016,10 @@ def _go_wrfinput(args) -> int:
 @_ledger_main
 def go_main(args, *, observer=None) -> int:
     """Choose native WRF handoff or the existing CONFIG preparation chain."""
+    if getattr(args, "hosts", None):
+        # [devices] hosts (EXPERIMENTAL): the forecast runner this door starts
+        # reads it (gpuwm.prepared_single_domain_forecast --hosts).
+        os.environ["GPUWM_HOSTS"] = str(args.hosts)
     from gpuwm.wrfinput_go import refuse_unrouted_go_controls
     if getattr(args, "wrfinput", None) is not None:
         from gpuwm.wrfinput_go import launch
@@ -6665,11 +7029,31 @@ def go_main(args, *, observer=None) -> int:
             refuse_unrouted_go_controls(args)
         except ValueError as error:
             raise GoRefusal(str(error)) from error
+    _refuse_missing_kernel_pack(args)
     # A dry run, or a launch refused before it claims a run folder, leaves
     # nothing beside CONFIG (gpuwm.ensemble.wofs_recipe.expansion_scope).
     from gpuwm.ensemble.wofs_recipe import expansion_scope
     with expansion_scope(args):
         return _go_config_main(args, observer=observer)
+
+
+def _refuse_missing_kernel_pack(args) -> None:
+    """With ``GPUWM_KERNEL_PACK_REQUIRED=1``, refuse before any fetch when no prebuilt pack serves this compiler.
+
+    A box whose image promises its kernels prebuilt sets it: an engine install whose CuPy and NVRTC no pack was
+    built for (cupy-cuda12x beside NVRTC 13.2 on a storm-scale ensemble box, 10 Dec 2026) otherwise compiled
+    every kernel the shipped images lack inside step 1 (13.7-56.0 s on five members), after a preparation of
+    minutes.  Unset (the default) the run goes on and the pre-warm reports the same status in its log and in
+    the run's timeline (``boot.kernel_pack``).
+    """
+    from gpuwm.kernel_aot import REQUIRED_ENV, pack_required, pack_status
+
+    if getattr(args, "dry_run", False) or not pack_required():
+        return
+    status = pack_status()
+    if status.get("status") == "mismatched":
+        raise GoRefusal(f"{status['reason']}; {REQUIRED_ENV} is set, so this box refuses to compile them inside "
+                        f"the first step. Next: {status['remedy']}")
 
 
 @_cyclone_go_scope
@@ -6806,6 +7190,24 @@ def _go_config_main(args, *, observer=None) -> int:
         enabled = os.environ.get("GPUWM_VERIFY_VISUALS", "1").lower() not in ("0", "false", "off")
     from gpuwm.ensemble.door import request_for_config, production_run_scope
     from gpuwm.ensemble.runtime_context import current_session
+    if getattr(args, "roster", None) is not None or getattr(args, "roster_rows", None) \
+            or getattr(args, "roster_donor", None) is not None:
+        # EXPERIMENTAL: a gpuwm.roster.v1 roster's regional rows become this
+        # config's member-roster recipe, written beside it (roster_door.plan).
+        from gpuwm.ensemble import roster_door
+        try:
+            roster_door.expand(args)
+        except roster_door.RosterRefusal as refusal:
+            raise GoRefusal(str(refusal)) from None
+        if getattr(args, "_roster_groups_code", None) is not None:
+            # The roster's rows ran as several runs, each its own gpuwm go (roster_door.run_groups).
+            return args._roster_groups_code
+    # Recipes return before the single-trajectory launch. Apply this once
+    # to the resolved root, before the member configs are expanded.
+    if getattr(args, "edge_hold", None) is not None:
+        import tomllib
+        path = Path(args.config)
+        _at_flag_edge_hold(args, path, tomllib.loads(path.read_text(encoding="utf-8")))
     inherited = current_session()
     from gpuwm.ensemble import recipe_door
     try:
@@ -6832,7 +7234,12 @@ def _go_config_main(args, *, observer=None) -> int:
         from gpuwm.ensemble.restart_roster import resume_prepared_roster
         _hydro_cycle_applied(args)
         with _checkpoint_retention(getattr(args, "keep_checkpoints", None)):
-            return resume_prepared_roster(args, request, observer=observer)
+            code = resume_prepared_roster(args, request, observer=observer)
+        if code == 0:
+            # A member-roster run resumed from its sealed restart files its members as a fresh run does.
+            from gpuwm.ensemble import roster_door
+            roster_door.file_resumed(args)
+        return code
     from gpuwm.ensemble import member_inputs
     if getattr(args, "prepare_only", False) and not (
             request is not None and (request.recipe is not None
@@ -6843,6 +7250,7 @@ def _go_config_main(args, *, observer=None) -> int:
         # member on the recipe route below.  Breakage it prevents: this branch
         # prepared member 0 alone and exited 0, so a multi-model roster could
         # not be prepared outside a card hold.
+        _refuse_prepared_store(args)
         with memory_gate_override(getattr(args, "no_memory_gate", False)), verification_scope(enabled):
             return _go_launch(args, observer=observer)
     # A plain member count (N > 1, no recipe named) is given real members
@@ -6864,13 +7272,19 @@ def _go_config_main(args, *, observer=None) -> int:
         from gpuwm.core.resident_admission import memory_gate_override as _gate
         try:
             with _gate(getattr(args, "no_memory_gate", False)), verification_scope(enabled), _each_advisory_once():
-                return _go_recipe(args, request, observer=observer)
+                code = _go_recipe(args, request, observer=observer)
+            if code == 0 and getattr(args, "_roster_plan", None) is not None:
+                from gpuwm.ensemble import roster_door
+                roster_door.file_after_run(args)
+            return code
         except recipe_door.RecipeRefusal as refusal:
             raise GoRefusal(str(refusal)) from None
 
+    _refuse_prepared_store(args)
     with memory_gate_override(getattr(args, "no_memory_gate", False)), verification_scope(enabled), \
             _each_advisory_once(), production_run_scope(request,
                 output_directory=getattr(args, "outdir", None) or Path(args.config).with_suffix(""),
+                render_products=getattr(args, "render_products", None),
                 **({"restart_roster": args.restart_roster}
                    if getattr(args, "restart_roster", None) is not None else {})):
         return _go_launch(args, observer=observer)
@@ -7247,6 +7661,7 @@ def _go_launch(args, *, observer=None) -> int:
     prepared_here = (None if "case_data" in payload
                      else _resume_prepare_only(args, config))
     resumed_config = (_checkpoint_run_bindings(args, config)
+                      or _checkpoint_go_run_bindings(args, config)
                       or _prepared_run_bindings(args, config)
                       or prepared_here)
     if ("case_data" in payload or getattr(args, "prepared_root", None) is not None
@@ -8364,6 +8779,8 @@ def _add_go_arguments(parser) -> None:
     """Every argument of ``gpuwm go``, spelled once for ``go`` and ``ensemble``."""
     from gpuwm.output_formats import add_arguments
     add_arguments(parser)
+    from gpuwm.parent_strip import add_strip_arguments
+    add_strip_arguments(parser)
     from gpuwm.ocean.settings import add_arguments as add_wave_arguments
     add_wave_arguments(parser)
     import argparse
@@ -8426,7 +8843,11 @@ def _add_go_arguments(parser) -> None:
                         help=f"forecast duration when creating a domain (default {_wofs.DEFAULT_HOURS} h)")
     parser.add_argument("--extent-km", type=float, default=_wofs.DEFAULT_EXTENT_KM,
                         help=f"domain width when creating a domain (default {_wofs.DEFAULT_EXTENT_KM:g} km)")
-    parser.add_argument("--card", default=None, help="target card for domain sizing, e.g. 16gb")
+    from gpuwm.cli_numbers import positive_float
+    parser.add_argument("--card", default=None,
+                        help="target card for domain sizing and tiled execution, e.g. 16gb")
+    parser.add_argument("--vram-gib", type=positive_float,
+                        help="card capacity in GiB for tiled execution")
     parser.add_argument("--wind-amplitude", type=float, default=_wofs.DEFAULT_WIND_AMPLITUDE,
                         help="fill uniform U/V amplitude in m/s; 0 disables it")
     parser.add_argument("--era5-provider", choices=("arco", "cds"), default=None)
@@ -8458,6 +8879,10 @@ def _add_go_arguments(parser) -> None:
     add_arguments(parser)
     add_stochastic_arguments(parser)
     add_recipe_arguments(parser)
+    from gpuwm.ensemble.roster_door import add_arguments as add_roster_arguments
+    add_roster_arguments(parser)
+    from gpuwm.ensemble.prepared_store import add_arguments as add_store_arguments
+    add_store_arguments(parser)
     parser.add_argument("--branch-from", type=Path, default=None, metavar="PARENTS",
                         help="branch members from saved checkpoints in a parent-list JSON")
     parser.add_argument("--cards", default="all", metavar="all|0,1",
@@ -8488,9 +8913,12 @@ def _add_go_arguments(parser) -> None:
         option="--outdir")
     parser.add_argument("--restart", type=Path, default=None, metavar="CHECKPOINT",
                         help="continue an existing checkpoint into fresh output; a "
-                             "checkpoint gpuwm go wrote resumes from its own run "
-                             "folder's prepared bundle, other prepared-cache "
-                             "checkpoints also need --prepared-root")
+                             "checkpoint gpuwm go wrote resumes, under the config "
+                             "the run was launched with, from the prepared bundle "
+                             "and WPS namelist its run folder records; other "
+                             "prepared-cache checkpoints also need --prepared-root. "
+                             "go keeps only the newest checkpoint set unless "
+                             "launched with --keep-checkpoints N (0 keeps every set)")
     parser.add_argument("--prepare-only", action="store_true",
                         help="fetch and stream prepared inputs without starting a forecast; "
                              "its disk check admits the download and the preparation, and "
@@ -8641,6 +9069,12 @@ def _add_go_arguments(parser) -> None:
                              "and run nothing")
     parser.add_argument("--devices", type=int, default=None, metavar="N",
                         help="resident slab count; replaces [devices] count")
+    parser.add_argument("--hosts", default=None, metavar="HOST:CARDS,...",
+                        help=("EXPERIMENTAL: run the [devices] split's ranks on several machines, "
+                              "e.g. hostA:0-7,hostB:0-7: one rank per card listed, the first host "
+                              "is this one, the others are started over ssh with the same command "
+                              "and need the same installation and inputs at the same paths and "
+                              "NCCL (nvidia-nccl-cu13); replaces [devices] count and ids"))
     parser.add_argument("--no-memory-gate", action="store_true",
                         dest="no_memory_gate",
                         help="skip the before-launch memory check that "

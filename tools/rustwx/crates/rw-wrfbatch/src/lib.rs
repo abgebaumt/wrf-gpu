@@ -37,6 +37,8 @@ pub mod ensemble_reduce;
 pub mod sfire;
 pub mod fire_observations;
 pub mod snowfall;
+pub mod nbm_slr;
+pub mod ptype_series;
 mod visibility;
 mod source_memo;
 pub mod domain_naming;

@@ -321,7 +321,7 @@ def test_preparation_profile_uses_noise_batch_donor_variant(tmp_path):
 def test_physical_unit_noise_is_scaled_to_each_channel():
     # Breakage it prevents: SphericalGaussian(0.001) in physical units put +-0.001 kg/kg on
     # SFNO's q50 (878x its normalisation std) and its one member forecast 10-18 m/s winds
-    # from a 2.7 m/s calm by +6 h (WOOF run_e6a68e7fcc4ed58f).
+    # from a 2.7 m/s calm by +6 h (a recorded run).
     torch = pytest.importorskip("torch")
 
     class UnitNoise:

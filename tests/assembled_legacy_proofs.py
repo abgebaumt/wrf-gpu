@@ -3,7 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 
-SOURCE_EXTENSION_SHA = '94a6aea5803733717d79ff662592a881450929262fce485e4769bfa6843f7d59'
+SOURCE_EXTENSION_SHA = 'de450a194b93fdcaa4650e953bc79dea0ae71f6cc60a2bd8adb79fdb21446fc6'
 DIFFUSION_CACHE_EXTENSION_SHA = "7c25859ca56cc0bece13349224df0e20d4633ba01829bf8fafda2c4cbece6400"
 
 PROOF_SHAS = {
@@ -264,7 +264,11 @@ def _source_extension(root, name, before, after, schema=None):
         # (whose dycore.py is the previous seal's after-pin) against 32c0ee8df0, zero differing words in all three
         # families on an RTX 5090 (sm_120), CuPy 14.2.0, NVRTC 13.4, GPUWM_NUMERICS=strict; no pin changes.
         # Previously 143cc666e0.
-        assert replay["base"] == "86fb42f05dc0170d66542529b87289a0e5cb6ef6"
+        # Re-measured for 3.0.15 E3 (12 Dec 2026) after cb694668ea (KF-CuP strict) and 9e9ce3ed86 (one stable function
+        # per symbol) moved the loader: base 32c0ee8df0 (whose loader is the previous seal's after-pin) against
+        # 885bd9d549, zero differing words in all three families on an RTX 5090 (sm_120), CuPy 14.2.0, NVRTC 13.4,
+        # GPUWM_NUMERICS=strict; no pin changes. Previously 86fb42f05d.
+        assert replay["base"] == "32c0ee8df0e97d4e41b3a02148def8c63dd0c80a"
         assert replay["measurements"] == measured["measurements"]
         assert replay["numerics"] == "strict"
         assert replay["generator"] == "tools/assembled_legacy_replay.py"

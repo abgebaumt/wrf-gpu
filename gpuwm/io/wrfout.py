@@ -59,7 +59,7 @@ from gpuwm.io.history_layout import (
     live_state_history_fields as _live_state_history_fields,
 )
 
-from gpuwm.io.netcdf_serialization import NETCDF4_IO_LOCK
+from gpuwm.io.netcdf_serialization import NETCDF4_IO_LOCK, netcdf4_session
 from gpuwm.io.wrf_input_history_schema import (WRF_INPUT_HISTORY_ROWS,
     WRF_INITIALIZED_HISTORY_ROWS, WRF_GNU_RANDOM_SEED_WORDS)
 
@@ -1686,9 +1686,18 @@ class WrfoutWriter:
             fsync_file(self._temp_path)
             from gpuwm.output_identity import PublicationFile
             self._publication_file = PublicationFile(self._temp_path)
-            validate_wrfout_file(
-                self._temp_path, inventory=inventory, shapes=shapes,
-                times=times)
+            # The publish check reopens the tape with netCDF4: one thread in
+            # HDF5 at a time (gpuwm.io.netcdf_serialization).  THE BREAKAGE:
+            # 3.0.15 E4 rc 139 with no message -- the synchronous history
+            # writer on the run's main thread (runtime.write_case_output)
+            # validating here, unlocked, while the member-column store
+            # validated its frame under the lock: SIGSEGV/SIGBUS in 4 of 4
+            # reruns of the SPP checkpoint gate on a home RTX 5090.  A caller
+            # already holding the (re-entrant) lock keeps it.
+            with netcdf4_session():
+                validate_wrfout_file(
+                    self._temp_path, inventory=inventory, shapes=shapes,
+                    times=times)
             self._publication_file.check_validated()
             if getattr(self, "_retain_identity_handle", False):
                 # Finish identity outside the NetCDF lock, after releasing
@@ -2433,8 +2442,12 @@ class AsyncDomainWrfoutWriter:
                                 snapshot_budget -= int(value.nbytes)
                                 aliases[key] = cp.array(value, copy=True, order="C")
                             else:
-                                source = (value if value.flags.c_contiguous
-                                          else cp.ascontiguousarray(value))
+                                # The gather runs on the stream that
+                                # downloads it: made on self.stream it was
+                                # read before it was filled (zeros).
+                                with producer:
+                                    source = (value if value.flags.c_contiguous
+                                              else cp.ascontiguousarray(value))
                                 memory = cp.cuda.alloc_pinned_memory(int(source.nbytes))
                                 host = np.frombuffer(
                                     memory, dtype=source.dtype,

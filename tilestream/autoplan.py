@@ -1416,7 +1416,27 @@ class Plan:
 
 def _prepared_memory_basis(fp: Footprint) -> str:
     """Describe the actual itemized costs in a prepared-buffer refusal."""
-    fixed = fp.prepared_memory.fixed_terms()
+    memory = fp.prepared_memory
+    fixed = memory.fixed_terms()
+    if getattr(memory, "snapshot_road", False):
+        # The offline child of `gpuwm downscale`: its whole state and physics
+        # driver are built on the card first (gpuwm.core.prepared_tile_memory).
+        whole = fixed["resident_snapshot_bytes"] / GIB
+        where = (
+            f"built on the card before its store is filled and given back "
+            f"before the tile buffers are built (that build costs "
+            f"{memory.build_bytes() / GIB:.2f} GiB with the fill slab, the CUDA "
+            f"context and the residual allowance, whatever the tiles)"
+            if getattr(memory, "snapshot_released", False) else
+            "kept on the card beside the tile buffers")
+        return (
+            f"The itemized envelope of this child includes {whole:.2f} GiB for "
+            f"its whole-domain state and physics driver, {where}; "
+            f"{fixed['cuda_context_bytes'] / GIB:.2f} GiB for the CUDA context, "
+            f"{(fixed['k_tables_bytes'] + fixed['physics_tables_bytes']) / GIB:.2f} "
+            f"GiB of shared lookup tables, each buffer's state, step workspace "
+            f"and column workspace, and {fixed['unmodelled_bytes'] / GIB:.2f} GiB "
+            f"of residual allowance.")
     return (
         f"The itemized envelope includes {fixed['template_resident_bytes'] / GIB:.2f} "
         f"GiB for the retained loader template, "
@@ -1677,11 +1697,17 @@ def plan(cfg, machine: Machine, *, footprint: Footprint | None = None,
                 f"from a forced edge or no more than the halo's {halo} "
                 f"cells from it, for the {band}-cell relaxation zone)"
                 if band > 0 else "")
+        memory = fp.prepared_memory
+        build = (memory.build_bytes()
+                 if getattr(memory, "snapshot_released", False) else None)
+        costs = (f"one buffer of it already costs {floor / GIB:.2f} GiB"
+                 if build is None or build < floor else
+                 f"building the child whole on the card, before any tile, "
+                 f"already costs {build / GIB:.2f} GiB")
         raise CannotPlan(
             f"no tile fits in {vram_budget / GIB:.2f} GiB of VRAM: the "
             f"smallest legal compute window at halo {halo}{zone} is "
-            f"{window} and one buffer of it already costs "
-            f"{floor / GIB:.2f} GiB"
+            f"{window} and {costs}"
             f"{cost_basis}",
             "vram", dict(vram_budget=vram_budget, floor_bytes=floor))
 

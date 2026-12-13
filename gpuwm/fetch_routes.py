@@ -40,6 +40,7 @@ as printed.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
@@ -55,7 +56,7 @@ from time import perf_counter
 from types import MappingProxyType
 from typing import Mapping, Sequence
 
-from gpuwm import fetch_endpoints, fetch_pool, source_adapters
+from gpuwm import fetch_endpoints, fetch_pool, fetch_store, source_adapters
 from gpuwm.fetch_endpoints import Endpoint
 from gpuwm.filesystem_paths import io_path as _io_path
 from gpuwm.filesystem_paths import replace_file_with_retry
@@ -152,7 +153,11 @@ ROUTE_TABLE_SHA256 = (
     # file-name change), the later one refused by name.
     # Moved by refs/engine-refs-domains: the rrfs-ens-ak, -hi and -pr member
     # routes (Alaska polar-stereographic, Hawaii and Puerto Rico Mercator).
-    "6a7736d7c14dea4655d772e289d16b176bb5b76567bab7d1b090d95b8feb3f09"
+    # Moved by default-start/arwen: gfs-pressure takes only the records its
+    # mapping binds (record_index) and its ladder is GFS 0.25's own (hourly
+    # to f120, 3-hourly to f384), for an HRRR start under GFS edges.
+    # Moved by 3.0.15: the rows' "why" texts name no recorded run (the routes are unchanged).
+    "5fac64f6cc73296a19cd300deca4e6684ba1c22cd67cb0679dd67ee5b49e0d8c"
 )
 
 #: Sources whose acquisition predates the route table and keeps its own
@@ -2714,7 +2719,7 @@ def _recovery_path(out: Path, obj: PlannedObject) -> Path:
 #: as RRFS v1's), so it is read with ``.get``: absent on both sides is a
 #: match.  Indexing it raised KeyError on every profile-less request that met
 #: a receipt -- an ensemble member reusing another member's download
-#: (WOOF 2026-11-01 run_f6d6c7bb888f5f85, "member 5's preparation failed:
+#: (a run on 2026-11-01, "member 5's preparation failed:
 #: KeyError: 'record_profile'") and every managed retry.
 _RECOVERY_IDENTITY_KEYS = ("source", "cycle", "host", "member", "record_profile")
 
@@ -2823,7 +2828,8 @@ def _request_identity(plan: FetchPlan) -> dict:
 def check_prior_request(out: Path, plan: FetchPlan | None = None, *,
                         source: str | None = None, cycle: datetime | None = None,
                         host: str | None = None, member: str | None = None,
-                        source_parameters: str | None = None) -> None:
+                        source_parameters: str | None = None,
+                        record_profile: str | None = None) -> None:
     """Refuse two requests in one directory, also during managed cache selection.
 
     The explicit identity form checks the same source/cycle/host/member
@@ -2831,7 +2837,8 @@ def check_prior_request(out: Path, plan: FetchPlan | None = None, *,
     """
     out = _io_path(out)
     if plan is not None:
-        if any(value is not None for value in (source, cycle, host, member, source_parameters)):
+        if any(value is not None for value in (source, cycle, host, member, source_parameters,
+                                                record_profile)):
             raise ValueError("Supply a fetch plan or request identity, not both")
         wanted = _request_identity(plan)
         route = plan.route
@@ -2847,6 +2854,8 @@ def check_prior_request(out: Path, plan: FetchPlan | None = None, *,
         parameters = resolve_parameters(route, source_parameters)
         if parameters:
             wanted["source_parameters"] = parameters
+        if record_profile:
+            wanted["record_profile"] = record_profile
 
     def differs(recorded: dict, key: str) -> bool:
         if key == "source_parameters":
@@ -2989,6 +2998,20 @@ def run_plan(plan: FetchPlan, *, out: Path, force: bool = False,
     # substitutes its own transport (an offline replay, a standby store)
     # keeps moving whole objects, as it always has.
     records = downloader is None or bool(getattr(downloader, "route_transport", False))
+    # ONE COPY PER BOX (gpuwm.fetch_store): an object another fetch on this
+    # box already moved is linked from the store, and one it is moving now
+    # is waited for, not downloaded a second time.  The route's own
+    # transports only: a substituted transport or opener (an offline
+    # replay, a standby store) is not the published object.
+    store = (fetch_store.store_root(out) if records and opener is None else None)
+    if store is not None:
+        try:
+            store.mkdir(parents=True, exist_ok=True)
+            fetch_store.prune(store)
+        except OSError as error:
+            progress(f"fetch {plan.source_id}: the box store {store} is not usable ({error}); "
+                     "fetching into this folder alone")
+            store = None
 
     # Verify files across the available cores. Unrecorded files can be
     # adopted against the host; their HEAD/index responses are capped at
@@ -3026,13 +3049,17 @@ def run_plan(plan: FetchPlan, *, out: Path, force: bool = False,
             reuse[obj.relpath] = known
         else:
             pending.append(obj)
+    slots = {obj.relpath: _box_store_slot(store, plan, obj) for obj in pending}
+    # Objects the box store already holds ask no host anything.
+    asking = [obj for obj in pending
+              if slots[obj.relpath] is None or fetch_store.stored_entry(slots[obj.relpath]) is None]
 
     # AHEAD of the transfers, not behind them: the throughput rung is
     # asked which of the pending objects it already holds, and each one
     # that it does takes it.  See _probe_transfer_ladders.
     if lead_gate is None:
         promoted, probe_receipt = _probe_transfer_ladders(
-            plan, pending, workers=workers, progress=progress,
+            plan, asking, workers=workers, progress=progress,
             probe=(fetch_endpoints.object_available if probe is None
                    else probe))
     else:
@@ -3092,32 +3119,39 @@ def run_plan(plan: FetchPlan, *, out: Path, force: bool = False,
 
         def _get(obj=obj, dest=dest, magic=magic, relpath=obj.relpath,
                  role=obj.role, lead=obj.lead, rungs=rungs,
-                 group=groups[len(jobs)]) -> dict:
+                 group=groups[len(jobs)], slot=slots.get(obj.relpath)) -> dict:
             if lead_gate is not None:
                 rungs = _headed(rungs, lead_gate(group))
             if dest.exists():
                 from gpuwm.fetch_guard import quarantine
                 aside = quarantine(dest)
                 progress(f"fetch {plan.source_id}: moved rejected file aside to {aside.name}")
-            while True:
-                try:
-                    entry = _download_along_ladder(
-                        plan, obj, dest, magic=magic, fetch=fetch,
-                        opener=opener, progress=progress, ladder=rungs,
-                        records=records)
-                except ValueError as error:
-                    # A payload that did not verify, or every rung
-                    # refusing it once its own retries are spent.  A
-                    # HEAD can answer before the server has finished
-                    # writing, so under the gate it is asked again next
-                    # round until the lead's late time.
-                    if lead_gate is None:
-                        raise
-                    rungs = _headed(rungs, lead_gate.refetch(group, error))
-                    continue
-                break
-            entry = {**entry, "relpath": relpath, "role": role, "lead": lead,
-                     "reused": False, "adopted": False, "downloaded": True}
+
+            def download(rungs=rungs) -> dict:
+                while True:
+                    try:
+                        return _download_along_ladder(
+                            plan, obj, dest, magic=magic, fetch=fetch,
+                            opener=opener, progress=progress, ladder=rungs,
+                            records=records)
+                    except ValueError as error:
+                        # A payload that did not verify, or every rung
+                        # refusing it once its own retries are spent.  A
+                        # HEAD can answer before the server has finished
+                        # writing, so under the gate it is asked again next
+                        # round until the lead's late time.
+                        if lead_gate is None:
+                            raise
+                        rungs = _headed(rungs, lead_gate.refetch(group, error))
+
+            if slot is None:
+                entry = {**download(), "reused": False, "adopted": False, "downloaded": True}
+            else:
+                entry = fetch_store.through(
+                    slot, dest, download, name=f"fetch {plan.source_id}: {obj.relpath}",
+                    publish=lambda landed, obj=obj: _store_keyed(obj, landed),
+                    stopped=fetch_pool.raise_if_stopped, progress=progress)
+            entry = {**entry, "relpath": relpath, "role": role, "lead": lead}
             _write_json(_recovery_path(out, obj), {
                 "request": _request_identity(plan), "key": obj.key, "file": entry})
             return entry
@@ -3156,7 +3190,9 @@ def run_plan(plan: FetchPlan, *, out: Path, force: bool = False,
         + (f", member {plan.member}" if plan.member else "")
         + (f"; {behind} behind it" if behind else "")
         + (f"; {adopted} adopted" if adopted else "")
-        + (f"; {reused} already present" if reused else ""))
+        + (f"; {reused} already present" if reused else "")
+        + (f"; {len(pending) - len(asking)} in the box store"
+           if len(pending) > len(asking) else ""))
 
     # WHAT IT IS DOING, per object, as the verified prefix grows.  The
     # measured shape of this finding: a 792 MB hrrr-prs request printed
@@ -3215,12 +3251,33 @@ def run_plan(plan: FetchPlan, *, out: Path, force: bool = False,
             _write_sha256sums(out, admitted, composed_so_far)
             on_lead(lead, [], composed_lead)
 
+    # START NEEDS FIRST, as posted: the preparation beside this fetch starts
+    # on its start time and first edge (the first two leads), so those move
+    # first, on the whole socket budget, and the rest of the window after.
+    # The breakage it prevents (a storm-scale ensemble's centre member at
+    # 518 x 380 x 49, 11 Dec 2026, a 16 GB card): with 17 GFS leads moving ten at a time,
+    # f006 landed at 123.8 s with the rest of the first ten, and the
+    # preparation could not start before it.
+    head = _start_need_prefix(groups, plan.leads) if on_lead is not None else 0
     try:
-        entries, receipt = fetch_pool.run_transfers(
-            jobs, workers=workers, on_admitted=_admitted, monitor=monitor,
-            # A host's table row may widen a default pool while it serves
-            # slowly; an asked-for --fetch-workers is kept exactly.
-            widen=file_workers is None)
+        monitor.begin(files=[(job.name, job.expected_bytes) for job in jobs])
+        phases = ((0, jobs[:head]), (head, jobs[head:])) if 0 < head < len(jobs) else ((0, jobs),)
+        parts = []
+        for offset, part in phases:
+            if offset:
+                wait = LATER_LEADS_AFTER.get()
+                if wait is not None:
+                    wait()
+            parts.append(fetch_pool.run_transfers(
+                part, workers=workers, monitor=monitor,
+                on_admitted=(lambda index, entry, offset=offset: _admitted(index + offset, entry)),
+                # A host's table row may widen a default pool while it serves
+                # slowly; an asked-for --fetch-workers is kept exactly.
+                widen=file_workers is None))
+        entries = [entry for part_entries, _ in parts for entry in part_entries]
+        receipt = _joined_pool_receipts([part_receipt for _, part_receipt in parts])
+        if len(parts) > 1:
+            receipt["start_needs_first"] = {"files": head, "wall_seconds": parts[0][1]["wall_seconds"]}
     finally:
         monitor.close()
         counter.close()
@@ -3263,6 +3320,84 @@ def _companion_cache_slot(plan: FetchPlan, obj) -> Path | None:
     remote = PurePosixPath(str(obj.key or obj.relpath))
     folder = PurePosixPath(*remote.parts[-3:-1]) if len(remote.parts) >= 3 else PurePosixPath(plan.source_id)
     return Path(plan.companion_cache, *folder.parts, f"sel-{selection}", remote.name)
+
+
+#: A callable the as-posted fetch waits on between its start needs and the
+#: rest of its window: another start need moving beside it (the staged
+#: chain's separate start analysis, ``runplan._InitialFetch.wait``).  The
+#: breakage it prevents (518 x 380 x 49 at 3 km, 11 Dec 2026): with GFS's later leads
+#: sharing the link, the HRRR analysis landed at about 85 s although GFS's
+#: start leads were down at 26.8 s, and the preparation waits for both.
+LATER_LEADS_AFTER: contextvars.ContextVar = contextvars.ContextVar(
+    "gpuwm_fetch_later_leads_after", default=None)
+
+
+def _start_need_prefix(groups: Sequence[int], leads: Sequence[int]) -> int:
+    """How many leading jobs belong to the window's first two leads (start and first edge), or 0.
+
+    0 when the window has two leads or fewer, or when those jobs are not a
+    prefix of the plan's order (the admitted prefix is kept in plan order).
+    """
+
+    if len(leads) <= 2:
+        return 0
+    needs = set(leads[:2])
+    head = 0
+    while head < len(groups) and groups[head] in needs:
+        head += 1
+    return head if all(group not in needs for group in groups[head:]) else 0
+
+
+def _joined_pool_receipts(receipts: Sequence[dict]) -> dict:
+    """One pool receipt for transfers run in phases (sums, merged maps, the slowest width)."""
+
+    if len(receipts) == 1:
+        return receipts[0]
+    joined = dict(receipts[-1])
+    for key in ("files", "bytes", "wall_seconds", "modeled_serial_seconds"):
+        joined[key] = sum(receipt.get(key) or 0 for receipt in receipts)
+    for key in ("streams_used", "connection_slots_per_file", "host_caps", "host_widened"):
+        merged = {}
+        for receipt in receipts:
+            merged.update(receipt.get(key) or {})
+        if merged or key in joined:
+            joined[key] = merged
+    joined["workers_effective"] = max(receipt.get("workers_effective") or 0 for receipt in receipts)
+    joined["wall_seconds"] = round(joined["wall_seconds"], 6)
+    joined["modeled_serial_seconds"] = round(joined["modeled_serial_seconds"], 6)
+    joined["effective_speedup"] = (round(joined["modeled_serial_seconds"] / joined["wall_seconds"], 2)
+                                   if joined["wall_seconds"] > 0 else None)
+    return joined
+
+
+def _box_store_slot(store: Path | None, plan: FetchPlan, obj) -> Path | None:
+    """Where ``obj`` lives in the box store (:mod:`gpuwm.fetch_store`), or None.
+
+    Keyed by the source, the object's host-independent key and every part of
+    the selection that decides its bytes (the record declaration, an archive
+    member and its ordinal).  A further supplement that rides an explicit
+    ``--companion-cache`` keeps that cache.
+    """
+
+    if store is None or _companion_cache_slot(plan, obj) is not None:
+        return None
+    return fetch_store.object_slot(
+        store, source=plan.source_id, key=str(obj.key or obj.url),
+        selection={"records": obj.record_index, "member_index": obj.member_index,
+                   "member_ordinal": obj.member_ordinal, "index_key": obj.index_key})
+
+
+def _store_keyed(obj, entry: Mapping[str, object]) -> bool:
+    """Is ``entry`` the object as the store keys it?
+
+    A record selection the endpoint could not serve as records (a paced host,
+    a missing index) moved the whole object instead; those bytes are not the
+    selection's, so they stay in this folder alone.
+    """
+
+    if obj.record_index is not None and obj.member_index is None:
+        return "selected_records" in entry
+    return True
 
 
 @contextlib.contextmanager

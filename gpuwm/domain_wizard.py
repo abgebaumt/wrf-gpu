@@ -913,13 +913,40 @@ def source_reaches_forecast_leads(source: str) -> bool:
     return get_source_adapter(source).max_forecast_hour > 0
 
 
+def _named_cycle_horizon(source: str, cycle) -> int | None:
+    """The last lead a NAMED cycle forecasts by its own ladder, or None.
+
+    The source's cycle grid (its registry row's, else its fetch route's
+    ladders, :meth:`gpuwm.source_cycles.CycleGrid.horizon`): GEFS runs its
+    00Z cycle to f840 and its 06, 12 and 18Z cycles to f384.  None for
+    ``latest``, no cycle, a cycle that does not parse (the door's own
+    cycle parse refuses it by name later), or a grid that declares no
+    per-cycle horizon.
+    """
+
+    if cycle is None or str(cycle).strip().lower() == "latest":
+        return None
+    try:
+        when = cycle if isinstance(cycle, datetime) else parse_cycle(str(cycle), source)
+        from gpuwm.source_cycles import cycle_grid_for
+
+        grid = cycle_grid_for(source)
+    except (ValueError, KeyError, ImportError, TypeError):
+        return None
+    return None if grid is None else grid.horizon(when)
+
+
 def forecast_start_hour_refusal(source: str, start_hour: int,
-                                hours: float) -> str | None:
+                                hours: float, cycle=None) -> str | None:
     """Why a run of ``hours`` cannot begin at lead f{start_hour}, or None.
 
     One spelling for every door that takes ``--forecast-start-hour`` (the
     domain wizard and ``--recipe``), asked from the source's registry row
-    before any cycle is resolved or byte fetched.
+    before any cycle is resolved or byte fetched.  A NAMED ``cycle`` is
+    held to the lesser of the registry horizon and its own ladder's
+    (:func:`_named_cycle_horizon`): the registry row declares the longest
+    any cycle forecasts (gefs 840, its 00Z cycle), and a 06Z GEFS window
+    past f384 is refused here naming f384, not at the fetch.
     """
 
     if start_hour < 0:
@@ -932,6 +959,9 @@ def forecast_start_hour_refusal(source: str, start_hour: int,
             "there is no lead to begin at; name the analysis time you want "
             "with --cycle")
     horizon = get_source_adapter(source).max_forecast_hour
+    own = _named_cycle_horizon(source, cycle)
+    if horizon and own:
+        horizon = min(horizon, own)
     if horizon and start_hour + hours > horizon:
         # Named here, from the source's own declared horizon, rather than
         # after the acquisition.  gdas stops at f009 and rap at f051; a
@@ -944,6 +974,27 @@ def forecast_start_hour_refusal(source: str, start_hour: int,
             f"f{horizon:03d} horizon; shorten the window, start earlier, or "
             "choose a source with a longer forecast")
     return None
+
+
+def _ladder_serves_offset(source: str, start_hour: int, cadence: int,
+                          hours: float | None, cycle: datetime | None) -> bool:
+    """Whether SOURCE must keep its own spacing (its preparation refuses 1 h)
+    and its route ladder publishes every lead start, start + cadence, ...
+    through the window's end, on the named cycle (any cycle hour without)."""
+    forcing = getattr(get_source_adapter(source), "forcing_interval_seconds", None)
+    if not forcing or forcing <= 3600:
+        return False
+    from gpuwm import fetch_routes
+    route = fetch_routes.table_route(source)
+    if route is None:
+        return False
+    when = cycle or datetime(2000, 1, 1, 0)
+    try:
+        published = set(fetch_routes.ladder_for(route, when))
+    except (KeyError, ValueError):
+        return False
+    steps = math.ceil(float(hours) / cadence) if hours else 0
+    return all(start_hour + k * cadence in published for k in range(steps + 1))
 
 
 def _fetch_cadence_h(source: str, start_hour: int,
@@ -982,6 +1033,14 @@ def _fetch_cadence_h(source: str, start_hour: int,
     if cadence is None:
         return cadence
     if start_hour and start_hour % cadence:
+        if _ladder_serves_offset(source, start_hour, cadence, hours, cycle):
+            # A source whose preparation takes only whole multiples of its
+            # own spacing (gfs-pressure: 3 h), on a ladder that publishes
+            # every lead of this window from this start (GFS 0.25 hourly to
+            # f120), keeps its spacing.  Breakage it closes: an HRRR 17Z
+            # start under GFS 12Z edges (start lead f005) was given a 1 h
+            # cadence its preparation always refuses.
+            return cadence
         # Hourly divides every integer lead, and is the only other cadence
         # these sources publish.
         return 1
@@ -7291,6 +7350,108 @@ def domain_main(args, *, sizing_budget: SizingBudget | None = None,
         return _domain_main(args, sizing_budget=sizing_budget, memory=memory)
 
 
+def _paired_start(args) -> None:
+    """--initial-source / --boundary-cycle: a separate start under the boundary source's run.
+
+    The wizard then fits, prices and checks the window as the boundary run
+    sees it (``--cycle`` the boundary run, ``--forecast-start-hour`` its lead
+    at the start), and :func:`_paired_fetch_hints` writes the ``[fetch]``
+    table back in the pairing's own words: ``cycle`` the start hour, the
+    offset pair, ``boundary_cycle_fixed`` and ``initial_source``
+    (:func:`gpuwm.initial_source.boundary_fetch_request` resolves it back to
+    the same run).  Breakage it closes: the pairing the staged chain reads
+    (2.9.12 HiresW, the packaged HRRR recipe) was reachable only by editing a
+    TOML, so no site job could start a GFS-edged run from HRRR's analysis.
+    """
+    from datetime import datetime
+    initial = getattr(args, "initial_source", None)
+    named = getattr(args, "boundary_cycle", None)
+    args._paired = None
+    if initial is None and named is None:
+        return
+    if initial is None:
+        raise ValueError("--boundary-cycle names the boundary run of a separate start; "
+                         "give the start with --initial-source")
+    from gpuwm.initial_source import initial_source_inside
+    from gpuwm.initial_blend import blend_row
+    try:
+        packaged = get_source_adapter(initial_source_inside(initial)).packaged_profile
+    except (KeyError, ValueError):
+        packaged = None
+    if packaged is None:
+        raise ValueError(f"--initial-source {initial}: not a packaged mapped source or a "
+                         "blended start row (gpuwm/data/initial-blends.v1.json)")
+    from gpuwm.source_drivability import candidate_route_chain
+    chain = candidate_route_chain(args.source)
+    if chain != "prepared:staged":
+        raise ValueError(
+            f"--initial-source is read only by the staged (mapped-source) chain; source "
+            f"{args.source!r} runs the {chain} chain, which would start from {args.source}'s "
+            "own lead and never read the separate analysis. Next: take the boundaries from a "
+            "mapped source (gfs-pressure for GFS 0.25).")
+    start_hour = getattr(args, "forecast_start_hour", None) or 0
+    lag = 0
+    nominal = str(args.cycle)
+    if named is not None:
+        if nominal.strip().lower() == "latest":
+            raise ValueError("--boundary-cycle needs the start hour named with --cycle "
+                             "YYYY-MM-DDTHH, not latest: the two runs are chosen together")
+        try:
+            start = datetime.strptime(nominal, "%Y-%m-%dT%H")
+        except ValueError:
+            raise ValueError(f"--cycle {nominal!r} must be YYYY-MM-DDTHH") from None
+        boundary = parse_cycle(str(named), args.source)
+        lag_s = (start - boundary).total_seconds() + 3600 * start_hour
+        if lag_s < 0 or lag_s % 3600:
+            raise ValueError(f"--boundary-cycle {named} must be a whole number of hours at or "
+                             f"before the start {nominal}")
+        lag = int(lag_s // 3600) - start_hour
+        args.cycle = boundary.strftime("%Y-%m-%dT%H")
+        args.forecast_start_hour = start_hour + lag
+    args._paired = {"initial_source": initial, "cycle": nominal, "start_hour": start_hour,
+                    "lag": lag, "fixed": named is not None, "blend": blend_row(initial)}
+
+
+def _paired_fetch_hints(args, hints):
+    """The [fetch] table of a paired start (see :func:`_paired_start`)."""
+    paired = getattr(args, "_paired", None)
+    if not paired or hints is None:
+        return hints
+    out = dict(hints)
+    out["cycle"] = paired["cycle"] if paired["fixed"] else out["cycle"]
+    out.pop("forecast_start_hour", None)
+    if paired["start_hour"]:
+        out["forecast_start_hour"] = paired["start_hour"]
+    if paired["lag"]:
+        out["boundary_cycle_offset_hours"] = -paired["lag"]
+        out["boundary_lead_offset_hours"] = paired["lag"]
+    if paired["fixed"]:
+        out["boundary_cycle_fixed"] = True
+    out["initial_source"] = paired["initial_source"]
+    return out
+
+
+def _paired_blend_check(args, exp, projection, dims, root_dx_m):
+    """A separate start checked on the fitted root before anything is written: a blend's weights, refused by name
+    when they add nothing; a plain source's grid, which must hold the domain."""
+    paired = getattr(args, "_paired", None)
+    if not paired:
+        return None
+    from gpuwm.initial_blend import check_initial_source_domain
+    run = getattr(exp.root, "run", None)
+    width = int(getattr(run, "spec_bdy_width", None) or _SPEC_BDY_WIDTH)
+    grid = _root_grid(projection, dims[0][0], dims[0][1], root_dx_m)
+    weights = check_initial_source_domain(paired["initial_source"], grid, spec_bdy_width=width)
+    if weights is None:
+        return None
+    receipt = weights.receipt()
+    print(f"blended start {receipt['blend']}: mean weight {receipt['mean_weight']:.3f} over "
+          f"{receipt['cells']} cells ({receipt['cells_full_weight']} at full weight, "
+          f"{receipt['cells_in_taper']} in the taper, {receipt['cells_outside_alone']} "
+          "from the boundary source alone)")
+    return receipt
+
+
 def _domain_main(args, *, sizing_budget: SizingBudget | None = None,
                 memory: dict | None = None) -> int:
     """``gpuwm domain``: fit, write and check one configuration.
@@ -7337,6 +7498,7 @@ def _domain_main(args, *, sizing_budget: SizingBudget | None = None,
             "cadence and its fetch reads whole hours; --cadence-minutes is for a source "
             "whose spacing is the files it is handed (hex-global)")
     _keyless_default_source(args)
+    _paired_start(args)
     nz = getattr(args, "nz", None)
     tiles = getattr(args, "tiles", None)
     if nz is not None and nz < 4:
@@ -7405,7 +7567,8 @@ def _domain_main(args, *, sizing_budget: SizingBudget | None = None,
     # complete through lead + length and a bad lead should not spend a
     # network round trip to be refused.
     start_hour = getattr(args, "forecast_start_hour", None) or 0
-    lead_refusal = forecast_start_hour_refusal(args.source, start_hour, args.hours)
+    lead_refusal = forecast_start_hour_refusal(args.source, start_hour, args.hours,
+                                               cycle=args.cycle)
     if lead_refusal:
         raise ValueError(lead_refusal)
     from gpuwm.fetch import era5_combined_name, validate_fetch_hints
@@ -7956,6 +8119,9 @@ def _domain_main(args, *, sizing_budget: SizingBudget | None = None,
     # `validate_fetch_hints` when `experiment_from_text` re-loads the
     # rendered bytes below, still before the file lands on disk.
     parse_cycle(fetch_hints["cycle"], args.source)
+    # A paired start's table in its own words (--initial-source,
+    # --boundary-cycle): validated below exactly as written.
+    emitted_fetch_hints = _paired_fetch_hints(args, emitted_fetch_hints)
     if emitted_fetch_hints is not None:
         validate_fetch_hints(emitted_fetch_hints, source=str(out))
 
@@ -8046,6 +8212,9 @@ def _domain_main(args, *, sizing_budget: SizingBudget | None = None,
             for setting in settings))
     # Round-trip the exact bytes through the real loader before writing.
     exp = experiment_from_text(text, source=str(out))
+    # A blended start that adds nothing is refused here, before any file is
+    # written or anything is downloaded.
+    _paired_blend_check(args, exp, projection, dims, root_dx_m)
     terrain_autosmooth = []
     if (getattr(args, "geog_root", None)
             and (Path(args.geog_root) / "topo_gmted2010_30s" / "index").is_file()):
@@ -8921,6 +9090,23 @@ def register_cli(subparsers) -> None:
                              "takes it; a row that declares none refuses it "
                              "by name.  The initial condition is then itself "
                              "a K-hour forecast, and every receipt says so")
+    parser.add_argument("--initial-source", default=None, metavar="SOURCE",
+                        help="start the run from a separate analysis while --source "
+                             "gives the boundaries: a packaged mapped source "
+                             "(hrrr-native: HRRR's own analysis) or a blended start "
+                             "row (hrrr-gfs: HRRR's analysis where its grid reaches, "
+                             "the boundary source's start elsewhere, tapered over "
+                             "300 km).  Written as [fetch].initial_source; --source "
+                             "must run the staged (mapped) chain (gfs-pressure for "
+                             "GFS 0.25).  A blend over a domain outside the inside "
+                             "source's grid is refused here, before any download")
+    parser.add_argument("--boundary-cycle", default=None, metavar="YYYY-MM-DDTHH",
+                        help="with --initial-source: the --source run that gives the "
+                             "boundaries, at or before --cycle (the start hour, any "
+                             "hour of the analysis).  The run named is the run used: "
+                             "its lead at the start is --cycle minus this run, and a "
+                             "run that does not reach the end of the forecast is "
+                             "refused by name")
     parser.add_argument("--out", type=Path, required=True, metavar="TOML",
                         help="emitted experiment TOML path")
     parser.add_argument("--data-dir", default=None, metavar="DIR",

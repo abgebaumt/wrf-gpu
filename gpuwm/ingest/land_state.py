@@ -348,8 +348,6 @@ def convert_source_soil_moisture(fields, *, sf_surface_physics, soil_type,
     soil_class = np.rint(np.asarray(_host(soil_type), dtype=np.float64)).astype(np.int64)
     wp_s, fc_s, _, _ = _hydraulics(rules, source, soil_class)
     wp_t, fc_t, dry_t, sat_t = _hydraulics(rules, target, soil_class)
-    if np.isnan(dry_t).all():
-        raise ValueError(f"target soil model {target!r} must carry air-dry/saturation values")
     land = np.ones(soil_class.shape, dtype=bool)
     if landmask is not None:
         land &= _host(landmask) >= 0.5
@@ -357,6 +355,22 @@ def convert_source_soil_moisture(fields, *, sf_surface_physics, soil_type,
         land &= ~_host(lake_mask).astype(bool)
     usable = (land & np.isfinite(wp_s) & np.isfinite(fc_s) & (fc_s > wp_s)
               & np.isfinite(wp_t) & np.isfinite(fc_t))
+    if not usable.any():
+        # No cell to remap: the domain is water (the hydraulics are NaN on
+        # STAS water by design), so the moisture is copied as on the water
+        # cells of every coast domain.  The air-dry/saturation check below
+        # read the whole grid before the land mask, and an all-sea domain
+        # failed its preparation on it (10 Dec 2026: a 600 km box following
+        # a Southern Ocean low, GFS soil into RUC, refused at preparation).
+        receipt["moisture"] = ("copied: no land cell in the domain" if not land.any()
+                               else "copied: no land cell carries both soil models' hydraulics")
+        receipt["land_cells_converted"] = 0
+        receipt["land_cells_without_hydraulics"] = int(np.count_nonzero(land))
+        return fields, receipt
+    if np.isnan(dry_t[usable]).any() or np.isnan(sat_t[usable]).any():
+        # A target row without air-dry/saturation values would bound the
+        # remapped moisture to NaN on the land it converts.
+        raise ValueError(f"target soil model {target!r} must carry air-dry/saturation values")
     out = dict(fields)
     before, after, clipped = [], [], 0
     # A stacked deep-donor column converts only the donor's layers; the

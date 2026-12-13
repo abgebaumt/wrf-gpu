@@ -13,9 +13,9 @@ ROOT = Path(__file__).parents[1]
 TOOL = ROOT / "tools/ruc_lsm_gpu_oracle"
 
 
-def test_comparator_keeps_signed_zero_words_and_rejects_nonfinite():
+def test_comparator_keeps_signed_zero_words_and_rejects_nonfinite(monkeypatch):
     from importlib.util import module_from_spec, spec_from_file_location
-    sys.path.insert(0, str(TOOL))
+    monkeypatch.syspath_prepend(TOOL)
     spec = spec_from_file_location("ruc_column_compare", TOOL / "compare.py")
     module = module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -50,11 +50,11 @@ def _posix_bash():
 
 
 @pytest.mark.parametrize("arm", ["free", "replay"])
-def test_shell_comparison_failure_exits_nonzero(tmp_path, arm):
+def test_shell_comparison_failure_exits_nonzero(tmp_path, arm, monkeypatch):
     bash = _posix_bash()
     if bash is None:
         pytest.skip("requires bash")
-    sys.path.insert(0, str(TOOL))
+    monkeypatch.syspath_prepend(TOOL)
     import layout
     from columns import PROFILES
     with np.load(ROOT / "tests/data/oracles/ruc_lsm/wrf461-nzs9.npz") as data:

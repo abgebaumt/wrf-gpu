@@ -2683,6 +2683,8 @@ def execute_experiment(
             io_manager.drain()
             status.pending_d2h = int(io_manager.pending)
         if restart_handler is not None:
+            # A published checkpoint must never outrun its strip records.
+            model._parent_strips = None if strips is None else strips.checkpoint()
             restart_handler(model, ticks)
             if requested_restart[0]:
                 # A worker's request is acknowledged only once the
@@ -2694,6 +2696,10 @@ def execute_experiment(
                 requested_restart[0] = False
 
     def on_period_end(period, clocks) -> None:
+        if strips is not None:
+            root = model.root
+            strips.capture(clocks[root.cfg.grid_id].step_count, root.state,
+                           steppers.get(root.cfg.grid_id))
         status.schedule_cursor = PERIOD_BEGIN
         status.prior_feedback_committed = status.pending_feedback == 0
         root_clock = clocks[model.root.cfg.grid_id]
@@ -2817,8 +2823,9 @@ def execute_experiment(
             moving_deadline = relocation_runner.next_deadline_ticks
         except AttributeError:
             moving_deadline = None
+        from gpuwm.core.multihost import cfl_source as _hosts_cfl
         adaptive_driver = AdaptiveClockDriver(
-            model, cfl_source=take_wrf_cfl,
+            model, cfl_source=_hosts_cfl(take_wrf_cfl),
             tick_den=model.schedule.clock.tick_den,
             carrier_source=lambda gid: (
                 None if _streamed(gid) is None
@@ -2856,7 +2863,13 @@ def execute_experiment(
         on_period_begin = _timed["period_begin"]
         on_period_commit = _timed["period_commit"]
 
+    from gpuwm.parent_strip import tree_strips
+    strips = tree_strips(model, output_directory, adaptive_driver)
+    finished = False
     try:
+        if strips is not None:
+            root = model.root
+            strips.capture(root.clock.step_count, root.state, steppers.get(root.cfg.grid_id))
         if schedule_dispatch is not None:
             execution = schedule_dispatch(
                 model=model, schedule=model.schedule,
@@ -2898,11 +2911,14 @@ def execute_experiment(
                 committed_initial_history_grid_ids=(
                     model._resume_committed_history_grid_ids
                     if bool(model._resumed) else ()))
+        finished = True
     finally:
         # Close every domain even if one output worker reports a write error.
         # ExitStack also restores the global CFL instrumentation on failure.
         from contextlib import ExitStack
         with ExitStack() as cleanup:
+            if strips is not None:
+                cleanup.callback(strips.close, finished)
             if step_timer is not None:
                 cleanup.callback(step_timer.leg_end)
             if adaptive_driver is not None:

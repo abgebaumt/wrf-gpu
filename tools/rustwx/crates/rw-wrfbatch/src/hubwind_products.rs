@@ -192,7 +192,7 @@ fn lead_label(init: i64, valid: i64) -> String {
 /// WOOF engine) named no valid time, start, forecast hour or model -- its
 /// valid time sat in the right-hand slot a run's theme fills with its source
 /// label -- and showed the turbine row's id as "iec_class_2 | ideal 2.000 MW
-/// | AGL" (WOOF-NAM run_4168035244154ae9, 2026-11-14).
+/// | AGL" (WOOF-NAM the recorded run, 2026-11-14).
 fn hub_rows(
     title: &str,
     suffix: &str,

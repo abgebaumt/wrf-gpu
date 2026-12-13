@@ -446,6 +446,28 @@ def test_memory_gate_and_check_declared_cards(rank_api, declared_two_card_probe,
     assert "needs 2 cards" in tight["fit_advice"]
 
 
+def test_memory_gate_prices_hosts_as_each_host_runs_them(rank_api, tmp_path, monkeypatch):
+    """--hosts reaches the gate of a fresh launch: this host's one rank on its one card (the 3.0.15 across-machines
+    proof was refused before the fetch, both ranks counted on this machine's single card)."""
+    from gpuwm import go_cli
+    from gpuwm.core import devices, preflight as pf
+    from gpuwm.core.devices_memory import GIB
+    monkeypatch.setattr(pf, "host_available_bytes", lambda: 512 * GIB)
+    monkeypatch.setattr(devices, "probe_devices", lambda: {
+        "visible_count": 1,
+        "cards": {0: {"free_bytes": 96 * GIB, "total_bytes": 96 * GIB, "profile": None}},
+    })
+    path = tmp_path / "split.toml"
+    path.write_text((ROOT / "tests" / "fixtures" / "devices_hrrr_grid_admission.toml").read_text()
+                    + "\n[devices]\ncount = 2\ngrid = \"1x2\"\n")
+    monkeypatch.delenv("GPUWM_HOSTS", raising=False)
+    with pytest.raises(devices.DevicesRefused, match="visible card count = 1"):
+        go_cli.memory_gate({"config": path}, vram_gib=96)
+    monkeypatch.setenv("GPUWM_HOSTS", "first.invalid:0,second.invalid:0")
+    gate = go_cli.memory_gate({"config": path}, vram_gib=96)
+    assert not gate["refuse"], gate["verdict"]
+
+
 def test_devices_table_relay_preserves_ids():
     from gpuwm.stage_cli import devices_flags, StageRefusal
     import json

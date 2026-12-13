@@ -243,6 +243,10 @@ def test_gpu_postrun_native_render_and_score_pipeline(tmp_path, monkeypatch, tra
         spool = NativeDiagnosticSpool(tmp_path / "native", members=2, requests=requests,
             latitude=lat, longitude=lon, renderer=renderer, member_metadata=members, export_coordinates=True)
         spool.submit({key: cp.asarray(value) for key, value in fields.items()}, member_ids=(0, 1), valid_time=valid)
+        # The manifest file trails the spool by up to _MANIFEST_WRITE_INTERVAL
+        # (an async writer since 5a99e0c7e8); a finished run flushes it, as
+        # finish_run does, before anything reads the saved run.
+        spool.flush_manifest()
         run = spool.manifest_path
     geo = tmp_path / "geometry.obspack"
     geo.write_bytes(build_pack({"schema": obspack.GEO_SCHEMA, "status": "READY"},

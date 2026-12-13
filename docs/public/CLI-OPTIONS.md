@@ -4,7 +4,7 @@ The complete command-line surface, read off the parsers themselves.  It exists b
 
 `tests/test_docs_extras_agree_with_code.py` holds this page against the parsers in both directions, so it cannot fall behind the code and cannot name a flag that was removed.  Regenerate it with `python -m tools.build_cli_options_doc` after changing any option.
 
-Everything is listed with the help text the tool itself prints.  A door's positional arguments come first, in the order they are written on the command line and under the names its `--help` usage line gives them: `[NAME]` is optional, `NAME [NAME ...]` repeats.  Where an argument is restricted to a fixed set of values, run that door with `--help` for the list -- it is read from the tree at run time rather than pinned here.  `--help` itself is omitted.
+Visible options use the help text the tool itself prints.  A door's positional arguments come first, in the order they are written on the command line and under the names its `--help` usage line gives them: `[NAME]` is optional, `NAME [NAME ...]` repeats.  Where an argument is restricted to a fixed set of values, run that door with `--help` for the list -- it is read from the tree at run time rather than pinned here.  `--help` itself is omitted.
 
 ## `arwen-mcp`
 
@@ -522,6 +522,7 @@ Takes no options of its own.
 |---|---|
 | `--accept-licence LICENCE` | explicitly accept a model row's exact restricted/unresolved weight licence; repeat for multiple licences |
 | `--ack ID` | declare a governed experiment, written verbatim into the emitted [experiment].acknowledgements. Repeatable. This door used to write the nocturnal declaration for you, which silenced the load guard at check/run/go/run-plan and both prepared runners for the life of the file; it no longer does, and refuses instead. The id it accepts is asymmetric-radiation-nocturnal-window-v1: a longwave-OFF suite over a window that includes local night, which you are running deliberately as a daytime-only experiment |
+| `--boundary-cycle YYYY-MM-DDTHH` | with --initial-source: the --source run that gives the boundaries, at or before --cycle (the start hour, any hour of the analysis). The run named is the run used: its lead at the start is --cycle minus this run, and a run that does not reach the end of the forecast is refused by name |
 | `--buffer-km KM[,KM...]` | with --polygon, nonnegative geometry buffer in kilometres; one value applies to every domain, or supply exactly one outer-to-inner value per level. Every value is measured from the polygon itself, not from the next inner grid: '800,300,0' puts the outer grid 800 km from the polygon, about 500 km beyond the middle one. With --ladder auto, a multi-value list selects the preset of that depth (default: zero) |
 | `--cadence HOURS` | boundary spacing in whole hours, validated against the selected product; required for a source that declares no cadence of its own (hex-global, mapped), where it is the spacing of the history files handed to gpuwm prep |
 | `--cadence-minutes MINUTES` | boundary spacing in minutes, for a source that declares no cadence of its own (hex-global: a hex parent's history frames, e.g. 15); a whole number of hours is the same as --cadence |
@@ -545,6 +546,7 @@ Takes no options of its own.
 | `--hardware-json` | selected target hardware snapshot with measured GPU capacity, available memory and device profile; no local GPU probe |
 | `--history-interval SECONDS` | how often the ROOT domain writes a wrfout, in seconds (default 3600). Must be a whole number of seconds and a whole number of that domain's time steps -- the loader checks both against the exact rational dt and refuses the emitted file otherwise, before it is written |
 | `--hours N` | forecast length (run_seconds = N*3600) |
+| `--initial-source SOURCE` | start the run from a separate analysis while --source gives the boundaries: a packaged mapped source (hrrr-native: HRRR's own analysis) or a blended start row (hrrr-gfs: HRRR's analysis where its grid reaches, the boundary source's start elsewhere, tapered over 300 km). Written as [fetch].initial_source; --source must run the staged (mapped) chain (gfs-pressure for GFS 0.25). A blend over a domain outside the inside source's grid is refused here, before any download |
 | `--isftcflx {0,1,2}` | surface flux over water on every grid (WRF isftcflx): 0 standard MM5 roughness, 1 Donelan drag with constant heat and moisture roughness (the tropical cyclone option), 2 Donelan drag with Garratt heat and moisture roughness. Default: the suite's own (0) |
 | `--ladder {12,12-3,12-3-1,12-3-1-0.5,auto}` | preset nest dx chain in km (default: 12 -- one 12 km domain, the shape `gpuwm go` runs end to end, same as the interactive session). Nest trees are explicit opt-in: a deeper preset, `auto` (the deepest preset that fits the card), or --root-dx / --chain for anything else; their closing block names the tree runner they route to |
 | `--lake-model {off,clm}` | inland lakes on every grid (WRF sf_lake_physics). off: a lake keeps its start water temperature and ice all run. clm: WRF's CLM lake column (experimental) cools, mixes and freezes every lake cell through the run, started from the start's lake skin and ice, with the WPS lake_depth bathymetry (gpuwm fetch-geog --datasets lake_depth). Default: the suite's own |
@@ -633,14 +635,17 @@ Takes no options of its own.
 |---|---|
 | `--accept-parent-cadence` | accept the archive's own cadence as the ceiling (prints the 15-min guidance when coarser); mutually exclusive with --max-boundary-interval-seconds |
 | `--auto-vram` | measure local total AND free GPU memory and price the child on it: fits the extent when --child-size is absent, prices the given extent or child config otherwise; exclusive with --card and --vram-gib |
-| `--card` | card for --point sizing (default 24gb): a tier (12gb/16gb/24gb/32gb), a size ('10gb') or a model with a recorded size ('RTX 3080'), the same spellings `gpuwm domain` accepts |
+| `--card` | card for --point sizing (default 24gb): a tier (12gb/16gb/24gb/32gb), a size ('10gb') or a model with a recorded size ('RTX 3080'), the same spellings `gpuwm domain` accepts; when given, it also bounds the run's [tiles] plan and admission |
 | `--child-config` | legacy RunConfig TOML for the child (specified=true, nested=false) |
 | `--child-config-sha256` | require the exact reviewed child configuration bytes |
 | `--child-levels N[,STRETCH]` | give the child its own vertical ladder of N levels instead of inheriting the parent's, clustered toward the ground by STRETCH (the LES case: a 100 m child wants the levels, not just the columns). p_top, hybrid_opt and etac stay shared with the parent |
 | `--child-size NX[,NY]` | explicit child extent for --point |
-| `--child-surface-from` | child-grid wrfinput/history file with land identity + soil warm start (required for surface-physics children) |
+| `--child-strip I,J,NX,NY,RATIO[,WIDTH]` | save a perimeter strip for an offline child. Fixed-step --met-em writes for active direct nests by default. Use off to disable. Use one-based parent starts and child mass-cell counts, 'namelist' for direct children of d01, or a separate namelist.input path. Repeat for siblings. |
+| `--child-surface-from` | child-grid wrfinput/history with land and soil state, or geo_em with child statics and soil state interpolated from the parent |
+| `--child-transport {linear,steering}` | Interpolate the parent tables linearly (default), or use experimental steering to move cloud and precipitation with the wind between parent frames. Steering requires zero hold. |
 | `--devices N` | split the child across N cards on the ranked road ([devices] count; experimental, off by default); refused beside --tiles |
 | `--dry-run` | validate contracts, derive/print the plan, write the derived TOML, run nothing |
+| `--edge-hold KM` | The edge hold follows the parent frame interval by default. Override the child envelope in km, including a value in --child-config. Zero disables the hold. |
 | `--explain` | print the full reasoning, alternate routes and per-item evidence behind this command's output, instead of the default one-line-per-item summary |
 | `--follow {storm,parent,fixed,target}` | step down inside a moving parent and follow: 'storm' keeps the child on the storm (the parent run's storm track, else the moving parent's own centre), 'parent' keeps its place in the moving parent, 'fixed' holds it on the ground, 'target' follows a severe-weather setup (--follow-target). Needs --child-size; --point is where it starts (default: on the storm, else the moving parent's centre) |
 | `--follow-boundary-field {dewpoint,theta_e,temperature}` | --follow-target boundary: 2 m dewpoint (dryline, the default), theta-e or temperature (fronts) |
@@ -670,6 +675,7 @@ Takes no options of its own.
 | `--parent-namelist` | stock-WRF namelist.input of the parent run |
 | `--parent-namelist-domain` | domain column of --parent-namelist (default 1) |
 | `--parent-restart PATH\|latest` | gpuwm restart of the parent run (authoritative physics evidence); 'latest' discovers the newest complete checkpoint set in the parent's own run directory |
+| `--parent-strip auto\|off\|FILE` | perimeter strip written by the parent. Use a matching strip if present, off for frames, or an explicit file. Strips ignore frame hold and transport options. |
 | `--parent-terrain` | run the child on its parent's interpolated terrain, land use and soil. By default a child builds its own static geography at its own spacing (terrain, land use, soil; Copernicus 30 m terrain at 1 km or finer, CGLC-MODIS-LCZ land cover and SoilGrids soil at 600 m or finer) and the parent's state is blended and rebalanced onto it as WRF's ndown does |
 | `--physics-profile ID\|parent` | the --point child's physics suite, a `gpuwm domain --physics-profile` id, or 'parent' to keep the parent's physics verbatim (default: thompson-mp28-mynn-gsd41-mynn-ruc-rrtmg-legacy-v1, the HRRR-shape suite, for a child finer than 4 km; the parent's physics otherwise) |
 | `--point LAT,LON` | derive the child around this point instead of --child-config (gpuwm parents only) |
@@ -677,8 +683,13 @@ Takes no options of its own.
 | `--ratio` | refinement ratio (child-config placement: required; --point default 3) |
 | `--render-products LIST` | which products the child's frames are drawn into <out>/png, each as it is written: a comma-separated list of catalog slugs, 'all' (the default -- the renderer's whole catalog), or 'none' to keep only the frames. The same spelling `gpuwm render --products` and `gpuwm go --products` take |
 | `--scale PRODUCT=MIN:MAX[:STEP]\|PRODUCT=standard` | draw PRODUCT on a fixed colour scale, in the units its colour bar shows: PRODUCT=MIN:MAX (about 20 bands), PRODUCT=MIN:MAX:STEP, or PRODUCT=standard for its standard scale with nothing fitted (all=standard: every product). Repeat for more products, e.g. --scale 2m_temperature=25:55:1. Without it a map whose scale follows its field is held, for the whole run, on the scale its first frame set (<run folder>/colour-scales) |
+| `--strip-child-dt SECONDS` | align the strip to an independent child step (decimal or fraction, e.g. 4/3) |
+| `--strip-point LAT,LON,NX,NY,RATIO` | save a strip centred like downscale --point with a fixed --child-size |
+| `--strip-start-seconds` | start strip output this many seconds after the parent starts |
+| `--strip-steps` | write every N parent steps (default fits the remaining forecast in intervals up to 60 s, minimum one step) |
 | `--tiles {on,auto}` | write [tiles] mode into the config --point derives, so the child integrates out of a pinned host store instead of resident ('on' always, 'auto' when tilestream.autoplan says it does not fit) |
-| `--vram-gib` | explicit VRAM capacity for --point sizing |
+| `--until-strip-end` | allow a shorter child run ending at the last complete parent strip snapshot when the requested end is unavailable |
+| `--vram-gib` | explicit VRAM capacity for --point sizing; when given, it also bounds the run's [tiles] plan and admission on a larger card |
 | `--warm-from CHECKPOINT` | start from the parent as usual, but carry this earlier child's state onto the ground both share (the seam a following child's segments join on); needs --warm-shift |
 | `--warm-shift DI,DJ` | this child's placement minus the earlier one's, in child cells |
 | `--warm-strip NPZ` | accumulated precipitation for the freshly covered strip of a warm start, per slot |
@@ -783,15 +794,17 @@ Takes no options of its own.
 | `--branch-from PARENTS` | branch members from saved checkpoints in a parent-list JSON |
 | `--branch-hours` | forecast hours after each parent checkpoint (default 1) |
 | `--branch-surface` | also apply the WoFS seeded soil-moisture and SST draws after restore |
-| `--card` | target card for domain sizing, e.g. 16gb |
+| `--card` | target card for domain sizing and tiled execution, e.g. 16gb |
 | `--cards all\|0,1` | cards for checkpoint branches: all visible cards or visible ordinals |
 | `--center` | regional domain center LAT,LON |
 | `--checkpoint-at WRF_TIME[,WRF_TIME...]` | keep selected scheduled WRF-input checkpoints (WRF valid times or end) |
+| `--child-strip I,J,NX,NY,RATIO[,WIDTH]` | save a perimeter strip for an offline child. Fixed-step --met-em writes for active direct nests by default. Use off to disable. Use one-based parent starts and child mass-cell counts, 'namelist' for direct children of d01, or a separate namelist.input path. Repeat for siblings. |
 | `--cycle YYYY-MM-DDTHH\|latest` | download routes only: run the config at this cycle; wins over the config's [fetch] cycle the way --transport does. The config is re-timed (start time, delayed nests, namelists) into <outdir>/cycles/<cycle>/; latest is resolved once, under the run's posting rule (as posted: the newest cycle whose start needs are posted) |
 | `--cyclone-products JSON` | JSON common_grid and optional grid_id/products; ordinary go accumulates max-wind, gust, min-pressure and track at every committed step |
 | `--data-dir DIR` | download routes only: use this existing download instead of the automatically managed request cache |
 | `--devices N` | resident slab count; replaces [devices] count |
 | `--dry-run` | validate the route and show how to launch it; fetch and run nothing |
+| `--edge-hold KM` | Hydrometeor envelope in km (0 keeps the linear table). With WRF inputs, opt into linear GPUWM wrfbdy hydrometeor tables. Prepare them with lbc_hydrometeor_envelope_km = 0. Experimental Morrison handover derives missing number tables in correct mode. Without the flag WRF inputs retain flow-dependent condensate. |
 | `--ensemble-seed` | the member seed root; the same root draws the same members |
 | `--era5-provider {arco,cds}` | _(the parser declares no help text for this option)_ |
 | `--explain` | print the full reasoning, alternate routes and per-item evidence behind this command's output, instead of the default one-line-per-item summary |
@@ -803,6 +816,7 @@ Takes no options of its own.
 | `--health-debug` | WRF inputs: write detailed health diagnostics |
 | `--history-compression {deflate,none}` | history frame storage: deflate (default; lossless NetCDF-4, the same values in about a third of the disk) or none (classic CDF-2). Also GPUWM_HISTORY_COMPRESSION |
 | `--history-interval SECONDS` | history frame interval when creating a generated-source domain |
+| `--hosts HOST:CARDS,...` | EXPERIMENTAL: run the [devices] split's ranks on several machines, e.g. hostA:0-7,hostB:0-7: one rank per card listed, the first host is this one, the others are started over ssh with the same command and need the same installation and inputs at the same paths and NCCL (nvidia-nccl-cu13); replaces [devices] count and ids |
 | `--hours` | forecast duration when creating a domain (default 3 h) |
 | `--hydro on\|off\|SETTINGS.toml` | hydro is opt-in: --hydro on couples NextGen hydro wherever a hydrofabric covers the domain; a TOML file selects settings; without it the forecast has no hydro |
 | `--icechunk-store URL` | Output store base: local path or s3://bucket/prefix; domain and member paths are appended (default RUN/icechunk) |
@@ -814,7 +828,7 @@ Takes no options of its own.
 | `--lake-state {auto,forcing,glsea,era5-land,acspo-l3s,acspo-l3s-na,observed,stated}` | WRF and met_em inputs: where the lakes start from at a cold start: auto (default) requests the analysis of an automatic source that covers the domain's lakes (the NOAA GLERL Great Lakes analysis), forcing keeps the input files' own lake surface and requests nothing, or a source-table row by id |
 | `--lake-state-path FILE` | WRF and met_em inputs: the acquired CF NetCDF file a --lake-state row reads, for a row with no download address |
 | `--late-after-minutes MIN` | download routes only: how far past its scheduled time a lead may be before the run stops with exit 75; wins over the config's [fetch] late_after_minutes and the source row's budget |
-| `--live-products-width` | _(accepted, but not listed by --help)_ |
+| `--live-products-width` | Accepted for compatibility. This option has no effect on this command. |
 | `--max-lag-hours` | oldest lagged cycle (0 disables lags) |
 | `--member ID` | select one generated source trajectory; fetch accepts member lists |
 | `--member-sharing {auto,mps,contexts}` | how co-resident checkpoint branches share a card: a private MPS controller for this launch, or one CUDA context per member (default auto: MPS where the controller exists) |
@@ -836,16 +850,21 @@ Takes no options of its own.
 | `--physics-arms {fill,all,off}` | _(the parser declares no help text for this option)_ |
 | `--prepare-only` | fetch and stream prepared inputs without starting a forecast; its disk check admits the download and the preparation, and says beside them what the forecast from them will write |
 | `--prepared-root DIR` | run this existing prepared bundle without fetch or preparation; add --restart to continue its checkpoint |
+| `--prepared-store DIR` | EXPERIMENTAL (recipe and roster ensembles): with --prepare-only, publish each prepared member into DIR once per preparation binding; without it, restore every member DIR holds and prepare only the rest |
+| `--prepared-store-restore {copy,move}` | how a restored member leaves the store: copy (default; the store is unchanged) or move (the entry is renamed into this run; for a store staged for one order) |
 | `--products LIST` | which products the render stage draws: a comma-separated list of catalog slugs, 'all' (the default -- the renderer's whole catalog), or 'none' to stop after the forecast. The same spelling `gpuwm render --products` takes |
 | `--publish-cmd COMMAND` | optional delivery command; manifest JSON on stdin, no shell (default: off) |
 | `--publish-root DIR` | local static web root (default: run output/www) |
 | `--readiness` | print gpuwm.readiness.v1 for the config's fetch window on stdout and run nothing: exit 0 ready, 75 not yet, 2 refused |
-| `--readiness-fold` | _(accepted, but not listed by --help)_ |
+| `--readiness-fold` | Accepted for compatibility. This option has no effect on this command. |
 | `--recipe {wofs,time-lagged,multi-model,surface-state,member-roster}` | take each ensemble member from a real source trajectory: time-lagged runs earlier cycles of the config's own source over the same window, multi-model runs the trajectories --trajectories lists, surface-state runs seeded soil moisture scales and SST offsets from [ensemble.perturbation], member-roster runs named land and fixed surface arms from [ensemble.member_variants] |
-| `--restart CHECKPOINT` | continue an existing checkpoint into fresh output; a checkpoint gpuwm go wrote resumes from its own run folder's prepared bundle, other prepared-cache checkpoints also need --prepared-root |
+| `--restart CHECKPOINT` | continue an existing checkpoint into fresh output; a checkpoint gpuwm go wrote resumes, under the config the run was launched with, from the prepared bundle and WPS namelist its run folder records; other prepared-cache checkpoints also need --prepared-root. go keeps only the newest checkpoint set unless launched with --keep-checkpoints N (0 keeps every set) |
 | `--restart-from WRFRST` | WRF inputs: start from native WRF restart state |
 | `--restart-roster JSON` | continue the exact original members from a durable ensemble restart roster |
 | `--resume-ensemble RUN` | retry unfinished checkpoint branches in RUN; preserve completed members and failed attempts |
+| `--roster ROSTER.json` | EXPERIMENTAL: run the regional rows of a gpuwm.roster.v1 member roster as this ensemble's members (implies --recipe member-roster): a roster file, or a shipped table's name (storm-scale-8, storm-scale-16) stamped with this config's start, area and length |
+| `--roster-donor donor.json` | a prepared gpuwm.donor-fields.v1 store for the roster's anomaly rows (default: fetched beside the expanded config) |
+| `--roster-rows ID,ID` | only these regional rows of --roster (default: every regional row) |
 | `--rrtmg-variant {rte-rrtmgp,rrtmg_legacy}` | _(the parser declares no help text for this option)_ |
 | `--run-seconds` | shorten a --wrfinput forecast inside its boundary coverage |
 | `--run-stamp {on,off}` | put this run's forecast files, pictures and diagnostics in its own timestamped folder under --outdir (default on): --outdir/run-<YYYYMMDD>-<HHMMSS>Z_i<YYYYMMDD><HHMM>Z/ (launch instant UTC, then the model initialisation time; the _i part is omitted when the run's init time cannot be read). Successive runs of one configuration then never overwrite or interleave each other. 'off' writes straight into --outdir, which is what releases up to 2.4.1 did; it is kept only for a consumer still written against that and is a workaround, not a supported alternative |
@@ -855,9 +874,9 @@ Takes no options of its own.
 | `--smoke-radiation {on,off}` | explicit transported aerosol radiation feedback: on selects live SW/LW optics instead of aerosol climatology and shortwave-only smoke; off disables live feedback. Requires active optical mass rows; omitted preserves the recipe. See docs/solar-products.md |
 | `--soil-source` | WRF inputs: original met_em and Vtable directory for soil recovery |
 | `--source SOURCE[:N],...` | create a 3 km WoFS-shape ensemble domain; mixed family counts sum to --members; eligible registry ids: hrrr, hrrr-prs, gem-gdps, gem-hrdps, gem-rdps, icon-global, icon-eu, icon-d2, hrrr-ak, gfs, gfs-pressure, hafs-a, hafs-b, gdas, gefs-v11-flat, gefs-reforecast, gefs-reforecast-weekly, gefs-v11, gefs, aigfs, aigefs, ecmwf-open-data, ecmwf-open-data-0p1, ecmwf-ens, aifs, earth2, earth2-fcn3, earth2-sfno, earth2-pangu, earth2-aurora, earth2-fengwu, earth2-aifs, earth2-fuxi, earth2-stormcast, earth2-atlas, earth2-atlas-si, earth2-aifs2, earth2-aifs-ens, earth2-aifs2-ens, earth2-aurora15, earth2-aurora15-6h, earth2-aurora15-ensemble, earth2-aurora15-ensemble-6h, earth2-gencast-mini, earth2-weathernext2, earth2-weathernext2-mini, earth2-ucast, earth2-graphcast-operational, earth2-graphcast-small, earth2-stormcast-conus, earth2-atlas-crps, rap-native, hrrr-native, nam218, rap, nam, rrfs, rrfs-ens, rrfs-ens-ak, rrfs-ens-hi, rrfs-ens-pr, rrfs-public, era5, era5-l137, 20crv3, 20crv3-cf |
-| `--stage-only STAGE` | _(accepted, but not listed by --help)_ |
-| `--static-cache-key` | _(accepted, but not listed by --help)_ |
-| `--static-cache-root` | _(accepted, but not listed by --help)_ |
+| `--stage-only STAGE` | Accepted for compatibility. This option has no effect on this command. |
+| `--static-cache-key` | Accepted for compatibility. This option has no effect on this command. |
+| `--static-cache-root` | Accepted for compatibility. This option has no effect on this command. |
 | `--storm-center LAT,LON` | vitals/tracker storm center in degrees |
 | `--storm-merge SOURCE` | inner-core donor source; opt-in balanced initialization |
 | `--storm-merge-grid SOUTH,WEST,DEGREES,NX,NY` | initialization lattice; background is resampled before insertion |
@@ -871,6 +890,10 @@ Takes no options of its own.
 | `--storm-merge-supplement ROLE=FILE` | _(the parser declares no help text for this option)_ |
 | `--storm-merge-width-km` | _(the parser declares no help text for this option)_ |
 | `--storm-nests N\|auto\|off` | storm-following fine nests that spawn on their own: N dormant slots (or 'auto', priced from the card's free memory) watch the parent's 2-5 km updraft helicity, each nest follows its storm and stops when it decays, merges or leaves the domain. Overrides the config's [storm_nests] slots; 'off' removes the automatic slots (docs/storm-nests.md) |
+| `--strip-child-dt SECONDS` | align the strip to an independent child step (decimal or fraction, e.g. 4/3) |
+| `--strip-point LAT,LON,NX,NY,RATIO` | save a strip centred like downscale --point with a fixed --child-size |
+| `--strip-start-seconds` | start strip output this many seconds after the parent starts |
+| `--strip-steps` | write every N parent steps (default fits the remaining forecast in intervals up to 60 s, minimum one step) |
 | `--supplement ROLE=PATH` | explicit preparation donor; repeat for multiple files. HRRR accepts PMSL=GRIB inside --data-dir and binds its bytes in the preparation source manifest |
 | `--thompson-version {wrf_461,wrf_44}` | _(the parser declares no help text for this option)_ |
 | `--tiles {off,auto,on}` | [tiles] mode for this launch's forecast: 'auto' streams a domain the card cannot hold through host memory, 'on' always streams, 'off' runs resident. A prepared bundle (--prepared-root, --restart) takes it as an execution control, never into its hash-bound config; a fetching launch runs a copy of the config with the mode re-stated, as --cycle does |
@@ -879,8 +902,9 @@ Takes no options of its own.
 | `--vortex-init {off,relocate}` | TC initial vortex: relocate = relocation and intensity correction toward TC vitals |
 | `--vortex-size-change-limit FRACTION` | largest RMW change of one relocation (default 0.15, the published per-cycle bound) |
 | `--vortex-vitals VITALS.json` | tc-vitals/1 document (rw_tc_vitals) holding the record at the initial time |
+| `--vram-gib` | card capacity in GiB for tiled execution |
 | `--wait-for-cycle` | download routes only: wait for a cycle whose first hours are due more than 24 h from now; without it (or the config's [fetch] wait_for_cycle = true) such a cycle is refused with its date and the wait, since it is most often a typo |
-| `--warm-kernels` | _(accepted, but not listed by --help)_ |
+| `--warm-kernels` | Accepted for compatibility. This option has no effect on this command. Automatic warm-up is controlled separately by `GPUWM_KERNEL_PLAN`. |
 | `--waves {on,off}` | couple spectral ocean waves on the parent grid (default off) |
 | `--waves-options JSON` | wave source_pack, nf, nd, coarsening, interval_seconds, render_interval_seconds, roughness_feedback and stations |
 | `--whole-cycle` | download routes only: the fetch stage waits for the whole cycle (the old rule) instead of taking each lead as it posts; wins over the config's [fetch] as_posted |
@@ -901,6 +925,7 @@ Takes no options of its own.
 | `--dx-m` | _(the parser declares no help text for this option)_ |
 | `--explain` | print the full reasoning, alternate routes and per-item evidence behind this command's output, instead of the default one-line-per-item summary |
 | `--member-map` | _(the parser declares no help text for this option)_ |
+| `--members LIST.json` | EXPERIMENTAL: pool the members a LIST.json names (gpuwm.ensemble.pool) into --out |
 | `--mrms-cache` | _(the parser declares no help text for this option)_ |
 | `--neighbourhood` | also reduce and draw the NMEP/LPMM products the manifest declares (off by default) |
 | `--offline` | _(the parser declares no help text for this option)_ |
@@ -908,6 +933,18 @@ Takes no options of its own.
 | `--render-fields` | comma-separated headline fields to render in addition to refl (e.g. refl,uh) |
 | `--renderer` | _(the parser declares no help text for this option)_ |
 | `--valid-time` | _(the parser declares no help text for this option)_ |
+
+## `gpuwm ensemble-products --members`
+
+| option | what it does |
+|---|---|
+| `--hour VALID` | draw only this valid time (repeatable; 2026-11-18T09:00:00) into --out, beside the hours from earlier calls. Totals still count from the product's start |
+| `--lattice ROSTER.json` | the roster: its cycle and hours bound the product window |
+| `--members LIST.json` | member pool folders: a JSON list of folders or {pool, id, engine, lagHours} |
+| `--out DIR` | folder for pooled output |
+| `--remove-engine-bias BIAS.json` | subtract {engine: {field: offset}} from each engine's members (off by default) |
+| `--renderer` | renderer executable for the pooled maps |
+| `--source-label WORDS` | the words in the maps' source slot, for example the members' starts and edges |
 
 ## `gpuwm export`
 
@@ -1075,7 +1112,7 @@ Takes no options of its own.
 | `--thompson-fork-only` | stage only the fork coefficient set and leave classic tables alone |
 | `--thompson-fork-root DIR` | stage fork tables into DIR instead of the selected fork cache |
 | `--wif` | also stage QNWFA_QNIFA_SIGMA_MONTHLY.dat (215 MiB), the global monthly aerosol climatology the mp_physics=28 WIF ingest reads (aer_init_opt=1 with wif_input_opt=1), into ~/.gpuwm/wif under the same SHA-256 contract. Opt-in: it is an input dataset, not a coefficient table. Forecast fetches acquire it automatically when selected physics needs it |
-| `--wif-only` | with --wif, stage only that dataset and leave the coefficient tables alone |
+| `--wif-only` | stage only the --wif dataset (implies --wif) and leave the coefficient tables alone |
 | `--wif-root DIR` | stage the WIF dataset into DIR instead of ~/.gpuwm/wif (same meaning as GPUWM_WIF_DATA_ROOT) |
 
 ## `gpuwm fire-ideal`
@@ -1137,15 +1174,17 @@ Takes no options of its own.
 | `--branch-from PARENTS` | branch members from saved checkpoints in a parent-list JSON |
 | `--branch-hours` | forecast hours after each parent checkpoint (default 1) |
 | `--branch-surface` | also apply the WoFS seeded soil-moisture and SST draws after restore |
-| `--card` | target card for domain sizing, e.g. 16gb |
+| `--card` | target card for domain sizing and tiled execution, e.g. 16gb |
 | `--cards all\|0,1` | cards for checkpoint branches: all visible cards or visible ordinals |
 | `--center` | regional domain center LAT,LON |
 | `--checkpoint-at WRF_TIME[,WRF_TIME...]` | keep selected scheduled WRF-input checkpoints (WRF valid times or end) |
+| `--child-strip I,J,NX,NY,RATIO[,WIDTH]` | save a perimeter strip for an offline child. Fixed-step --met-em writes for active direct nests by default. Use off to disable. Use one-based parent starts and child mass-cell counts, 'namelist' for direct children of d01, or a separate namelist.input path. Repeat for siblings. |
 | `--cycle YYYY-MM-DDTHH\|latest` | download routes only: run the config at this cycle; wins over the config's [fetch] cycle the way --transport does. The config is re-timed (start time, delayed nests, namelists) into <outdir>/cycles/<cycle>/; latest is resolved once, under the run's posting rule (as posted: the newest cycle whose start needs are posted) |
 | `--cyclone-products JSON` | JSON common_grid and optional grid_id/products; ordinary go accumulates max-wind, gust, min-pressure and track at every committed step |
 | `--data-dir DIR` | download routes only: use this existing download instead of the automatically managed request cache |
 | `--devices N` | resident slab count; replaces [devices] count |
 | `--dry-run` | validate the route and show how to launch it; fetch and run nothing |
+| `--edge-hold KM` | Hydrometeor envelope in km (0 keeps the linear table). With WRF inputs, opt into linear GPUWM wrfbdy hydrometeor tables. Prepare them with lbc_hydrometeor_envelope_km = 0. Experimental Morrison handover derives missing number tables in correct mode. Without the flag WRF inputs retain flow-dependent condensate. |
 | `--ensemble-seed` | the member seed root; the same root draws the same members |
 | `--era5-provider {arco,cds}` | _(the parser declares no help text for this option)_ |
 | `--explain` | print the full reasoning, alternate routes and per-item evidence behind this command's output, instead of the default one-line-per-item summary |
@@ -1157,6 +1196,7 @@ Takes no options of its own.
 | `--health-debug` | WRF inputs: write detailed health diagnostics |
 | `--history-compression {deflate,none}` | history frame storage: deflate (default; lossless NetCDF-4, the same values in about a third of the disk) or none (classic CDF-2). Also GPUWM_HISTORY_COMPRESSION |
 | `--history-interval SECONDS` | history frame interval when creating a generated-source domain |
+| `--hosts HOST:CARDS,...` | EXPERIMENTAL: run the [devices] split's ranks on several machines, e.g. hostA:0-7,hostB:0-7: one rank per card listed, the first host is this one, the others are started over ssh with the same command and need the same installation and inputs at the same paths and NCCL (nvidia-nccl-cu13); replaces [devices] count and ids |
 | `--hours` | forecast duration when creating a domain (default 3 h) |
 | `--hydro on\|off\|SETTINGS.toml` | hydro is opt-in: --hydro on couples NextGen hydro wherever a hydrofabric covers the domain; a TOML file selects settings; without it the forecast has no hydro |
 | `--icechunk-store URL` | Output store base: local path or s3://bucket/prefix; domain and member paths are appended (default RUN/icechunk) |
@@ -1168,7 +1208,7 @@ Takes no options of its own.
 | `--lake-state {auto,forcing,glsea,era5-land,acspo-l3s,acspo-l3s-na,observed,stated}` | WRF and met_em inputs: where the lakes start from at a cold start: auto (default) requests the analysis of an automatic source that covers the domain's lakes (the NOAA GLERL Great Lakes analysis), forcing keeps the input files' own lake surface and requests nothing, or a source-table row by id |
 | `--lake-state-path FILE` | WRF and met_em inputs: the acquired CF NetCDF file a --lake-state row reads, for a row with no download address |
 | `--late-after-minutes MIN` | download routes only: how far past its scheduled time a lead may be before the run stops with exit 75; wins over the config's [fetch] late_after_minutes and the source row's budget |
-| `--live-products-width` | _(accepted, but not listed by --help)_ |
+| `--live-products-width` | Accepted for compatibility. This option has no effect on this command. |
 | `--max-lag-hours` | oldest lagged cycle (0 disables lags) |
 | `--member ID` | select one generated source trajectory; fetch accepts member lists |
 | `--member-sharing {auto,mps,contexts}` | how co-resident checkpoint branches share a card: a private MPS controller for this launch, or one CUDA context per member (default auto: MPS where the controller exists) |
@@ -1190,16 +1230,21 @@ Takes no options of its own.
 | `--physics-arms {fill,all,off}` | _(the parser declares no help text for this option)_ |
 | `--prepare-only` | fetch and stream prepared inputs without starting a forecast; its disk check admits the download and the preparation, and says beside them what the forecast from them will write |
 | `--prepared-root DIR` | run this existing prepared bundle without fetch or preparation; add --restart to continue its checkpoint |
+| `--prepared-store DIR` | EXPERIMENTAL (recipe and roster ensembles): with --prepare-only, publish each prepared member into DIR once per preparation binding; without it, restore every member DIR holds and prepare only the rest |
+| `--prepared-store-restore {copy,move}` | how a restored member leaves the store: copy (default; the store is unchanged) or move (the entry is renamed into this run; for a store staged for one order) |
 | `--products LIST` | which products the render stage draws: a comma-separated list of catalog slugs, 'all' (the default -- the renderer's whole catalog), or 'none' to stop after the forecast. The same spelling `gpuwm render --products` takes |
 | `--publish-cmd COMMAND` | optional delivery command; manifest JSON on stdin, no shell (default: off) |
 | `--publish-root DIR` | local static web root (default: run output/www) |
 | `--readiness` | print gpuwm.readiness.v1 for the config's fetch window on stdout and run nothing: exit 0 ready, 75 not yet, 2 refused |
-| `--readiness-fold` | _(accepted, but not listed by --help)_ |
+| `--readiness-fold` | Accepted for compatibility. This option has no effect on this command. |
 | `--recipe {wofs,time-lagged,multi-model,surface-state,member-roster}` | take each ensemble member from a real source trajectory: time-lagged runs earlier cycles of the config's own source over the same window, multi-model runs the trajectories --trajectories lists, surface-state runs seeded soil moisture scales and SST offsets from [ensemble.perturbation], member-roster runs named land and fixed surface arms from [ensemble.member_variants] |
-| `--restart CHECKPOINT` | continue an existing checkpoint into fresh output; a checkpoint gpuwm go wrote resumes from its own run folder's prepared bundle, other prepared-cache checkpoints also need --prepared-root |
+| `--restart CHECKPOINT` | continue an existing checkpoint into fresh output; a checkpoint gpuwm go wrote resumes, under the config the run was launched with, from the prepared bundle and WPS namelist its run folder records; other prepared-cache checkpoints also need --prepared-root. go keeps only the newest checkpoint set unless launched with --keep-checkpoints N (0 keeps every set) |
 | `--restart-from WRFRST` | WRF inputs: start from native WRF restart state |
 | `--restart-roster JSON` | continue the exact original members from a durable ensemble restart roster |
 | `--resume-ensemble RUN` | retry unfinished checkpoint branches in RUN; preserve completed members and failed attempts |
+| `--roster ROSTER.json` | EXPERIMENTAL: run the regional rows of a gpuwm.roster.v1 member roster as this ensemble's members (implies --recipe member-roster): a roster file, or a shipped table's name (storm-scale-8, storm-scale-16) stamped with this config's start, area and length |
+| `--roster-donor donor.json` | a prepared gpuwm.donor-fields.v1 store for the roster's anomaly rows (default: fetched beside the expanded config) |
+| `--roster-rows ID,ID` | only these regional rows of --roster (default: every regional row) |
 | `--rrtmg-variant {rte-rrtmgp,rrtmg_legacy}` | _(the parser declares no help text for this option)_ |
 | `--run-seconds` | shorten a --wrfinput forecast inside its boundary coverage |
 | `--run-stamp {on,off}` | put this run's forecast files, pictures and diagnostics in its own timestamped folder under --outdir (default on): --outdir/run-<YYYYMMDD>-<HHMMSS>Z_i<YYYYMMDD><HHMM>Z/ (launch instant UTC, then the model initialisation time; the _i part is omitted when the run's init time cannot be read). Successive runs of one configuration then never overwrite or interleave each other. 'off' writes straight into --outdir, which is what releases up to 2.4.1 did; it is kept only for a consumer still written against that and is a workaround, not a supported alternative |
@@ -1209,9 +1254,9 @@ Takes no options of its own.
 | `--smoke-radiation {on,off}` | explicit transported aerosol radiation feedback: on selects live SW/LW optics instead of aerosol climatology and shortwave-only smoke; off disables live feedback. Requires active optical mass rows; omitted preserves the recipe. See docs/solar-products.md |
 | `--soil-source` | WRF inputs: original met_em and Vtable directory for soil recovery |
 | `--source SOURCE[:N],...` | create a 3 km WoFS-shape ensemble domain; mixed family counts sum to --members; eligible registry ids: hrrr, hrrr-prs, gem-gdps, gem-hrdps, gem-rdps, icon-global, icon-eu, icon-d2, hrrr-ak, gfs, gfs-pressure, hafs-a, hafs-b, gdas, gefs-v11-flat, gefs-reforecast, gefs-reforecast-weekly, gefs-v11, gefs, aigfs, aigefs, ecmwf-open-data, ecmwf-open-data-0p1, ecmwf-ens, aifs, earth2, earth2-fcn3, earth2-sfno, earth2-pangu, earth2-aurora, earth2-fengwu, earth2-aifs, earth2-fuxi, earth2-stormcast, earth2-atlas, earth2-atlas-si, earth2-aifs2, earth2-aifs-ens, earth2-aifs2-ens, earth2-aurora15, earth2-aurora15-6h, earth2-aurora15-ensemble, earth2-aurora15-ensemble-6h, earth2-gencast-mini, earth2-weathernext2, earth2-weathernext2-mini, earth2-ucast, earth2-graphcast-operational, earth2-graphcast-small, earth2-stormcast-conus, earth2-atlas-crps, rap-native, hrrr-native, nam218, rap, nam, rrfs, rrfs-ens, rrfs-ens-ak, rrfs-ens-hi, rrfs-ens-pr, rrfs-public, era5, era5-l137, 20crv3, 20crv3-cf |
-| `--stage-only STAGE` | _(accepted, but not listed by --help)_ |
-| `--static-cache-key` | _(accepted, but not listed by --help)_ |
-| `--static-cache-root` | _(accepted, but not listed by --help)_ |
+| `--stage-only STAGE` | Accepted for compatibility. This option has no effect on this command. |
+| `--static-cache-key` | Accepted for compatibility. This option has no effect on this command. |
+| `--static-cache-root` | Accepted for compatibility. This option has no effect on this command. |
 | `--storm-center LAT,LON` | vitals/tracker storm center in degrees |
 | `--storm-merge SOURCE` | inner-core donor source; opt-in balanced initialization |
 | `--storm-merge-grid SOUTH,WEST,DEGREES,NX,NY` | initialization lattice; background is resampled before insertion |
@@ -1225,6 +1270,10 @@ Takes no options of its own.
 | `--storm-merge-supplement ROLE=FILE` | _(the parser declares no help text for this option)_ |
 | `--storm-merge-width-km` | _(the parser declares no help text for this option)_ |
 | `--storm-nests N\|auto\|off` | storm-following fine nests that spawn on their own: N dormant slots (or 'auto', priced from the card's free memory) watch the parent's 2-5 km updraft helicity, each nest follows its storm and stops when it decays, merges or leaves the domain. Overrides the config's [storm_nests] slots; 'off' removes the automatic slots (docs/storm-nests.md) |
+| `--strip-child-dt SECONDS` | align the strip to an independent child step (decimal or fraction, e.g. 4/3) |
+| `--strip-point LAT,LON,NX,NY,RATIO` | save a strip centred like downscale --point with a fixed --child-size |
+| `--strip-start-seconds` | start strip output this many seconds after the parent starts |
+| `--strip-steps` | write every N parent steps (default fits the remaining forecast in intervals up to 60 s, minimum one step) |
 | `--supplement ROLE=PATH` | explicit preparation donor; repeat for multiple files. HRRR accepts PMSL=GRIB inside --data-dir and binds its bytes in the preparation source manifest |
 | `--thompson-version {wrf_461,wrf_44}` | _(the parser declares no help text for this option)_ |
 | `--tiles {off,auto,on}` | [tiles] mode for this launch's forecast: 'auto' streams a domain the card cannot hold through host memory, 'on' always streams, 'off' runs resident. A prepared bundle (--prepared-root, --restart) takes it as an execution control, never into its hash-bound config; a fetching launch runs a copy of the config with the mode re-stated, as --cycle does |
@@ -1233,8 +1282,9 @@ Takes no options of its own.
 | `--vortex-init {off,relocate}` | TC initial vortex: relocate = relocation and intensity correction toward TC vitals |
 | `--vortex-size-change-limit FRACTION` | largest RMW change of one relocation (default 0.15, the published per-cycle bound) |
 | `--vortex-vitals VITALS.json` | tc-vitals/1 document (rw_tc_vitals) holding the record at the initial time |
+| `--vram-gib` | card capacity in GiB for tiled execution |
 | `--wait-for-cycle` | download routes only: wait for a cycle whose first hours are due more than 24 h from now; without it (or the config's [fetch] wait_for_cycle = true) such a cycle is refused with its date and the wait, since it is most often a typo |
-| `--warm-kernels` | _(accepted, but not listed by --help)_ |
+| `--warm-kernels` | Accepted for compatibility. This option has no effect on this command. Automatic warm-up is controlled separately by `GPUWM_KERNEL_PLAN`. |
 | `--waves {on,off}` | couple spectral ocean waves on the parent grid (default off) |
 | `--waves-options JSON` | wave source_pack, nf, nd, coarsening, interval_seconds, render_interval_seconds, roughness_feedback and stations |
 | `--whole-cycle` | download routes only: the fetch stage waits for the whole cycle (the old rule) instead of taking each lead as it posts; wins over the config's [fetch] as_posted |
@@ -2182,6 +2232,7 @@ Takes no options of its own.
 | `--list-sources` | print the provenance-bound source capability manifest as JSON |
 | `--mapped-engine {rust,python}` | which engine decodes mapped source bytes; omitted, the default engine runs. `python` is a documented WORKAROUND -- the slower Python decode path, kept reachable so a decode the Rust engine gets wrong has a way around it while the defect is fixed -- not a supported mode to prefer |
 | `--mapping` | strict rw-wps.mapping.v1 field/coordinate/target contract |
+| `--member-anomaly JSON` | EXPERIMENTAL: a roster member's gpuwm.member-anomaly.v1 declaration, added to the mapped state at the times it names before real initialization |
 | `--namelist-input` | _(the parser declares no help text for this option)_ |
 | `--namelist-support-report` | classify --wps-namelist/--namelist-input and print the exact stock-WRF versus gpuwm support report as JSON |
 | `--no-stock-wrf-export` | prepare the forecast only, and do not attempt the bonus unchanged-WRF wrfinput/wrfbdy export |
@@ -2695,7 +2746,7 @@ Takes no options of its own.
 | `--pair-labels ('LEFT', 'RIGHT')` | panel labels (default: the two directory names) |
 | `--pair-subtitle TEXT` | optional pair-sheet subtitle |
 | `--pair-title TITLE` | pair-sheet title (default 'Paired comparison') |
-| `--products LIST` | comma-separated products: refl, t2, wind10, precip, olr, or 'all' (default); with the rust engine these are refl=composite_reflectivity, t2=2m_temperature, wind10=10m_wind_speed_and_direction, precip=total_qpf, olr=var:wrf_olr, raw catalog slugs (sbcape, srh_0_1km, ...) also work and 'all' renders its full catalog |
+| `--products LIST` | comma-separated products: refl, t2, wind10, precip, olr, or 'all' (default); with the rust engine these are refl=composite_reflectivity, t2=2m_temperature, wind10=10m_wind_speed_and_direction, precip=total_qpf, olr=var:wrf_olr, raw catalog slugs (sbcape, srh_0_1km, ...) also work and 'all' renders its full catalog; 'experimental' (EXPERIMENTAL, opt-in: 'all,experimental') adds 3.0.15's new winter maps (snow, sleet, freezing rain and rain since the start, 24 h snowfalls, NBM-ratio snowfall), which 'all' leaves out; each is also drawn when named |
 | `--radar-colors {standard,classic}` | rust engine: the colour tables the reflectivity and radial velocity products draw with -- standard (the radar tables, the default) or classic (the reflectivity ladder and blue-red velocity scale before 2.8.5). One name selects every radar-table product; RUSTWX_RADAR_COLORS is the environment spelling, which `gpuwm go` and `gpuwm run` renders also read |
 | `--radar-volumes FILES\|FOLDER` | rust engine: NEXRAD level II volume files or folders (repeat, or separate with ';') for the observed-radar products var:obs_radar_lowest_tilt and var:obs_radar_composite, drawn on the model's own map frame; per radar, the volume nearest each frame's valid time (within 10 minutes) is used (docs/public/RENDER-LEVELS-AND-RADAR.md) |
 | `--range PRODUCT=LOW:HIGH[:STEP]` | rust engine: draw PRODUCT on a fixed value range, for example 1km_reflectivity=5:75 (each value keeps its colour; with a STEP, a band edge every STEP). Repeat for more products. Omitted, every bar is the product's own |
@@ -2728,7 +2779,7 @@ Takes no options of its own.
 | `--exit-code N` | the exit status the failing command returned, recorded in the manifest (nothing on disk records it) |
 | `--explain` | print the full reasoning, alternate routes and per-item evidence behind this command's output, instead of the default one-line-per-item summary |
 | `--log FILE` | an additional log file to include, for output that was redirected outside the run directory (repeatable) |
-| `--output PATH` | where to write the zip: a file path, or a directory to name it in (default: the current directory, falling back to the system temporary directory and then your home directory if a write is refused) |
+| `--output, -o PATH` | where to write the zip: a file path, or a directory to name it in (default: the current directory, falling back to the system temporary directory and then your home directory if a write is refused) |
 
 ## `gpuwm research`
 
@@ -2823,8 +2874,11 @@ Takes no options of its own.
 | `--analysis BUNDLE` | WRF inputs: start from an analysis bundle (wrf-analysis-bundle/1, docs/analysis-bundle-wrf.md): a directory or its manifest.json. Every file is checked by SHA-256, and a grid, vertical coordinate or static field other than the run's is refused by name. The analysis (or, with --iau on, its background) becomes the run's wrfinput; with --restart or --restart-from it is added at the restart instant |
 | `--analysis-work DIR` | with --analysis: where the door writes what it derives (the run directory, the background, the rebased boundary, the plan); default <outdir>.analysis-work/<manifest digest> |
 | `--benchmark` | WRF inputs: time the forecast as a benchmark. Draws no products and runs no post-run verification, then prints the read, init, first step, steps and write times WRF's rsl.out reports, and the process total (also OUTDIR/benchmark-timing.json) |
+| `--card` | target card for tiled execution, e.g. 16gb |
 | `--checkpoint-at TIMES` | WRF inputs: write only these scheduled checkpoints, as comma-separated WRF valid times (2022-06-13_22:00:00) or `end`; each must be a restart_interval instant of the run. Absent writes every scheduled checkpoint |
+| `--child-strip I,J,NX,NY,RATIO[,WIDTH]` | save a perimeter strip for an offline child. Fixed-step --met-em writes for active direct nests by default. Use off to disable. Use one-based parent starts and child mass-cell counts, 'namelist' for direct children of d01, or a separate namelist.input path. Repeat for siblings. |
 | `--directory-input-hash {inventory,content}` | how declared directory inputs (the static geography tree) are bound to this run's identity: 'inventory' (default) uses relative path, size, and mtime; 'content' reads every file and uses its SHA-256. Use 'content' when two runs being compared for byte identity stage their geography separately, and when an mtime-preserving change to that tree must not go unnoticed (docs/public/DETERMINISM.md). Also settable as GPUWM_DIRECTORY_INPUT_HASH. |
+| `--edge-hold KM` | Hydrometeor envelope in km (0 keeps the linear table). With WRF inputs, opt into linear GPUWM wrfbdy hydrometeor tables. Prepare them with lbc_hydrometeor_envelope_km = 0. Experimental Morrison handover derives missing number tables in correct mode. Without the flag WRF inputs retain flow-dependent condensate. |
 | `--explain` | print the full reasoning, alternate routes and per-item evidence behind this command's output, instead of the default one-line-per-item summary |
 | `--family-weights ai=0.5,physics=0.5` | family probability masses, must sum to 1; defaults to member shares |
 | `--gpu-uuid GPU-UUID` | physical GPU UUID to lock for a one-card run. With [devices] count > 1 use ids in CUDA_VISIBLE_DEVICES order |
@@ -2850,7 +2904,7 @@ Takes no options of its own.
 | `--output-format FORMATS` | Output-format table rows, comma separated (default netcdf); netcdf,icechunk adds atomic native Zarr v3 history |
 | `--prep-timeout SECONDS` | optional preparation heartbeat timeout; default is no timeout until integration begins |
 | `--preprocess-backend {cuda,cpu,auto}` | CONFIG: where the root domain's preparation runs, overriding [case_data] preprocess_backend (default: that key, else auto, which prepares on the CPU when the card reads busy or cannot hold it); pin it so two runs you compare start from the same preparation. Nests prepare on the card either way |
-| `--products` | WRF inputs: comma-separated map products, or none |
+| `--products` | WRF inputs: comma-separated map products, or none; 'experimental' (EXPERIMENTAL, opt-in, e.g. 'all,experimental') adds the new winter maps and the ensemble's winter types |
 | `--recipe {wofs,time-lagged,multi-model,surface-state,member-roster}` | take each ensemble member from a real source trajectory: time-lagged runs earlier cycles of the config's own source over the same window, multi-model runs the trajectories --trajectories lists, surface-state runs seeded soil moisture scales and SST offsets from [ensemble.perturbation], member-roster runs named land and fixed surface arms from [ensemble.member_variants] |
 | `--restart RST` | resume from a gpuwmrst restart file written by an earlier run of the SAME config (only the forecast length / output and restart cadence and each domain's history window, history_begin_s / history_end_s, may differ); restart writing itself is the restart_interval_s config key |
 | `--restart-from WRFRST` | continue a WRF run from its restart file (wrfrst_d01_<time>, any suffix): the state, physics and clock are the file's, and the namelist.input and wrfbdy_d01 beside it (or in --wrfinput DIR) supply the settings and the lateral forcing. With --run-seconds, the window after the restart instant |
@@ -2859,6 +2913,10 @@ Takes no options of its own.
 | `--run-seconds` | shorten a --wrfinput or --met-em run inside its forcing coverage |
 | `--scale PRODUCT=MIN:MAX[:STEP]\|PRODUCT=standard` | draw PRODUCT on a fixed colour scale, in the units its colour bar shows: PRODUCT=MIN:MAX (about 20 bands), PRODUCT=MIN:MAX:STEP, or PRODUCT=standard for its standard scale with nothing fitted (all=standard: every product). Repeat for more products, e.g. --scale 2m_temperature=25:55:1. Without it a map whose scale follows its field is held, for the whole run, on the scale its first frame set (<run folder>/colour-scales) |
 | `--soil-source DIR` | WRF inputs: original met_em and Vtable directory for automatic soil-water recovery; defaults to the input directory |
+| `--strip-child-dt SECONDS` | align the strip to an independent child step (decimal or fraction, e.g. 4/3) |
+| `--strip-point LAT,LON,NX,NY,RATIO` | save a strip centred like downscale --point with a fixed --child-size |
+| `--strip-start-seconds` | start strip output this many seconds after the parent starts |
+| `--strip-steps` | write every N parent steps (default fits the remaining forecast in intervals up to 60 s, minimum one step) |
 | `--supervisor-max-restarts N` | fresh-process recovery attempts (default 3) |
 | `--thompson-version {wrf_461,wrf_44}` | WRF inputs: override the classic Thompson generation selected from producer TITLE |
 | `--trajectories FILE` | the multi-model member list: a JSON or TOML file of {source, cycle[, member]} entries, one per member (selects --recipe multi-model) |
@@ -2869,6 +2927,7 @@ Takes no options of its own.
 | `--urban-ucm-generation {wrf_471,wrf_480}` | _(the parser declares no help text for this option)_ |
 | `--vertical-grid` | met_em: native, wrf-auto, or explicit:PATH eta grid |
 | `--vertical-levels` | met_em: requested level count for the selected vertical grid |
+| `--vram-gib` | card capacity in GiB for tiled execution |
 | `--waves {on,off}` | couple spectral ocean waves on the parent grid (default off) |
 | `--waves-options JSON` | wave source_pack, nf, nd, coarsening, interval_seconds, render_interval_seconds, roughness_feedback and stations |
 | `--wrfinput DIR` | WRF real.exe directory containing wrfinput_d0*, wrfbdy_d01 and producing namelist.input (instead of CONFIG) |
@@ -2946,9 +3005,11 @@ Takes no options of its own.
 |---|---|
 | `--devices N` | resident slab count; replaces [devices] count (on a tree, for every grid [devices] domains names) |
 | `--devices-table JSON` | [devices] table as JSON (count, grid, ids, transport, and on a tree domains); validated by the runner, without modifying the prepared configuration or its digests |
+| `--edge-hold KM` | Override the prepared root's hydrometeor envelope in km. Zero preserves the linear boundary tables. |
 | `--experiment-config TOML` | the experiment TOML this preparation was bound to (the tree runner binds its digest; the single-domain runner binds it through the proof) |
 | `--explain` | print the full reasoning, alternate routes and per-item evidence behind this command's output, instead of the default one-line-per-item summary |
 | `--health-debug` | write per-step health diagnostics with the prepared hierarchy runner |
+| `--hosts HOST:CARDS,...` | EXPERIMENTAL: run the [devices] split's ranks on several machines, e.g. hostA:0-7,hostB:0-7: one rank per card listed, the first host is this one, the others are started over ssh with the same command and need the same installation and inputs at the same paths and NCCL (nvidia-nccl-cu13); replaces [devices] count and ids |
 | `--icechunk-store URL` | Output store base: local path or s3://bucket/prefix; domain and member paths are appended (default RUN/icechunk) |
 | `--io-mode {history}` | history output (the only mode this seam offers; `--io-mode none` is a runner-level diagnostic, reachable through --print-command) |
 | `--no-memory-gate` | restore a forecast whose priced peak envelope exceeds this card's free memory anyway, as `gpuwm go --no-memory-gate` does: the envelope is an upper bound and the card's own allocation then decides; a model state too big to build at all is still refused |
@@ -3360,7 +3421,7 @@ Takes no options of its own.
 |---|---|
 | `--boxes` | comma-separated gpuwm check --json receipts |
 | `--explain` | print the full reasoning, alternate routes and per-item evidence behind this command's output, instead of the default one-line-per-item summary |
-| `--output` | _(the parser declares no help text for this option)_ |
+| `--output, -o` | _(the parser declares no help text for this option)_ |
 | `--region` | _(the parser declares no help text for this option)_ |
 | `--registry-dir` | _(accepted, but not listed by --help)_ |
 
@@ -3800,10 +3861,12 @@ Takes no options of its own.
 | `--devices N` | resident slab count; replaces [devices] count |
 | `--devices-table JSON` | _(accepted, but not listed by --help)_ |
 | `--domain-bundle` | explicit hierarchy d01 bundle; if omitted it is derived from the hash-bound domain-artifacts manifest |
+| `--edge-hold KM` | Root hydrometeor envelope in km. Zero keeps the linear table. |
 | `--experiment-config` | _(the parser declares no help text for this option)_ |
 | `--frame-markers` | publish OUTDIR/ready/<frame>.json after each history frame is fsynced, self-validated and renamed into place (the default). A marker that exists names a frame that is complete and readable, which is the signal to poll for instead of racing the writer with a size check |
 | `--health-debug` | Validate the canonical whole-domain state each step. |
 | `--history-interval-seconds` | history cadence; must equal the hash-bound experiment's d01 history_interval_s, and defaults to it when omitted |
+| `--hosts HOST:CARDS,...` | EXPERIMENTAL: run the split's ranks on several machines, e.g. hostA:0-7,hostB:0-7 (one rank per card listed; the first host is this one; the others are started over ssh with the same command and the same paths); replaces [devices] count and ids |
 | `--io-mode {history}` | _(the parser declares no help text for this option)_ |
 | `--materialize-authorities` | create one hash-receipted named-source experiment/WPS authority pair for an exact physics profile, then exit. Run it first on the line and with --help after it for that mode's own options |
 | `--no-frame-markers` | do not publish frame-ready markers |
@@ -3852,6 +3915,7 @@ Takes no options of its own.
 |---|---|
 | `--devices N` | split every grid the tree's [devices] domains names (default every grid) into N resident slabs; replaces [devices] count |
 | `--devices-table JSON` | the tree's [devices] table as JSON (count, grid, ids, transport, domains); validated here, without modifying the prepared configuration or its digests |
+| `--edge-hold KM` | Specified root hydrometeor envelope in km. Zero keeps the linear table. |
 | `--experiment-config` | _(the parser declares no help text for this option)_ |
 | `--experiment-config-sha256` | _(the parser declares no help text for this option)_ |
 | `--frame-markers` | publish OUTDIR/ready/<frame>.json after each history frame is fsynced, self-validated and renamed into place (the default). A marker that exists names a frame that is complete and readable, which is the signal to poll for instead of racing the writer with a size check |
@@ -3941,6 +4005,7 @@ Takes no options of its own.
 | `--list-sources` | print the provenance-bound source capability manifest as JSON |
 | `--mapped-engine {rust,python}` | which engine decodes mapped source bytes; omitted, the default engine runs. `python` is a documented WORKAROUND -- the slower Python decode path, kept reachable so a decode the Rust engine gets wrong has a way around it while the defect is fixed -- not a supported mode to prefer |
 | `--mapping` | strict rw-wps.mapping.v1 field/coordinate/target contract |
+| `--member-anomaly JSON` | EXPERIMENTAL: a roster member's gpuwm.member-anomaly.v1 declaration, added to the mapped state at the times it names before real initialization |
 | `--namelist-input` | _(the parser declares no help text for this option)_ |
 | `--namelist-support-report` | classify --wps-namelist/--namelist-input and print the exact stock-WRF versus gpuwm support report as JSON |
 | `--no-stock-wrf-export` | prepare the forecast only, and do not attempt the bonus unchanged-WRF wrfinput/wrfbdy export |

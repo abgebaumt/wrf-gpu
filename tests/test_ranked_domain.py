@@ -166,8 +166,10 @@ def test_store_frame_downloads_exactly_what_fields_reads():
     assert read == declared, (read, declared)
     # THM is the USE_THETA_M=0 record, derived as T is (2.9.1).
     # OCEAN_SST/OCEAN_SST_CHANGE are the coupled ocean's masked history rows (2.9.4).
+    # The lake columns' seven history rows are lake_history_fields over the lake carriers (3.0.14 fold).
+    from gpuwm.core.lake import LAKE_HISTORY
     assert set(StoreFrame._DERIVED_INPUTS) == {"T", "THM", "P", "PSFC", "FS_GEN_IDMAX",
-                                               "OCEAN_SST", "OCEAN_SST_CHANGE"}
+                                               "OCEAN_SST", "OCEAN_SST_CHANGE", *LAKE_HISTORY}
 
 
 def test_deferred_frame_waits_then_assembles_once():

@@ -1368,7 +1368,7 @@ def _do_install_hooks() -> None:
             np.int32(open_x), np.int32(open_y), np.int32(vorder),
         )
         kern(grid, (moist_mod._TPB, 1, 1), args)
-        if vorder == 5:
+        if vorder == 5 and not getattr(coord, "stock_pd_vertical", False):
             _get_dtptr_kernel("pd_vertical_sl", "pd_vertical_sl")(
                 grid, (moist_mod._TPB, 1, 1), args,
             )
@@ -1472,7 +1472,7 @@ def _do_install_hooks() -> None:
         _get_dtptr_kernel("pd_advection_fast", "pd_fluxes_fast", fast=True)(
             ((nx + 1 + 31) // 32, (ny + 1 + 7) // 8, nz + 1), block, fluxes,
         )
-        if vorder == 5:
+        if vorder == 5 and not getattr(state, "stock_pd_vertical", False):
             _get_dtptr_kernel("pd_vertical_sl", "pd_vertical_sl")(
                 ((nx + 1 + moist_mod._TPB - 1) // moist_mod._TPB, ny + 1, nz + 1),
                 (moist_mod._TPB, 1, 1), fluxes,

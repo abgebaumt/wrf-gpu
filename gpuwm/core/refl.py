@@ -555,6 +555,29 @@ def refl_melting_for(state) -> bool:
 #: The original name, kept because hex imports it.
 wsm6_refl_melting_for = refl_melting_for
 
+
+def stand_in_refl_melting(state):
+    """The ``refl10cm_from_melting`` a stand-in for ``state`` carries, or ``None`` for none.
+
+    THE BREAKAGE.  A streamed (tiled) domain diagnoses its analysis
+    REFL_10CM on host-staged slabs, and each slab was stamped with
+    :func:`refl_melting_for`'s answer, the WSM6/Thompson rule (True on every
+    ARW state).  That explicit True overrode Morrison's rule
+    (:func:`morrison_refl_melting_for`, off unless exact mode) and TEMPO's
+    (off unless the state sets it): the bot's 256 x 256 x 50 3 km Morrison
+    member run streamed in 16 tiles wrote a t=0 REFL_10CM differing from the
+    resident run's at 964,789 of 3,211,264 points, by up to 15.7 dBZ, every
+    other word identical.  A stand-in carries only what the state itself
+    says (its explicit switch, or the MPAS seam's default off), so each
+    scheme's own rule answers on the slab exactly as on the state.
+    """
+    explicit = getattr(state, "refl10cm_from_melting", None)
+    if explicit is True or explicit is False:
+        return explicit
+    if type(state).__module__ == MPAS_SEAM_STATE_MODULE:
+        return False
+    return None
+
 def launch_refl10cm_wsm6(qv, qr, qs, qg, t, p, refl, *,
                           hail_opt: int = 0, melting: bool = True,
                           radar_initialization="column_oracle") -> None:
@@ -1528,6 +1551,8 @@ def analysis_refl_10cm(state, cfg=None, *, shape=None, array_module=None):
         def field(name):
             return getattr(state, name, None)
     result = np.empty(shape, dtype=np.float32)
+    # Each scheme's melting rule must answer on a slab as on the state.
+    melting = stand_in_refl_melting(state)
     # GPU diagnostic kernels own the data path. Python only stages slabs.
     ny = shape[1]
     for y0 in range(0, ny, 64):
@@ -1557,7 +1582,8 @@ def analysis_refl_10cm(state, cfg=None, *, shape=None, array_module=None):
                 base = slab.thb if slab.thb.ndim == 3 else slab.thb[:, None, None]
                 return (base + slab.thp) / (cp.float32(1.0) + cp.float32(c.RVOVRD) * slab.qv)
             slab.total_theta = dry_theta
-        slab.refl10cm_from_melting = refl_melting_for(state)
+        if melting is not None:
+            slab.refl10cm_from_melting = melting
         result[:, y0:y1, :] = cp.asnumpy(diagnose(slab, cfg))
     return result
 

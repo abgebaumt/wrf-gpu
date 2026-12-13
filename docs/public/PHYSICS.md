@@ -3531,8 +3531,24 @@ WRF's against station observations. Urban options 2 and 3 are
 refused, as WRF refuses them (module_check_a_mundo.F:505-518). A nest that
 moves or is spawned mid-run is refused with mosaic on when the experiment
 loads: it rebuilds the physics without the tiles, which only the
-initialization doors build. The offline child (`gpuwm downscale`) is refused
-with mosaic on for the same reason. A domain that streams through `[tiles]`
+initialization doors build.
+
+The offline child (`gpuwm downscale`) inherits Noah mosaic with the parent's
+physics. It builds tiles from its own WPS_GEOG land fractions by default.
+With `--child-surface-from`, a child-grid `wrfinput` supplies the soil and
+processed `LANDUSEF`. A `geo_em` file supplies terrain and raw fractions.
+The child interpolates the parent's soil onto that grid and applies the
+same land fraction adjustments as an in-tree nest.
+
+With `--parent-terrain` and no surface file, the child takes its donor
+cell's fractions from the parent history or reconstructs them from the
+mosaic tiles in `--parent-restart`. This requires a checkpoint with at
+least as many tiles as the child when the history lacks `LANDUSEF`.
+A supplied surface file must carry its own fractions. Warm starts copy the
+tile categories, weights and land state on the overlap. Newly exposed
+cells keep their own initialization.
+
+A domain that streams through `[tiles]`
 or splits through `[devices]` runs mosaic (experimental, 3.0.10): each tile
 buffer or slab builds its tiles with the initialization door's builder and
 is filled with the domain's tiles. Stock-WRF export does not inventory mosaic land state. Off mode retains

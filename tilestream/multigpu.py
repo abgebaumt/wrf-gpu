@@ -1398,6 +1398,15 @@ class _ExchangeSchedule:
             for group in self.phases]
         self.finished = False
         self.timing = None
+        # [devices] hosts: the seams to other hosts (tilestream.crosshost),
+        # issued round by round in finish(); a round closes on a card only
+        # when its halos from other hosts have also been unpacked.
+        self.remote = getattr(dom, "_crosshost", None)
+        self.remote_done = set()
+
+    def _remote_pending(self, p, g) -> bool:
+        return (self.remote is not None and p not in self.remote_done
+                and self.remote.inbound(p, g))
 
     def _gate(self, p, g):
         """The event a round-``p`` operation on device ``g`` waits behind."""
@@ -1483,7 +1492,8 @@ class _ExchangeSchedule:
                     for g in range(self.n):
                         if (p, g) in self.closed or self._gate(p, g) is None:
                             continue
-                        if all(k in self.received for k in self.inbound[p][g]):
+                        if (all(k in self.received for k in self.inbound[p][g])
+                                and not self._remote_pending(p, g)):
                             with cp.cuda.Device(dom.devices[g]):
                                 ev["round_done"][p][g].record(dom.unpack_streams[g])
                             self.closed.add((p, g))
@@ -1498,6 +1508,14 @@ class _ExchangeSchedule:
         if missing:
             raise MultiGPUError(f"exchange finished before sub-domains {missing} stepped")
         self._advance()
+        if self.remote is not None:
+            for p in range(len(self.phases)):
+                self._advance()
+                self.remote.issue(p, gate=lambda g, p=p: self._gate(p, g),
+                                  arrays=dom.arrays, copy_streams=dom.copy_streams,
+                                  unpack_streams=dom.unpack_streams)
+                self.remote_done.add(p)
+                self._advance()
         every = sum(len(group) for group in self.phases)
         if len(self.received) != every:
             raise MultiGPUError("exchange left seams unissued; the next step "

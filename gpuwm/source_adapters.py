@@ -1516,7 +1516,10 @@ _ADAPTERS = (
     ),
     _adapter(
         "gfs-pressure", name="GFS canonical pressure initialization", aliases=(),
-        default_product="pgrb2.0p25", max_hour=120,
+        # 384: the 0.25-degree pgrb2 GFS publishes 3-hourly to f384.  Breakage
+        # it closes: a 120 h run started from HRRR's 17Z analysis under GFS
+        # 12Z edges needs f125, refused at f120 although the run publishes it.
+        default_product="pgrb2.0p25", max_hour=384,
         status=AdapterStatus.RUNNABLE_NOT_CERTIFIED, runnable=True,
         runner="mapped_composition_v1", packaged_profile="gfs-pressure-grib2-v1",
         forcing_interval_seconds=10800., certified_source_top_pa=100.,
@@ -1737,7 +1740,14 @@ _ADAPTERS = (
         ),
         default_product="pgrb2a+pgrb2b/member",
         required_products=("pgrb2a", "pgrb2b"),
-        max_hour=384,
+        # The longest any cycle forecasts: NCEP runs the 00Z cycle on to
+        # f840 (every 6 h past f240, about a day after the cycle); the 06,
+        # 12 and 18Z cycles stop at f384.  Each cycle's own reach is the
+        # fetch route's ladder, which the lead check reads for a named
+        # cycle (domain_wizard.forecast_start_hour_refusal).  Read on AWS
+        # noaa-gefs-pds, 10 Dec 2026: 2026-12-08 and 12-09 00Z f840
+        # posted, f846 not; 12Z and 18Z f384 posted, f390 not.
+        max_hour=840,
         upstream_ingest="declarative_mapping_v1_over_packaged_profile",
         status=AdapterStatus.RUNNABLE_NOT_CERTIFIED,
         field_mapping="packaged-rw-wps-gefs-ensemble-grib2-v1",

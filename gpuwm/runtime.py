@@ -49,6 +49,7 @@ from pathlib import Path
 from typing import Mapping
 
 from gpuwm.core.restart_request import RESTART_REQUEST_ENV, RestartRequest
+from gpuwm.core.streaming import tile_pool_scope
 
 import numpy as np
 
@@ -2408,6 +2409,10 @@ class RealRelocationChildPreparer:
             sy, sx = window
             result = {}
             for name, value in values.items():
+                if value.ndim < 2:
+                    # Every slab restores the same domain clock or calendar.
+                    result[name] = value
+                    continue
                 ny, nx = value.shape[-2:]
                 if ny not in (cfg.ny, cfg.ny+1) or nx not in (cfg.nx, cfg.nx+1):
                     raise RelocationRefusal(f"continuation {name} has unsupported window shape {value.shape}")
@@ -5163,7 +5168,7 @@ def integrate_prepared_case(
         history_selection=None, history_begin_s: float = 0.0,
         history_end_s: float | None = None,
         restart_interval_s: float | None = None, progress_callback=None,
-        auto_epssm=None,
+        auto_epssm=None, exact_step=None,
         write_final_output: bool = False,
         preserved_forcing_prefix: bool = False,
         health_debug: bool = False,
@@ -5491,6 +5496,14 @@ def integrate_prepared_case(
         cadence_change = dict(
             history_interval2_steps=whole_step_count(cfg.history_interval2_s, cfg.dt, "history_interval2_s"),
             history_interval_change_step=round(cfg.history_interval_change_s / cfg.dt))
+    from gpuwm.parent_strip import strip_output
+    strip_cfg = dataclass_replace(cfg, dt=cfg.dt if exact_step is None else exact_step,
+                                  run_seconds=run_seconds)
+    strips = strip_output(output_dir, strip_cfg, start_time, lambda: prepared.grid.latlon_mass(),
+                          resume_step=start_outer_step if restart_path is not None else None,
+                          restart_path=restart_path)
+    if strips is not None:
+        strips.capture(start_outer_step, state, stepper)
     hydro_forecast_started = time.perf_counter()
     for outer_step in range(start_outer_step, outer_steps):
         outer_started = time.perf_counter()
@@ -5628,6 +5641,8 @@ def integrate_prepared_case(
         if step_swdown_peak > swdown_peak:
             swdown_peak = step_swdown_peak
             swdown_peak_time = forcing_time
+        if strips is not None:
+            strips.capture(outer_step + 1, state, stepper)
         if history_output_due(outer_step, output_outer_steps,
                               final_outer_step=final_output_step,
                               history_begin_outer_step=history_begin_step,
@@ -5656,6 +5671,11 @@ def integrate_prepared_case(
             valid = start_time + timedelta(seconds=(outer_step + 1) * cfg.dt)
             checkpoint_path = (
                 output_dir / restart_filename(valid, f"d{domain_id:02d}"))
+            checkpoint_header = auto_epssm_header(domain_id, auto_epssm)
+            if exact_step is not None and (strips is not None or exact_step.denominator != 1):
+                checkpoint_header.update(step_num=exact_step.numerator, step_den=exact_step.denominator)
+            if strips is not None:
+                checkpoint_header["parent_strips"] = strips.checkpoint()
             checkpoint_started = time.perf_counter()
             trackers = {
                 "nan_free": nan_free,
@@ -5674,11 +5694,11 @@ def integrate_prepared_case(
                 # forgery that passes every check in the reader.
                 last_checkpoint = stepper.write_restart(
                     checkpoint_path, cfg, run_trackers=trackers,
-                    tree_header=auto_epssm_header(domain_id, auto_epssm) or None).path
+                    tree_header=checkpoint_header or None).path
             else:
                 last_checkpoint = write_restart(
                     checkpoint_path, state, cfg, run_trackers=trackers,
-                    tree_header=auto_epssm_header(domain_id, auto_epssm) or None,
+                    tree_header=checkpoint_header or None,
                     **({'preserved_forcing_prefix': True} if preserved_forcing_prefix else {}))
             _restart_written(
                 step_log, domain_id=domain_id, valid_time=valid,
@@ -5712,6 +5732,8 @@ def integrate_prepared_case(
                     dt=float(cfg.dt))
             except Exception:  # noqa: BLE001 - telemetry never fails a run
                 pass
+    if strips is not None:
+        strips.close()
     _finalizing_progress(progress_callback, "synchronize-device")
     cp.cuda.runtime.deviceSynchronize()
     from gpuwm.hydro.forecast_products import finalize_forecast as finalize_hydro
@@ -6161,6 +6183,7 @@ def _publish_receipt(outdir, name: str, document) -> Path:
     return path
 
 
+@tile_pool_scope()
 def run_experiment(exp: ExperimentConfig, data: CaseDataConfig, outdir, *,
                    restart=None, progress_callback=None,
                    health_debug: bool = False
@@ -6184,7 +6207,7 @@ def run_experiment(exp: ExperimentConfig, data: CaseDataConfig, outdir, *,
         return _run_experiment(exp, data, outdir, restart=restart,
                                progress_callback=progress_callback,
                                health_debug=health_debug)
-    from gpuwm.progress_log import ProgressOptions
+    from gpuwm.progress_log import ProgressOptions, StepLogResume
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     # A member run under an ensemble capture writes transient histories that
@@ -6199,7 +6222,8 @@ def run_experiment(exp: ExperimentConfig, data: CaseDataConfig, outdir, *,
         run_seconds=float(exp.run_seconds),
         # One scalar for the whole run (Registry scope 1), read off the
         # root exactly as the tree runner reads it.
-        adaptive_dt=bool(exp.root.run.use_adaptive_time_step))
+        adaptive_dt=bool(exp.root.run.use_adaptive_time_step),
+        resume=StepLogResume.from_checkpoint(restart))
     started = time.perf_counter()
     try:
         from contextlib import ExitStack
@@ -6412,6 +6436,7 @@ def _run_experiment(exp: ExperimentConfig, data: CaseDataConfig, outdir, *,
                 estimate=resident_estimate)
             _streaming.admit_pinned_road(dc.run, single_tiles, single_decision,
                                          machine=admission_machine)
+            _streaming.limit_tile_pool(single_tiles, single_decision)
             if not (single_decision.stream and single_decision.store == "host"):
                 _streaming.admit_resident_road(
                     exp, single_decision, machine=admission_machine,
@@ -6533,7 +6558,7 @@ def _run_experiment(exp: ExperimentConfig, data: CaseDataConfig, outdir, *,
             history_selection=resolve(exp.output, dc.output),
             history_begin_s=dc.history_begin_s, history_end_s=dc.history_end_s,
             restart_interval_s=exp.restart_interval_s,
-            auto_epssm=exp.auto_epssm,
+            auto_epssm=exp.auto_epssm, exact_step=exp.dt_exact(dc.grid_id),
             restart_path=restart, progress_callback=progress_callback,
             health_debug=health_debug, feedback=experimental_feedback,
             stepper=single_stepper, step_observer=step_observer,

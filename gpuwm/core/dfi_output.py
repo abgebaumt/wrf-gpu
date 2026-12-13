@@ -29,7 +29,8 @@ def _classic_template(template, directory):
     directory.mkdir(parents=True,exist_ok=True)
     with TemporaryDirectory(prefix='.dfi-template-',dir=directory) as temporary:
         converted = Path(temporary)/'wrfinput'
-        with Dataset(template) as source:
+        from gpuwm.io.netcdf_serialization import netcdf4_session  # one thread in HDF5 at a time
+        with netcdf4_session(), Dataset(template) as source:
             schema = ClassicSchema('cdf5')
             dimensions = {name:schema.def_dim(name,len(dim),unlimited=dim.isunlimited())
                           for name,dim in source.dimensions.items()}

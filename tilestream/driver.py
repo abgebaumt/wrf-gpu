@@ -139,7 +139,7 @@ that working and looking like it works:
   (legacy RRTMG, Noah-MP) are HOST numpy rather than device.
 
 :func:`assert_geography_gathered` refuses anything the gather cannot reach.
-Its one known customer is legacy RRTMG's ozone cache, which is interpolated
+Its one known user is legacy RRTMG's ozone cache, which is interpolated
 to the domain's latitudes at CONSTRUCTION and stored ``(ny*nx, 59, 12)`` --
 horizontal axes FLATTENED and LEADING, so the transport cannot window it and
 gathering ``latitude_deg`` would not fix it.  That configuration is refused,
@@ -515,7 +515,11 @@ _SCHEME_GEOGRAPHY: tuple[tuple[str, str], ...] = (
     ("farms", "farms"),
 )
 _SCHEME_GEOGRAPHY_ATTRS: tuple[str, ...] = (
-    "latitude_deg", "longitude_deg", "column_indices")
+    # momentum_v_active: selector 31 relaxes no v face on a domain boundary.
+    # A tile builds its own mask, zero on its WINDOW edges, so without this
+    # gather a tile relaxed the domain boundary faces a resident run leaves
+    # alone (the 2 Nov 2026 port/all merge 4a48eeca68 dropped it here).
+    "latitude_deg", "longitude_deg", "column_indices", "momentum_v_active")
 
 
 def _scheme_geography_owners(driver):

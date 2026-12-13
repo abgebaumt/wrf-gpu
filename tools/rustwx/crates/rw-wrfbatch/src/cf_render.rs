@@ -516,6 +516,8 @@ fn run(mut args: Args) -> Result<(), String> {
     let mut outputs = vec![model.clone()];
     let mut observation_info = serde_json::Value::Null;
     if let Some(file) = &args.observation {
+        // One valid time and one colour ladder do not imply equal accumulation periods.
+        let mut observed_row = row.clone();
         let (obs, source) = if file.extension().is_some_and(|s| s == "nc") {
             let obs = CfGrid::open(file, Some(grid.valid))?;
             let (values, orow) = obs.field(
@@ -526,6 +528,9 @@ fn run(mut args: Args) -> Result<(), String> {
             )?;
             if orow.product != row.product || orow.display_units != row.display_units {
                 return Err("observation and diagnostic select different product ladders".into());
+            }
+            if row.accumulation {
+                observed_row.title = orow.title;
             }
             (
                 Plane::crop(&obs.lat, &obs.lon, &values, obs.nx, None)?,
@@ -550,13 +555,15 @@ fn run(mut args: Args) -> Result<(), String> {
                 Some(file),
                 true,
             )?;
-            let unit = &spec
-                .products
-                .iter()
-                .find(|p| p.product == product)
-                .unwrap()
-                .units;
-            let factor = row.factor(unit)? as f32;
+            let observed_product = spec.products.iter().find(|p| p.product == product).unwrap();
+            let factor = row.factor(&observed_product.units)? as f32;
+            if row.accumulation {
+                // The GRIB observation has its own accumulation in the observation catalogue.
+                observed_row.title = rows.iter()
+                    .find(|r| r.accumulation && r.product == row.product)
+                    .ok_or("no CF accumulation row")?.title.clone();
+                observed_row.label_window(observed_product.accumulation_seconds);
+            }
             let values: Vec<_> = field.values.par_iter().map(|v| v * factor).collect();
             observation_info = serde_json::json!({"path":file,"sha256":field.sha256,"valid":field.valid.to_rfc3339(),"nx":field.nx,"ny":field.ny,"missing_cells":field.missing_cells});
             (
@@ -572,7 +579,7 @@ fn run(mut args: Args) -> Result<(), String> {
             &format!("observed_{}_{}", row.product, stamp),
         );
         let (observed, observed_geo) =
-            render(obs, &row, scale.clone(), &source, &subtitle, Vec::new(), None, &args, path)?;
+            render(obs, &observed_row, scale.clone(), &source, &subtitle, Vec::new(), None, &args, path)?;
         if observation_info.is_null() {
             observation_info = serde_json::json!({"path":file});
         }
@@ -588,12 +595,17 @@ fn run(mut args: Args) -> Result<(), String> {
                     .map_err(|e| e.to_string())
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let sheet_title = if observed_row.title == row.title {
+            row.title.clone()
+        } else {
+            format!("{} / {}", row.title, observed_row.title)
+        };
         let sheet = crate::compare::compose_sheet(
             &panels,
             &crate::compare::SheetHeader {
                 title: format!(
                     "{} ({}) | diagnostic and observation",
-                    row.title, row.display_units
+                    sheet_title, row.display_units
                 ),
                 subtitle: format!("{subtitle} | same ladder and extent; native grids"),
             },

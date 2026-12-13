@@ -608,6 +608,42 @@ def profile_role_record_levels(plan, profile: str) -> dict[str, dict[str, set[st
     return chosen
 
 
+def record_profile_plan(plan, profile: str):
+    """PLAN with each table object's ``.idx`` selection replaced by the records PROFILE binds.
+
+    What ``gpuwm fetch --record-profile`` fetches; a separate RRFS start
+    fetches its state profile this way (gpuwm.initial_source.initial_state_profile)
+    while the boundary fetch keeps the route row's own selection.
+    """
+
+    import re
+    from dataclasses import replace
+
+    role_pairs = profile_role_record_levels(plan, profile)
+    pairs = mapped_record_levels(plan.source_id, profile=profile) if role_pairs is None else None
+    if role_pairs is None and not pairs:
+        raise ValueError("the requested --record-profile cannot be named by the NCEP index")
+
+    def selected_object(obj):
+        if not obj.record_index or obj.record_index.get("format") != "ncep-idx":
+            raise ValueError("--record-profile requires a table object's NCEP record index")
+        wanted = pairs if role_pairs is None else role_pairs[obj.role]
+        # The file row declares its vertical domain (pressure, surface,
+        # height or soil). Keep mapped selectors in that domain only:
+        # the pressure half of a pair cannot carry the surface clauses.
+        domains = [clause[1] for clause in obj.record_index["select"]]
+        selected = [[re.escape(var), "|".join(re.escape(v) for v in sorted(levels)
+                     if any(re.fullmatch(pattern, v) for pattern in domains))]
+                    for var, levels in sorted(wanted.items())]
+        selected = [clause for clause in selected if clause[1]]
+        selection = {"format": "ncep-idx", "select": selected,
+                     "why": f"packaged profile {profile}, file role {obj.role}"}
+        return replace(obj, record_index=selection)
+
+    return replace(plan, record_profile=profile, objects=tuple(
+        selected_object(obj) for obj in plan.objects))
+
+
 def gfs_record_selection(source: str,
                          levels_hpa: tuple[float, ...]) -> dict | None:
     """The records a preparation reads, as an ``.idx`` record declaration.
@@ -7821,7 +7857,7 @@ def _route_stream_downloader(plan, args):
             files=len(plan.objects), host=fetch_pool.host_key(url))
         # A host whose host_policy row says keep_alive (opendata.dwd.de) is moved by the Python transport, whose
         # GETs reuse kept-alive connections (gpuwm.probe_connections.kept_alive_get).  Named breakage: WOOF
-        # run_7e63dba1265397ed (ICON-D2 6 h, 26 Nov 2026) sent each of its 4,796 small DWD objects through its
+        # the recorded run (ICON-D2 6 h, 26 Nov 2026) sent each of its 4,796 small DWD objects through its
         # own object-door process on a new TLS connection, about 1.2 s each before the first useful byte: 15.5
         # of the run's 18 minutes.
         from gpuwm.probe_connections import keep_alive_host
@@ -7903,29 +7939,7 @@ def _route_fetch_main(args, source: str) -> int:
         cadence=args.cadence, start_hour=start, host=args.transport, member=args.member, out=args.out,
         source_parameters=getattr(args, "source_parameters", None))
     if getattr(args, "record_profile", None):
-        import re
-        role_pairs = profile_role_record_levels(plan, args.record_profile)
-        pairs = mapped_record_levels(source, profile=args.record_profile) if role_pairs is None else None
-        if role_pairs is None and not pairs:
-            raise ValueError("the requested --record-profile cannot be named by the NCEP index")
-        from dataclasses import replace
-        def selected_object(obj):
-            if not obj.record_index or obj.record_index.get("format") != "ncep-idx":
-                raise ValueError("--record-profile requires a table object's NCEP record index")
-            wanted = pairs if role_pairs is None else role_pairs[obj.role]
-            # The file row declares its vertical domain (pressure, surface,
-            # height or soil). Keep mapped selectors in that domain only:
-            # the pressure half of a pair cannot carry the surface clauses.
-            domains = [clause[1] for clause in obj.record_index["select"]]
-            selected = [[re.escape(var), "|".join(re.escape(v) for v in sorted(levels)
-                         if any(re.fullmatch(pattern, v) for pattern in domains))]
-                        for var, levels in sorted(wanted.items())]
-            selected = [clause for clause in selected if clause[1]]
-            selection = {"format": "ncep-idx", "select": selected,
-                         "why": f"packaged profile {args.record_profile}, file role {obj.role}"}
-            return replace(obj, record_index=selection)
-        plan = replace(plan, record_profile=args.record_profile, objects=tuple(
-            selected_object(obj) for obj in plan.objects))
+        plan = record_profile_plan(plan, args.record_profile)
     if getattr(args, "companion_cache", None) is not None:
         if not plan.route.prep.get("extra_supplements"):
             raise ValueError(f"--companion-cache: {source} fetches no companion objects to share; "
@@ -9186,12 +9200,24 @@ FETCH_HINT_ROWS = key_rows(
            "box-wide connection cap for engine fetches; default 30, or GPUWM_FETCH_MAX_CONNECTIONS"),
     KeyRow("source", "string", None,
            "the source to acquire, a registry id or alias", required=True),
+    KeyRow("anomaly", "string", None,
+           "EXPERIMENTAL: a roster member's gpuwm.member-anomaly.v1 declaration, added before "
+           "real initialization; never part of the download"),
     KeyRow("initial_source", "string", None,
            "separate mapped analysis source at the forecast start; go fetches its analysis"),
+    KeyRow("initial_member", ("string", "integer"), None,
+           "EXPERIMENTAL: the ensemble member of initial_source's analysis (a blend row's inside source), "
+           "for example m001 of rrfs-ens under refs-gfs; absent is the route's control"),
+    KeyRow("initial_inputs", "string", None,
+           "EXPERIMENTAL: a gpuwm-initial-source-v1 inventory of local analysis files for initial_source "
+           "(a hex-global export frame), used in place of fetching the analysis; relative to the config"),
     KeyRow("boundary_cycle_offset_hours", "integer", 0,
            "boundary cycle offset from the nominal forecast cycle"),
     KeyRow("boundary_lead_offset_hours", "integer", 0,
            "boundary start lead offset; cancels the boundary cycle offset"),
+    KeyRow("boundary_cycle_fixed", "boolean", False,
+           "the offset names the boundary run itself (gpuwm domain --boundary-cycle); "
+           "it is never moved to another run"),
     KeyRow("cycle", "string", None,
            "the forcing cycle, YYYY-MM-DDTHH or 'latest'; absent means "
            "any cycle the source publishes"),

@@ -642,6 +642,11 @@ def _run(args):
 def register_cli(subparsers):
     parser = subparsers.add_parser("ensemble-products", help="GPU family products and MRMS scores from an existing ensemble run")
     add_arguments(parser)
+    # EXPERIMENTAL (3.0.15): `--members LIST.json --out DIR [--hour VALID]` is the pooled collector over member pool
+    # folders (gpuwm.ensemble.pool); gpuwm.cli hands such a call there before this parser reads it, so the entry
+    # names that door in --help (docs/public/ENSEMBLE.md passes it).
+    parser.add_argument("--members", default=None, metavar="LIST.json",
+                        help="EXPERIMENTAL: pool the members a LIST.json names (gpuwm.ensemble.pool) into --out")
     parser.set_defaults(func=_run)
 
 

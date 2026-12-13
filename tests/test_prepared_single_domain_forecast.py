@@ -4374,7 +4374,7 @@ def test_hash_bound_history_cadence_refuses_a_disagreeing_cli_cadence(capsys):
 
 
 def test_quicklook_domain_runs_its_own_default_history_cadence(tmp_path):
-    """U-E3 (2026-10-26, WOOF run_2f1ab5667c4cbdf6): a single-domain run
+    """U-E3 (2026-10-26, a recorded run): a single-domain run
     with ``--quicklook-interval 300`` on 15-minute full frames refused its
     own default before the first step.  ``_clock_defaults`` reads the
     TOML's declared history_interval_s (900, the FULL cadence), the parsed

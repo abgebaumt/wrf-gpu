@@ -482,7 +482,7 @@ const NO_ECHO_DBZ: f64 = -30.0;
 /// as mm/h).  A cell the cumulus scheme does not rain on keeps its value exactly.  Returns how many
 /// cells changed.
 ///
-/// THE BREAKAGE THIS PREVENTS (WOOF Hex with Regional, run_9a0796b2e9c8e251, 2026-10-28 20Z): on a
+/// THE BREAKAGE THIS PREVENTS (WOOF Hex with Regional, the recorded run, 2026-10-28 20Z): on a
 /// 120 km mesh the storms are the cumulus scheme's, and its rain makes no hydrometeors, so the
 /// microphysics-only REFC drew nothing over Minnesota and Wisconsin while MRMS had a 55-65 dBZ
 /// line; the same frame with this term draws 20-30 dBZ there.  Post-processors add the same term

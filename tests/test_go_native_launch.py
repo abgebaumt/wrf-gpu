@@ -334,6 +334,12 @@ def test_go_executes_the_existing_staged_chain_and_carries_the_manifest(
 
     monkeypatch.setattr(capabilities, "require_for_command", lambda *a, **k: None)
     monkeypatch.setattr(capabilities, "require", lambda *a, **k: None)
+    # The stub config is an icon-eu (European) domain, which hrrr-native does not cover, so the before-download check
+    # of a separate start (gpuwm.initial_blend.check_initial_source_domain, its own tests in test_initial_blend.py)
+    # refuses it by name.  This test is about the chain's wiring around the separate analysis fetch: the check is
+    # answered as for a covered domain.
+    import gpuwm.initial_blend as initial_blend
+    monkeypatch.setattr(initial_blend, "check_initial_source_domain", lambda *a, **k: None)
     monkeypatch.setattr(runplan, "_run_fetch", fetch)
     monkeypatch.setattr(runplan, "_run_prep", prep)
     monkeypatch.setattr(runplan, "_staged_forecast", forecast)

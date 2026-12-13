@@ -1134,3 +1134,79 @@ with 49 levels. The difference between the two measured cases describes the
 same six-step window, slot count and radiation schedule. A different number
 of levels, a change in radiation cadence or a different checkpoint schedule
 changes the allocation. The regional adjoint records one domain on one GPU.
+
+### Cloud background radii
+
+The regional reverse uses the radiation adapter's cloudy, size, supply
+and land masks. Prescribing a radius removes the input sensitivity even
+when the stored radius already has that value. P3 passes ice through.
+For other schemes the temperature cotangent on a replaced, unfloored
+ice radius is the output cotangent times the difference between adjacent
+table entries. At the radius floor the reverse selects the constant branch.
+A table knot or a change in cloud, land or supply branch can invalidate a
+two-sided difference.
+
+On 518 by 380 manufactured columns of 49 levels, the previous reverse lost
+the entire temperature projection and retained 2,358,027 spurious liquid
+entries. The corrected projection agreed with a double precision table
+slope to the last reported digit. For steps from 0.25 to 0.000025 K the
+single precision forward had 2.99e-5 to 3.26e-5 micrometres RMS linearisation
+residual. The table is affine inside a bin. This check measures the rounding
+floor for those columns, with no claim about a whole model step.
+
+### Output diagnostics in a regional recording
+
+An output-only launch can run during a recording. The regional recorder
+checks a module and symbol pair, the argument count and the writable
+positions in `recorder.DIAGNOSTIC_OUTPUTS`. The forward call still runs.
+Every output write invalidates any earlier saved value. On the reverse
+sweep a nonzero cotangent on a recorded floating output raises
+`RefusedKernel`. A registered derivative takes precedence over this check.
+
+| Output | Where the fields go | Condition for zero contribution |
+|---|---|---|
+| GSD, updraft helicity and vorticity | history, layer extrema and interval accumulators | Fixed domain, no tracking or cost driven by these fields |
+| Lightning, NWP windows and hail summaries | counters and history | No feedback or scored counts |
+| Diagnostic reflectivity | radar output, lightning and extrema | No scored diagnostic or feedback from those consumers |
+| Accumulated rain and snow | output buckets | Neither the cost nor the model reads the buckets as prognostic inputs |
+
+These conditions refer to the actual cost and integration. They do not
+authorize dropping prognostic hydrometeors, state updates, or observations
+computed from the state. External readers outside the tape must be audited
+by the caller. The guard cannot detect an unrecorded feedback path.
+On a 518 by 380 grid with 49 levels a check of GSD, helicity, Thompson
+radar and precipitation found 66 equal output buffers with and without
+recording, and 26 unchanged inputs. Seeding a helicity output failed
+as required. This covers the exercised calls only.
+
+### Derivatives of one regional exchange
+
+`gpuwm.ad.regional.rank_exchange.exchange_tl` and `exchange_ad` are
+experimental and opt-in. Pass the tile specs from `plan_split`, one
+field dictionary per tile and the level count. Both functions mutate
+the supplied buffers. Supply independent arrays and explicit zeros for
+absent derivatives. The reverse consumes destination cotangents and
+adds them to the sending bands, reversing the phase order for corners.
+A four-tile check covers staggered horizontal winds, surface mass,
+periodic boundaries and overwritten ghosts. A distributed model must
+insert these operations at every matching exchange in its own trajectory.
+The public forecast recorder does not do that automatically.
+
+A two-device test carried water vapour and inverse density through
+the forward host transfers, then evaluated the density output of
+`phy_prep_mass`. The grid had 518 by 380 columns and 49 levels.
+Seeds were nonzero only in halos. The tangent exchange agreed exactly
+with forwarding the perturbations. Dot products used double precision
+sums. For double precision the forward was the formula
+`(1 + qv) / alt` evaluated in double precision. Single precision used
+the compiled forward. The two derivatives came from the registered
+rules in both cases.
+
+| Cut | Double Taylor slope, 0.1 to 0.00001 | Double dot error | Single dot error | Lowest single residual divided by forward norm |
+|---|---:|---:|---:|---:|
+| Across x | 1.99749904 | 1.59e-16 | 3.64e-11 | 6.42e-8 |
+| Across y | 1.99749903 | 1.16e-16 | 4.29e-11 | 6.43e-8 |
+
+These are measured errors for the indicated directions. The single
+precision residual reached the rounding floor within the sweep.
+A bound on a complete step or the resulting analysis is unknown.

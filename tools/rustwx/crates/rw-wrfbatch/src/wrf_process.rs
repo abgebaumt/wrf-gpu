@@ -1606,7 +1606,7 @@ fn spawn_process_paths_inner(
     };
     let (tx, rx) = channel();
     let worker_tx = tx.clone();
-    let spawn_result = std::thread::Builder::new()
+    let spawn_result = rustwx_render::threads::builder()
         .name("rw-ui-wrf-process".to_string())
         .spawn({
             let label = label.clone();
@@ -1759,7 +1759,7 @@ fn plan_nest_moves(plans: &[WrfSourcePlan]) -> Result<Option<NestMoves>, String>
     // whole-cell move their coordinates give ([`move_hour_fields`]).
     // Planned by recorded place alone, every hour in which the parent
     // moved had no earlier frame on its grid and drew no 1 h rain
-    // (run_c12e1e07306546b4: 10 of 12 hours).
+    // (the recorded run: 10 of 12 hours).
     let target_ground = plans[target_index].ground;
     let rode = |plan: &WrfSourcePlan| {
         crate::nest_move::ground_differs(plan.ground, target_ground, plan.dx_m)
@@ -2703,7 +2703,7 @@ fn process_paths_with_target(
             let handles = (0..lanes)
                 .map(|lane| {
                     let (start, end) = (jobs * lane / lanes, jobs * (lane + 1) / lanes);
-                    scope.spawn(move || {
+                    rustwx_render::threads::spawn_scoped(scope, move || {
                         isolate_panics("WRF processing worker", || run_lane(start, end))
                     })
                 })
@@ -4152,7 +4152,7 @@ const REFC_NOTE_ATTRIBUTE: &str = "GPUWM_REFC_NOTE";
 /// says its `REFC` holds more than the volume does.
 ///
 /// THE BREAKAGE THIS PREVENTS (hrrrv5 + Grell-Freitas-Li zoom globe, f006 over
-/// 2,700 km, 2026-10-31; production run_c9412ffb836c65e3): rw_mpas_convert
+/// 2,700 km, 2026-10-31; a recorded run): rw_mpas_convert
 /// adds the cumulus scheme's rain to `REFC` and says so, but a frame that also
 /// has a `REFL_10CM` volume was drawn from the volume, which holds only the
 /// microphysics. The map read "incl. parameterised convection" and showed
@@ -7032,6 +7032,22 @@ fn push_precip_type(
     if !wanted.iter().any(|w| *w) {
         return;
     }
+    // The run's own categorical type where the frame carries it (ptype_series::ROUTE_TYPE_CARRIERS), so the type
+    // map is the one the amounts by type are made from, and a frame without graupel can still say sleet.
+    if crate::ptype_series::has_route_type(file) {
+        match crate::ptype_series::route_type_cells(file, timeidx) {
+            Ok((out, _)) => {
+                for ((field, values), want) in flags.iter().zip(out).zip(wanted) {
+                    if want {
+                        let selector = FieldSelector::surface(*field);
+                        push_canonical_values(fields, grid, projection.clone(), &selector.key(), selector, "0/1", values);
+                    }
+                }
+            }
+            Err(e) => fields.notes.push(format!("precipitation type skipped: {e}")),
+        }
+        return;
+    }
     let get = |var: &str| compute_var(file, var, timeidx, None).ok();
     let (Some(qr), Some(qs), Some(t2), Some(psfc), Some(temp), Some(hagl)) =
         (get("QRAIN"), get("QSNOW"), get("T2"), get("PSFC"), get("temp"), get("height_agl"))
@@ -7047,36 +7063,10 @@ fn push_precip_type(
         return;
     }
     let nz = temp.shape[0];
-    let mut out: [Vec<f32>; 4] = [vec![0.0; cells], vec![0.0; cells], vec![0.0; cells], vec![0.0; cells]];
-    for i in 0..cells {
-        let (t, p) = (t2.data[i], psfc.data[i]);
-        if !t.is_finite() || !p.is_finite() || t <= 0.0 {
-            for o in out.iter_mut() { o[i] = f32::NAN; }
-            continue;
-        }
-        let rho = p / (287.04 * t);
-        let r = qr.data[i].max(0.0) * 5.0;
-        let s = qs.data[i].max(0.0) * 1.0;
-        let g = qg.as_ref().map_or(0.0, |q| q.data[i].max(0.0)) * 3.0;
-        let rate_mm_h = rho * (r + s + g) * 3600.0;
-        if !rate_mm_h.is_finite() || rate_mm_h < 0.1 {
-            continue;
-        }
-        let frozen = (s + g) / (r + s + g);
-        if frozen >= 0.7 {
-            let warm_aloft = t <= 273.15
-                && (0..nz).any(|k| {
-                    let z = hagl.data[k * cells + i];
-                    z <= 3000.0 && temp.data[k * cells + i] > 273.15
-                });
-            if g > s && warm_aloft { out[2][i] = 1.0 } else { out[3][i] = 1.0 }
-        } else if frozen <= 0.3 {
-            if t <= 273.15 { out[1][i] = 1.0 } else { out[0][i] = 1.0 }
-        } else {
-            out[0][i] = 1.0;
-            out[3][i] = 1.0;
-        }
-    }
+    // The classifier lives in rustwx-calc, so the any-point column store's ptype planes are this map's.
+    let warm = rustwx_calc::ptype::warm_layer_aloft(&temp.data, &hagl.data, &t2.data, nz, cells);
+    let out = rustwx_calc::ptype::classify(
+        &qr.data, &qs.data, qg.as_ref().map(|q| q.data.as_slice()), &t2.data, &psfc.data, &warm, cells);
     for ((field, values), want) in flags.iter().zip(out).zip(wanted) {
         if want {
             let selector = FieldSelector::surface(*field);
@@ -7457,7 +7447,9 @@ mod globe_open_products_tests {
         assert!(!windows.contains(&"snow_depth_total"), "{windows:?}");
         assert_eq!(
             windows,
-            ["snowfall_window", "snow_10to1_window", "snow_kuchera_window", "snowfall_liquid_equivalent", "snow_depth_change"]
+            ["snowfall_window", "snow_10to1_window", "snow_kuchera_window", "snow_nbm_window", "snowfall_liquid_equivalent",
+             "snow_depth_change", "snowfall_10to1_24h", "snowfall_kuchera_24h", "snowfall_explicit_24h", "snowfall_nbm_24h",
+             "snow_liquid_accumulation", "ice_pellets_accumulation", "freezing_rain_accumulation", "rain_accumulation"]
         );
     }
 }

@@ -137,7 +137,6 @@ class RunConfig:
         # WRF resets its default shallow mass-flux switch outside QNSE.
         if self.bl_pbl_physics != 4 and self.mfshconv == 1:
             object.__setattr__(self, "mfshconv", 0)
-            object.__setattr__(self, "_mfshconv_reset", True)
         # Resolve this public shortcut before arena, cache and restart
         # identities inspect chem_sets. It is inert for existing configs.
         if not isinstance(self.chem_sets, str) or not isinstance(self.fire_smoke, bool):
@@ -9959,14 +9958,15 @@ def validate_run_config(cfg: RunConfig, *, native_fire_ideal: bool = False) -> R
         raise ValueError("gsd_diagnostics must be 0 or 1; research package 2 is not carried")
     if type(cfg.reset_interval1) is not int or cfg.reset_interval1 <= 0:
         raise ValueError("reset_interval1 must be positive whole minutes")
-    # TEMPO (gpuwm id 900) carries its own hail PSD -- the fork Thompson
-    # 99th-percentile bin search on its two-moment, variable-density graupel
-    # (TEMPO diags.F90 max_hail_diameter) -- and feeds HAIL_MAXK1/HAIL_MAX2D
-    # from it (gpuwm/core/tempo.py), so the HRRR recipe's gsd_diagnostics = 1
-    # runs under TEMPO.  Named breakage for the rest: the fork's single-moment
-    # graupel table would be read as their hail.
-    if cfg.gsd_diagnostics and cfg.mp_physics not in (0, 8, 28, 900):
-        raise ValueError("gsd_diagnostics hail PSD supports mp_physics 8/28 and TEMPO; other fork PSD tables are not carried")
+    # Hail size under gsd_diagnostics: the fork Thompson table for mp 8/28
+    # (gsd_columns), TEMPO's own PSD for 900 (gpuwm/core/tempo.py), and for
+    # every other scheme with a WRF diag_nwp spherical PSD row (NSSL 2-moment,
+    # Morrison, WSM6, ...) that row (gpuwm/core/hail.py, hail.gsd_owns_psd).
+    # A scheme with no row allocates no HAIL_MAXK1/HAIL_MAX2D, so no plane is
+    # written that nothing filled.  The lightning threat, winds, graupel and
+    # reflectivity windows read only the column state and run for every
+    # scheme.  Before 2026-12-11 this refused every scheme but 8/28/900, so an
+    # NSSL or Morrison member of a storm-scale ensemble wrote no LTG1/2/3_MAX.
     for key in ("prec_acc_dt", "prec_acc_dt1"):
         value = getattr(cfg, key)
         if not math.isfinite(value) or value < 0:

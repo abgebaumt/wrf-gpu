@@ -18,6 +18,7 @@ and reusing it means a schema change breaks one fixture instead of two.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -256,8 +257,7 @@ def test_the_envelope_resolves_through_the_real_config_loader(tmp_path):
     assert resolution["configuration"]["experiment"]["name"] == exp.name
     assert resolution["configuration"]["case_data"]["output_title"] == (
         data.output_title)
-    assert resolution["plan"]["config_sha256"] == (
-        resolution["plan"]["config_sha256"])
+    assert resolution["plan"]["config_sha256"] == hashlib.sha256(config.read_bytes()).hexdigest()
     # It is JSON, all the way down -- no consumer needs a Python type.
     json.dumps(resolution)
 

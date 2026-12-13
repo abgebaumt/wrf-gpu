@@ -144,7 +144,7 @@ def scaled_noise(operation, scale):
     0.001 means a thousandth of that field's own variability on every channel.
     Breakage it prevents: SFNO's single member (seed 333) got +-0.001 kg/kg on
     q50, 878 times that channel's normalisation std, and forecast 10-18 m/s
-    winds at Kansas City from a 2.7 m/s calm by +6 h (WOOF run_e6a68e7fcc4ed58f;
+    winds at Kansas City from a 2.7 m/s calm by +6 h (a recorded run;
     the same state unperturbed gives 3.1 m/s against GFS's 4.4 m/s).
     """
     if scale is None:
@@ -650,7 +650,7 @@ def prefetch_initial_conditions(request, input_coords, workers):
                                 device=torch.device("cpu"))
     absent = absent_initial_fields(tensor, coords)
     if absent:
-        # Breakage it prevents: WOOF owner canary run_b4dfcfa2b3767fb7 (AIFS from the GFS analysis, 2026-10-26): GFS has
+        # Breakage it prevents: WOOF owner a trial run (AIFS from the GFS analysis, 2026-10-26): GFS has
         # no skt, stl1, stl2, swvl1, swvl2 or tcw, the model ran on NaN inputs and every output field was NaN, found
         # only in preparation as "geopotential_height contains missing/non-finite source values".
         raise ValueError(f"initial-condition source {type(source).__name__} supplies no {', '.join(absent)} at "

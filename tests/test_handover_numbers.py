@@ -176,3 +176,71 @@ def test_a_number_rounded_to_almost_nothing_beside_its_mass_is_closed():
                      temperature=np.full(shape, 290.0))
     least = hn.morrison_least_number("rain", masses["qr"])
     assert np.all(numbers["nr"] >= least)
+
+
+@pytest.mark.parametrize("warm,enabled,strict", [
+    (False, True, False), (True, True, False), (False, False, False), (False, True, True),
+])
+def test_morrison_wrfinput_closes_analysis_before_first_reflectivity(
+        warm, enabled, strict, monkeypatch):
+    """An analysis can add snow and graupel to a background with zero numbers."""
+    from types import SimpleNamespace
+    from gpuwm import correct_mode
+    from gpuwm.core.refl import launch_refl10cm_morrison
+    from gpuwm.ingest.wrfinput import active_moisture_map, _restore_active_moisture
+
+    monkeypatch.setattr(correct_mode, "STRICT", strict)
+    cfg = SimpleNamespace(mp_physics=10, moist=True, morr_rimed_ice=1,
+                          hydrometeor_handover_numbers=enabled)
+    shape = (3, 2, 2)
+    names = active_moisture_map(cfg)
+    raw = {key: np.zeros(shape, np.float32) for key in names if key != "QNCLOUD"}
+    for key in ("QRAIN", "QICE", "QSNOW", "QGRAUP"):
+        raw[key][0] = 1.e-5
+    for key in ("QNRAIN", "QNICE", "QNSNOW", "QNGRAUPEL"):
+        raw[key][0, 0, 0] = 1.e4
+    saved = {k: a.copy() for k, a in raw.items()}
+    s = SimpleNamespace(p=np.full(shape, 80000., np.float32),
+                        total_theta=lambda: np.full(shape, 280., np.float32))
+    for name in names.values():
+        setattr(s, name, np.zeros(shape, np.float32))
+        setattr(s, name + "0", np.full(shape, -1., np.float32))
+    _restore_active_moisture(s, raw, cfg, np, warm=warm)
+    closed = enabled and not (warm or strict)
+    for key, value in saved.items():
+        np.testing.assert_array_equal(raw[key], value)
+        name = names[key]
+        restored = getattr(s, name)
+        np.testing.assert_array_equal(getattr(s, name + "0"), restored)
+        if closed and key.startswith("QN"):
+            assert (restored[0] > 0).all() and restored[0, 0, 0] == 1.e4
+            assert (restored[1:] == 0).all()
+        else:
+            np.testing.assert_array_equal(restored, value)
+    dbz = np.empty(shape, np.float32)
+    launch_refl10cm_morrison(s.qv, s.qr, s.nr, s.qs, s.ns, s.qg, s.ng,
+                             np.full_like(s.p, 260.), s.p, dbz, melting=False)
+    assert np.isnan(dbz.max(axis=0)).sum() == (0 if closed else 3)
+
+
+def test_thompson_trace_rain_below_the_activity_floor_is_left_unseeded():
+    """A parent frame's 1e-45 kg/kg rain beside a zero count (seen in 161 and
+    164 cells of a WRF 4.6.1 3 km parent's 13Z and 14Z frames) overflowed the
+    rain size relation to NaN and refused the whole child.  Such a trace is
+    below Thompson's activity floor: its number stays as handed, the real
+    rain beside it is seeded as before."""
+    from gpuwm.ingest.handover_numbers import close_numbers
+
+    qr = np.array([1.0e-45, 1.0e-4, 0.0, 1.0e-45], dtype=np.float32)
+    nr = np.zeros(4, dtype=np.float32)
+    qi = np.zeros(4, dtype=np.float32)
+    ni = np.zeros(4, dtype=np.float32)
+    rho = np.full(4, 1.1, dtype=np.float32)
+    temperature = np.full(4, 290.0, dtype=np.float32)
+    receipt = close_numbers(8, {"qr": qr, "qi": qi}, {"nr": nr, "ni": ni},
+                            rho=rho, temperature=temperature)
+    assert np.isfinite(nr).all()
+    assert nr[1] > 0
+    assert nr[0] == 0 and nr[2] == 0 and nr[3] == 0
+    assert receipt["species"]["nr"] == 1
+    assert receipt["rain_number_seed"] == {"seeded_cells": 1, "trace_cells_left": 2}

@@ -915,3 +915,116 @@ def bridge_counts():
 def receipt():
     with _BRIDGE_LOCK:
         return [dict(row) for row in _EVENTS]
+
+
+#: Set (1/on/true) on a box whose image promises a matching kernel pack: ``gpuwm go`` then refuses at its door,
+#: before any fetch or preparation, when no prebuilt pack serves this install's compiler.
+REQUIRED_ENV = "GPUWM_KERNEL_PACK_REQUIRED"
+
+
+def pack_status(identity=None) -> dict:
+    """Which prebuilt kernel packs serve THIS install's compiler, read before any kernel loads.
+
+    THE BREAKAGE (a storm-scale ensemble box, 10 Dec 2026): the engine venv held cupy-cuda12x 14.2.0 beside NVRTC
+    13.2, the general pack for NVRTC 13 was built with cupy-cuda13x, and no first-run pack is pinned for that
+    pair.  The run said so in one warning at its first kernel load and then compiled: 90-190 s of background
+    pre-warm and 13.7-56.0 s inside step 1 on five members.  This answers the same question up front, so a
+    box or a door can say it (or refuse) before the preparation, not after it.
+
+    ``status``: ``matched`` (a pack for this exact compiler is on this machine: the compiler-patch pack, the
+    family pack built for this identity, or the whole first-run pack), ``mismatched`` (none is; ``remedy`` names
+    the install the family pack was built with), ``disabled`` (``GPUWM_AOT=off``), ``hip`` (the ROCm backend
+    binds its images otherwise) or ``unknown`` (the compiler identity cannot be measured).  Reads files only:
+    no CUDA context, no compile.
+    """
+    from gpuwm.kernel_pack import compiler_of, digest
+
+    if os.environ.get("GPUWM_AOT", "").lower() in ("off", "0", "false", "no"):
+        return {"status": "disabled", "reason": "GPUWM_AOT is off"}
+    try:
+        from gpuwm.hip_backend import active
+        if active():
+            return {"status": "hip", "reason": "the ROCm backend binds its own images"}
+        measured = compiler_identity() if identity is None else identity
+    except Exception as error:  # noqa: BLE001 - a status, never a failure
+        return {"status": "unknown", "reason": f"compiler identity unavailable ({type(error).__name__}: {error})"}
+    out = {"compiler": {key: measured.get(key) for key in ("cupy_package", "nvrtc_package", "nvrtc", "cupy")},
+           "identity_sha256": digest(measured), "served_by": []}
+    profile = compiler_pack_path(measured)
+    if profile.is_file():
+        out["served_by"].append({"pack": "compiler", "path": str(profile)})
+    version = measured.get("nvrtc")
+    family = None
+    if isinstance(version, (list, tuple)) and version:
+        family = DEFAULT_PACK.with_name(f"kernel-pack-cuda{int(version[0])}.json")
+    if family is None or not family.is_file():
+        family = DEFAULT_PACK
+    built = compiler_of(family) if family.is_file() else None
+    out["family_pack"] = {"path": str(family), "present": family.is_file(),
+                          "built_with": None if not built else {key: built.get(key) for key in (
+                              "cupy_package", "nvrtc_package", "nvrtc", "cupy")}}
+    if built == measured:
+        out["served_by"].append({"pack": "family", "path": str(family)})
+    try:
+        from gpuwm.kernel_images import bundle_pin, on_this_machine
+        pin = bundle_pin(measured)
+        here = on_this_machine(measured)
+    except Exception:  # noqa: BLE001
+        pin = here = None
+    out["firstrun"] = {"pinned": None if pin is None else pin.get("filename"),
+                       "on_this_machine": None if here is None else str(here)}
+    if here is not None:
+        out["served_by"].append({"pack": "firstrun", "path": str(here)})
+    for name in UNIT_PACK_FAMILIES:
+        unit = unit_pack_path(name, measured)
+        if unit.is_file() and not (name == "firstrun" and here is not None):
+            out["served_by"].append({"pack": name, "path": str(unit)})
+    if out["served_by"]:
+        out["status"] = "matched"
+        return out
+    out["status"] = "mismatched"
+    wanted = " ".join(str(built[key]) for key in ("cupy_package", "nvrtc_package") if built and built.get(key))
+    have = (f"{measured.get('cupy_package') or 'CuPy ' + str(measured.get('cupy'))} and "
+            f"{measured.get('nvrtc_package') or 'NVRTC ' + str(measured.get('nvrtc'))}")
+    out["reason"] = (f"no prebuilt kernel pack serves {have}"
+                     + (f"; the family pack was built with {wanted}" if wanted else "")
+                     + (f"; the whole first-run pack {pin['filename']} is pinned but not on this machine"
+                        if pin is not None else "; no whole first-run pack is pinned for it")
+                     + ": every kernel the shipped images do not hold compiles at first use")
+    out["remedy"] = (f"pip install {wanted}" if wanted else
+                     "install gpuwm[gpu-cu13] (or gpuwm[gpu-cu12]) so CuPy and NVRTC are a pair a pack is built for")
+    if pin is not None and here is None:
+        out["remedy"] += f"; or stage {pin['filename']} (gpuwm.kernel_images)"
+    return out
+
+
+def pack_required() -> bool:
+    return os.environ.get(REQUIRED_ENV, "").strip().lower() in ("1", "on", "true", "yes")
+
+
+def main(argv=None) -> int:
+    """``python -m gpuwm.kernel_aot check [--require]``: which prebuilt pack serves this install, as JSON.
+
+    Exit 0 when a pack matches (or the question does not apply); with ``--require`` (or
+    ``GPUWM_KERNEL_PACK_REQUIRED=1``) exit 3 when none does, so a box's boot can refuse an engine install
+    that would compile its kernels inside the first forecast step.
+    """
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="python -m gpuwm.kernel_aot",
+                                     description="Report which prebuilt kernel pack serves this install.")
+    parser.add_argument("action", choices=("check",))
+    parser.add_argument("--require", action="store_true",
+                        help=f"exit 3 when no pack matches (also {REQUIRED_ENV}=1)")
+    args = parser.parse_args(argv)
+    status = pack_status()
+    print(json.dumps(status, sort_keys=True))
+    if status.get("status") == "mismatched":
+        print(f"gpuwm: {status['reason']}. Next: {status['remedy']}", file=sys.stderr, flush=True)
+        if args.require or pack_required():
+            return 3
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

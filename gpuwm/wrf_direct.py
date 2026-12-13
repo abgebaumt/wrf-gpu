@@ -2514,7 +2514,8 @@ def _open_for_validation(path: Path, engine: str):
         with netcdf_bridge.open_dataset(path) as dataset:
             yield dataset
     else:
-        with netCDF4.Dataset(path) as dataset:
+        from gpuwm.io.netcdf_serialization import netcdf4_session  # one thread in HDF5 at a time
+        with netcdf4_session(), netCDF4.Dataset(path) as dataset:
             yield dataset
 
 
@@ -2547,7 +2548,8 @@ def _nonfinite_variables(path: Path, contract: Mapping[str, object],
 
         return list(nc_writer_bridge.scan_nonfinite(path))
     nonfinite = []
-    with netCDF4.Dataset(path) as dataset:
+    from gpuwm.io.netcdf_serialization import netcdf4_session  # one thread in HDF5 at a time
+    with netcdf4_session(), netCDF4.Dataset(path) as dataset:
         for name, variable in dataset.variables.items():
             if np.dtype(variable.dtype).kind == "f":
                 if not np.isfinite(variable[:]).all():

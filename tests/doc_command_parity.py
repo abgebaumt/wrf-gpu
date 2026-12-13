@@ -157,6 +157,9 @@ def resolve_door(body: str, known: dict):
             if f"{door} {word}" not in known:
                 break
             door = f"{door} {word}"
+        if door == "gpuwm ensemble-products" and any(
+                word.partition("=")[0] == "--members" for word in rest.split()[1:]):
+            return door + " --members", body
         return door, body
     for name in known:
         if name.startswith("gpuwm ") or " " in name:

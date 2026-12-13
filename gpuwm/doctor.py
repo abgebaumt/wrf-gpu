@@ -2934,6 +2934,7 @@ _CHECKED_ARTIFACTS = {
     "rw_nowcast_frames": "the `nowcast frames converter` line",
     "rw_globe_pack": "the `global globe packer` line",
     "rw_probgrid": "the `probability map renderer` line",
+    "rw_nbm_slr": "the `NBM snow ratio step` line",
     "rw_scorecard": "the `observation scorecard` line",
     "rw_scoreboard": "the `forecast verification scorer` line",
     "arwen-tui": "the `terminal workspace` line",
@@ -5035,6 +5036,63 @@ def _probgrid_check() -> Check:
                      f"-- {degrades}", remedy,
                      action=_build_action(bridges.RUSTWX_CRATE_RELATIVE),
                      brief="stale build; probability maps are not drawn",
+                     group=_GROUP_ENGINES, blocking=False,
+                     severity=SEVERITY_DEGRADED)
+    return Check(name, "verified", f"{path} -- ABI {marker.decode()}",
+                 brief="staged", group=_GROUP_ENGINES)
+
+
+def _nbm_ratio_step_check() -> Check:
+    """``rw_nbm_slr``, the NBM snow-to-liquid ratio step (3.0.14).
+
+    Writes the NBM ratio planes and their index for a run's grid and
+    hours, judged by its ABI marker.  Non-blocking and degraded when
+    absent: forecasts and every other map are untouched; only the
+    NBM-ratio snowfall is not drawn.
+    """
+
+    name = "NBM snow ratio step (rw_nbm_slr)"
+    filename = bridges.executable_name("rw_nbm_slr")
+    remedy = bridges.artifact_remedy(
+        env_var="GPUWM_RW_NBM_SLR", filename=filename,
+        subject="the NBM snow ratio step",
+        crate_relative=bridges.RUSTWX_CRATE_RELATIVE,
+        one_liner=bridges.rustwx_build_hint(), artifact="rw_nbm_slr")
+    degrades = "the NBM-ratio snowfall is not drawn"
+    # Built in tools/rustwx like rw_globe_pack, so a checkout's
+    # tools/rustwx/target rung comes before the shared resolver.
+    try:
+        path = None
+        if not os.environ.get("GPUWM_RW_NBM_SLR"):
+            for built in (rustwx.crate_dir() / "target" / "release" / filename,
+                          rustwx.crate_dir() / "target" / "debug" / filename):
+                if built.is_file():
+                    path = bridges.accept_resolved(built.resolve())
+                    break
+        if path is None:
+            path = bridges.find_artifact("GPUWM_RW_NBM_SLR", filename)
+    except FileNotFoundError as error:
+        path, reason = None, str(error)
+    else:
+        reason = None if path is not None else f"{filename} is not staged"
+    if path is None:
+        return Check(name, "missing",
+                     f"{reason} -- {degrades}", remedy,
+                     action=_build_action(bridges.RUSTWX_CRATE_RELATIVE),
+                     brief="not staged; NBM-ratio snowfall is not drawn",
+                     group=_GROUP_ENGINES, blocking=False,
+                     severity=SEVERITY_DEGRADED)
+    marker = bridges.BRIDGE_ABI_MARKERS["rw_nbm_slr"]
+    try:
+        carries = marker in path.read_bytes()
+    except OSError as error:
+        carries, reason = False, f"unreadable ({error})"
+    if not carries:
+        return Check(name, "missing",
+                     f"{path} -- {reason or 'does not carry the ' + marker.decode() + ' contract'} "
+                     f"-- {degrades}", remedy,
+                     action=_build_action(bridges.RUSTWX_CRATE_RELATIVE),
+                     brief="stale build; NBM-ratio snowfall is not drawn",
                      group=_GROUP_ENGINES, blocking=False,
                      severity=SEVERITY_DEGRADED)
     return Check(name, "verified", f"{path} -- ABI {marker.decode()}",
@@ -7586,6 +7644,7 @@ def _collect_checks(sources: tuple[str, ...] | None = None,
     checks.extend(_capability_tool_checks())
     checks.append(_globe_pack_check())
     checks.append(_probgrid_check())
+    checks.append(_nbm_ratio_step_check())
     checks.append(_radar_superob_check())
     checks.append(_region_dealias_check())
     checks.extend(_bridge_checks())

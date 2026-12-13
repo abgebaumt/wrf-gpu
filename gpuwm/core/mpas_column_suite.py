@@ -1203,6 +1203,19 @@ def _allocator_layout(cfg) -> dict:
                 "a column seam cannot rebuild that from a probe")
         fields[name] = {"shape": tuple(value.shape[:-2]),
                         "dtype": value.dtype, "fill": first, "view": owner}
+    from gpuwm.config import is_p3
+    from gpuwm.core.state import _wrf_initial_radii
+    if _wrf_initial_radii(probe_cfg):
+        # The WRF module_physics_init background for the first legacy
+        # RRTMG call (state.py, 269c9ff63a) is the WRF domain rule. An MPAS
+        # column cold-starts at the scheme radii, as the frozen seam does
+        # (mpas_column_batch.py P3 arm), so both entries stay equal.
+        cold = ({"effc": 10.0, "effi": 25.0} if is_p3(cfg.mp_physics) else
+                {"effc": 2.51, "effi": 10.01, "effs": 25.0}
+                if cfg.mp_physics == 18 else {})
+        for name, radius in cold.items():
+            if name in fields and fields[name]["view"] is None:
+                fields[name]["fill"] = fields[name]["dtype"].type(radius)
     missing = [name for name in species if name not in fields]
     if missing:
         raise RuntimeError(

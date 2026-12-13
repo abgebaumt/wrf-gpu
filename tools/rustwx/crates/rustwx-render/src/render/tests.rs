@@ -992,7 +992,7 @@ fn trim_vertical_canvas_whitespace_crops_outer_blank_rows() {
 
 #[test]
 fn centring_on_the_plot_rows_ignores_header_width() {
-    // WOOF run_de0c75975bb17140 (2026-11-10): a quarter-hour frame's header ("+001:15 | Valid 12/18 13:15Z") is
+    // a recorded run (2026-11-10): a quarter-hour frame's header ("+001:15 | Valid 12/18 13:15Z") is
     // longer than the hourly one's ("F001 | Valid 12/18 13Z"); centred on all the ink, its map moved 23 px further
     // and a 15-minute animation jumped.  Centred on the plot rows, both maps land in the same columns.
     let bg = RenderPresentation::for_mode(ProductVisualMode::FilledMeteorology).canvas_background;

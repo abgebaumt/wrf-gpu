@@ -9,11 +9,11 @@
     "cupy.ReductionKernel",
     "cupy.cuda.compiler.compile_using_nvrtc"
   ],
-  "site_count": 574,
+  "site_count": 576,
   "site_count_by_kind": {
     "cupy.ElementwiseKernel": 49,
-    "cupy.RawKernel": 58,
-    "cupy.RawModule": 349,
+    "cupy.RawKernel": 59,
+    "cupy.RawModule": 350,
     "cupy.ReductionKernel": 12,
     "cupy.cuda.compiler.compile_using_nvrtc": 106
   },
@@ -24,13 +24,13 @@
     "package": {
       "cupy.ElementwiseKernel": 38,
       "cupy.RawKernel": 13,
-      "cupy.RawModule": 164,
+      "cupy.RawModule": 165,
       "cupy.ReductionKernel": 8,
       "cupy.cuda.compiler.compile_using_nvrtc": 59
     },
     "tests": {
       "cupy.ElementwiseKernel": 6,
-      "cupy.RawKernel": 19,
+      "cupy.RawKernel": 20,
       "cupy.RawModule": 112,
       "cupy.ReductionKernel": 2,
       "cupy.cuda.compiler.compile_using_nvrtc": 32
@@ -1758,7 +1758,7 @@
     },
     {
       "file": "gpuwm/core/health_ledger.py",
-      "line": 514,
+      "line": 561,
       "column": 24,
       "surface": "package",
       "constructor": "cp.ElementwiseKernel",
@@ -1822,7 +1822,7 @@
     },
     {
       "file": "gpuwm/core/kernels/__init__.py",
-      "line": 1222,
+      "line": 1224,
       "column": 20,
       "surface": "package",
       "constructor": "compiler.compile_using_nvrtc",
@@ -1838,7 +1838,7 @@
     },
     {
       "file": "gpuwm/core/kernels/__init__.py",
-      "line": 1305,
+      "line": 1322,
       "column": 19,
       "surface": "package",
       "constructor": "compiler.compile_using_nvrtc",
@@ -1854,7 +1854,7 @@
     },
     {
       "file": "gpuwm/core/kernels/__init__.py",
-      "line": 1319,
+      "line": 1336,
       "column": 10,
       "surface": "package",
       "constructor": "cp.RawModule",
@@ -1870,7 +1870,7 @@
     },
     {
       "file": "gpuwm/core/kernels/__init__.py",
-      "line": 1333,
+      "line": 1350,
       "column": 10,
       "surface": "package",
       "constructor": "cp.RawModule",
@@ -1892,7 +1892,7 @@
     },
     {
       "file": "gpuwm/core/kernels/__init__.py",
-      "line": 1361,
+      "line": 1378,
       "column": 10,
       "surface": "package",
       "constructor": "cp.RawModule",
@@ -1914,7 +1914,7 @@
     },
     {
       "file": "gpuwm/core/kernels/__init__.py",
-      "line": 1391,
+      "line": 1408,
       "column": 26,
       "surface": "package",
       "constructor": "nvrtc_ptx_cache.compile_using_nvrtc",
@@ -1930,7 +1930,7 @@
     },
     {
       "file": "gpuwm/core/kernels/__init__.py",
-      "line": 1415,
+      "line": 1432,
       "column": 26,
       "surface": "package",
       "constructor": "nvrtc_ptx_cache.compile_using_nvrtc",
@@ -1946,7 +1946,7 @@
     },
     {
       "file": "gpuwm/core/kernels/__init__.py",
-      "line": 1438,
+      "line": 1455,
       "column": 20,
       "surface": "package",
       "constructor": "compiler.compile_using_nvrtc",
@@ -1962,7 +1962,7 @@
     },
     {
       "file": "gpuwm/core/kernels/__init__.py",
-      "line": 1475,
+      "line": 1492,
       "column": 19,
       "surface": "package",
       "constructor": "compiler.compile_using_nvrtc",
@@ -1978,7 +1978,7 @@
     },
     {
       "file": "gpuwm/core/kernels/__init__.py",
-      "line": 1552,
+      "line": 1569,
       "column": 23,
       "surface": "package",
       "constructor": "compiler.compile_using_nvrtc",
@@ -1994,7 +1994,7 @@
     },
     {
       "file": "gpuwm/core/kernels/__init__.py",
-      "line": 1568,
+      "line": 1585,
       "column": 10,
       "surface": "package",
       "constructor": "cp.RawModule",
@@ -2014,7 +2014,7 @@
     },
     {
       "file": "gpuwm/core/kernels/__init__.py",
-      "line": 1616,
+      "line": 1633,
       "column": 10,
       "surface": "package",
       "constructor": "cp.RawModule",
@@ -2030,7 +2030,7 @@
     },
     {
       "file": "gpuwm/core/kernels/__init__.py",
-      "line": 1642,
+      "line": 1659,
       "column": 10,
       "surface": "package",
       "constructor": "cp.RawModule",
@@ -2052,7 +2052,7 @@
     },
     {
       "file": "gpuwm/core/kernels/__init__.py",
-      "line": 1703,
+      "line": 1720,
       "column": 26,
       "surface": "package",
       "constructor": "nvrtc_ptx_cache.compile_using_nvrtc",
@@ -2068,7 +2068,7 @@
     },
     {
       "file": "gpuwm/core/kernels/__init__.py",
-      "line": 1915,
+      "line": 1932,
       "column": 20,
       "surface": "package",
       "constructor": "compiler.compile_using_nvrtc",
@@ -2116,7 +2116,7 @@
     },
     {
       "file": "gpuwm/core/microphysics.py",
-      "line": 486,
+      "line": 495,
       "column": 17,
       "surface": "package",
       "constructor": "cp.RawModule",
@@ -2132,7 +2132,7 @@
     },
     {
       "file": "gpuwm/core/microphysics.py",
-      "line": 1942,
+      "line": 1951,
       "column": 21,
       "surface": "package",
       "constructor": "cp.ElementwiseKernel",
@@ -2148,7 +2148,7 @@
     },
     {
       "file": "gpuwm/core/microphysics.py",
-      "line": 1953,
+      "line": 1962,
       "column": 21,
       "surface": "package",
       "constructor": "cp.ElementwiseKernel",
@@ -2164,7 +2164,7 @@
     },
     {
       "file": "gpuwm/core/microphysics.py",
-      "line": 1957,
+      "line": 1966,
       "column": 21,
       "surface": "package",
       "constructor": "cp.ElementwiseKernel",
@@ -2216,7 +2216,7 @@
     },
     {
       "file": "gpuwm/core/moist.py",
-      "line": 613,
+      "line": 614,
       "column": 33,
       "surface": "package",
       "constructor": "cp.ElementwiseKernel",
@@ -2232,7 +2232,7 @@
     },
     {
       "file": "gpuwm/core/moist.py",
-      "line": 712,
+      "line": 713,
       "column": 33,
       "surface": "package",
       "constructor": "cp.ElementwiseKernel",
@@ -2864,7 +2864,7 @@
     },
     {
       "file": "gpuwm/core/refl.py",
-      "line": 820,
+      "line": 843,
       "column": 11,
       "surface": "package",
       "constructor": "cp.ElementwiseKernel",
@@ -4024,7 +4024,7 @@
     },
     {
       "file": "gpuwm/ensemble/batch_product_output.py",
-      "line": 91,
+      "line": 103,
       "column": 17,
       "surface": "package",
       "constructor": "array_module.RawModule",
@@ -4044,7 +4044,7 @@
     },
     {
       "file": "gpuwm/ensemble/batch_product_output.py",
-      "line": 1142,
+      "line": 1421,
       "column": 21,
       "surface": "package",
       "constructor": "self.xp.RawModule",
@@ -4064,7 +4064,7 @@
     },
     {
       "file": "gpuwm/ensemble/batch_products.py",
-      "line": 182,
+      "line": 222,
       "column": 17,
       "surface": "package",
       "constructor": "array_module.RawModule",
@@ -4084,7 +4084,7 @@
     },
     {
       "file": "gpuwm/ensemble/batch_products.py",
-      "line": 745,
+      "line": 785,
       "column": 17,
       "surface": "package",
       "constructor": "xp.RawModule",
@@ -4104,7 +4104,7 @@
     },
     {
       "file": "gpuwm/ensemble/batch_products.py",
-      "line": 868,
+      "line": 908,
       "column": 17,
       "surface": "package",
       "constructor": "array_module.RawModule",
@@ -4124,7 +4124,7 @@
     },
     {
       "file": "gpuwm/ensemble/batch_products.py",
-      "line": 1057,
+      "line": 1097,
       "column": 17,
       "surface": "package",
       "constructor": "array_module.RawModule",
@@ -4213,6 +4213,22 @@
       "options_element_expressions": [],
       "options_are_literal": true,
       "text": "module = cp.RawModule(code=_SOURCE, options=())"
+    },
+    {
+      "file": "gpuwm/ensemble/precip_type.py",
+      "line": 182,
+      "column": 21,
+      "surface": "package",
+      "constructor": "self.xp.RawModule",
+      "constructor_kind": "cupy.RawModule",
+      "enclosing": "_kernel",
+      "takes_caller_options": true,
+      "options_argument_present": true,
+      "options_expression": "KERNEL_OPTIONS",
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "module = self.xp.RawModule(code=source, options=KERNEL_OPTIONS)"
     },
     {
       "file": "gpuwm/ensemble/recentered.py",
@@ -4836,7 +4852,7 @@
     },
     {
       "file": "gpuwm/tc/vortex.py",
-      "line": 40,
+      "line": 47,
       "column": 13,
       "surface": "package",
       "constructor": "cp.RawModule",
@@ -5368,7 +5384,7 @@
     },
     {
       "file": "tests/test_ad_gfsv17_radiation_step.py",
-      "line": 459,
+      "line": 474,
       "column": 11,
       "surface": "tests",
       "constructor": "cp.RawModule",
@@ -6296,7 +6312,7 @@
     },
     {
       "file": "tests/test_mp8_frozen.py",
-      "line": 3237,
+      "line": 3246,
       "column": 8,
       "surface": "tests",
       "constructor": "cp.RawModule",
@@ -6680,7 +6696,7 @@
     },
     {
       "file": "tests/test_noahmp_oracle.py",
-      "line": 511,
+      "line": 525,
       "column": 17,
       "surface": "tests",
       "constructor": "cp.RawModule",
@@ -6696,7 +6712,7 @@
     },
     {
       "file": "tests/test_noahmp_oracle.py",
-      "line": 622,
+      "line": 636,
       "column": 13,
       "surface": "tests",
       "constructor": "cp.RawModule",
@@ -6896,12 +6912,12 @@
     },
     {
       "file": "tests/test_nssl2_cccn_gpu.py",
-      "line": 52,
-      "column": 11,
+      "line": 59,
+      "column": 15,
       "surface": "tests",
       "constructor": "cp.RawModule",
       "constructor_kind": "cupy.RawModule",
-      "enclosing": "test_one_bit_mutation_in_the_coefficient_branch_is_caught",
+      "enclosing": "mutate",
       "takes_caller_options": true,
       "options_argument_present": true,
       "options_expression": "options",
@@ -7081,26 +7097,6 @@
       "options_element_expressions": null,
       "options_are_literal": false,
       "text": "kernel=cp.RawKernel(_CUDA,'roughness')"
-    },
-    {
-      "file": "tests/test_ocean_water_stress_gpu.py",
-      "line": 13,
-      "column": 11,
-      "surface": "tests",
-      "constructor": "cp.RawModule",
-      "constructor_kind": "cupy.RawModule",
-      "enclosing": "test_water_exchange_closes_vector_budget",
-      "takes_caller_options": true,
-      "options_argument_present": true,
-      "options_expression": "('--std=c++17',)",
-      "options": [
-        "--std=c++17"
-      ],
-      "options_element_expressions": [
-        "'--std=c++17'"
-      ],
-      "options_are_literal": true,
-      "text": "module=cp.RawModule(code=source,options=('--std=c++17',))"
     },
     {
       "file": "tests/test_physics_params.py",
@@ -7391,6 +7387,22 @@
       "options_element_expressions": null,
       "options_are_literal": false,
       "text": "module = cp.RawModule(code=mutated, options=module_options(\"sf_gfs\"))"
+    },
+    {
+      "file": "tests/test_ssib_wrf461_parity.py",
+      "line": 233,
+      "column": 10,
+      "surface": "tests",
+      "constructor": "cp.RawModule",
+      "constructor_kind": "cupy.RawModule",
+      "enclosing": "test_table_views_accept_both_cuda_module_interfaces",
+      "takes_caller_options": true,
+      "options_argument_present": false,
+      "options_expression": null,
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "raw = cp.RawModule(code=f\"__constant__ float ssib_tab[{ssib.NTAB}];\")"
     },
     {
       "file": "tests/test_strict_wrf461_seeds_20240521.py",
@@ -8065,6 +8077,22 @@
       ],
       "options_are_literal": true,
       "text": "generated = cp.ElementwiseKernel("
+    },
+    {
+      "file": "tests/test_wrfout_capture_gpu.py",
+      "line": 214,
+      "column": 15,
+      "surface": "tests",
+      "constructor": "cp.RawKernel",
+      "constructor_kind": "cupy.RawKernel",
+      "enclosing": "test_frame_past_the_snapshot_budget_is_copied_straight_to_host",
+      "takes_caller_options": true,
+      "options_argument_present": false,
+      "options_expression": null,
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "spin = cp.RawKernel("
     },
     {
       "file": "tests/test_wsm3_remap_conservation.py",

@@ -831,6 +831,9 @@ def run_metem_forecast(directory, outdir, *, run_seconds=None, restart=None,
     # transport was refused once the run had started.
     check_analyzed_scalar_capabilities(run)
     if not relaunched:
+        if restart is not None:
+            from gpuwm.parent_strip import review_strip_restart
+            review_strip_restart(run.experiment, outdir, restart, run_seconds)
         announce_ocean(run, run_seconds)
         # What the lakes will start from, at plan review (defect 5 of the
         # 2026-11-12 runner list); the forecast prints what it got.  A
@@ -906,7 +909,7 @@ def run_metem_forecast(directory, outdir, *, run_seconds=None, restart=None,
         plan = door_render_plan(worker_output, render_products=render_products,
                                 render_dir=None if render_dir is None else io_path(render_dir),
                                 init=inputs.experiment.start_time, can_draw=missing is None)
-        with production_run_scope(request, output_directory=worker_output):
+        with production_run_scope(request, output_directory=worker_output, render_products=render_products):
             first_products = arm_door_first_products(plan, outdir=worker_output, started=started)
             try:
                 run_prepared_tree(inputs,output_directory=worker_output,io_mode=io_mode,
@@ -968,6 +971,11 @@ def build_parser():
     add_progress_arguments(parser)
     parser.add_argument('--allow-shared-gpu',action='store_true',
         help='proceed when another CUDA compute process holds the selected GPU. The requested configuration is retained')
+    # As on `gpuwm run --met-em`: without it this door could not skip the priced envelope.
+    parser.add_argument('--no-memory-gate',action='store_true',dest='no_memory_gate',
+        help="run a case whose priced peak envelope exceeds this card's free memory anyway, as "
+             '`gpuwm run --no-memory-gate` does: the envelope is an upper bound and the card\'s own '
+             'allocation then decides')
     parser.add_argument('--_worker',action='store_true',help=argparse.SUPPRESS)
     parser.add_argument('--_output-owner',help=argparse.SUPPRESS)
     return parser
@@ -986,7 +994,9 @@ def main(argv=None):
         request = request_for_inputs(
             override=None if args.ensemble_request is None else json.loads(args.ensemble_request),
             members=args.members, keep_member_files=args.keep_member_files)
-        return run_metem_forecast(args.met_em,args.outdir,run_seconds=args.run_seconds,
+        from gpuwm.core.resident_admission import memory_gate_override, shared_gpu_scope
+        with memory_gate_override(args.no_memory_gate), shared_gpu_scope(args.allow_shared_gpu):
+          return run_metem_forecast(args.met_em,args.outdir,run_seconds=args.run_seconds,
             restart=args.restart,io_mode=args.io_mode,health_debug=args.health_debug,
             exclusive_gpu=not args._worker,rrtmg_variant=args.rrtmg_variant,vertical_grid=args.vertical_grid,
             render_products=args.render_products,render_dir=args.render_dir,

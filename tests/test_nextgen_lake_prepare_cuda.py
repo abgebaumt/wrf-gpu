@@ -17,6 +17,16 @@ from gpuwm.hydro.reservoirs import prepare
 
 
 class PreparedLakeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # The fixture is a Rust-prepared lake manifest fragment
+        # (tools/nextgen_reservoir_prepare --fabric FABRIC INITIAL_STATE OUT); it is case
+        # data and not in the tree. Without it there is nothing to consume.
+        root = os.environ.get("NEXTGEN_LAKE_FRAGMENT")
+        if not root or not (Path(root) / "manifest.json").is_file():
+            raise unittest.SkipTest("needs NEXTGEN_LAKE_FRAGMENT: a nextgen-reservoir-prepare "
+                                    "--fabric output directory with manifest.json")
+
     def component(self, *, changed_datum=False):
         root = Path(os.environ["NEXTGEN_LAKE_FRAGMENT"])
         manifest = json.loads((root / "manifest.json").read_text())

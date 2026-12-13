@@ -994,6 +994,7 @@ def _assembled(cu_text: str) -> str:
     return assembled[:len(assembled) - len(shipped)] + cu_text
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(_nvcc() is None, reason="no CUDA toolkit installed")
 def test_the_ladder_generates_identical_ptx_at_nine(tmp_path):
     """Stronger than the token comparison, and still device-free."""
@@ -1015,6 +1016,7 @@ __global__ void ruc_ptx_instrument_probe(float* out) { out[0] = 1.0f; }
 """
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(_nvcc() is None, reason="no CUDA toolkit installed")
 def test_the_ptx_comparison_can_fail(tmp_path):
     """Negative control: the instrument distinguishes two sources.
@@ -1027,6 +1029,7 @@ def test_the_ptx_comparison_can_fail(tmp_path):
             != _ptx(_assembled(shipped + _PTX_PROBE), tmp_path, "probed"))
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(_nvcc() is None, reason="no CUDA toolkit installed")
 def test_the_named_fix_is_a_real_change_to_the_generated_code(tmp_path):
     """The dzstop fix is NOT a preprocessor no-op, and must not read as one.
@@ -1049,6 +1052,7 @@ def test_the_named_fix_is_a_real_change_to_the_generated_code(tmp_path):
                     "pre_fix"))
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(_nvcc() is None, reason="no CUDA toolkit installed")
 def test_the_six_level_tier_compiles_and_generates_different_ptx(tmp_path):
     """The six-level module is a real translation unit, not a hope.

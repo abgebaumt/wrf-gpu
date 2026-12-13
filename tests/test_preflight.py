@@ -6816,7 +6816,53 @@ def test_the_projection_brackets_the_measured_runs():
     assert old < MEASURED_4DOM_5090[(CONFIG_4DOM_MYNN_KF.name, 0)]["worker_mib"] * 2 ** 20
 
 
+def _widest_local_frame(module, names, driver_error):
+    from gpuwm.core.kernels import kernel_local_size_bytes
+
+    widest = 0
+    for name in sorted(set(names)):
+        try:
+            function = module.get_function(name)
+        except driver_error as exc:
+            # The source scan also sees entry points compiled out by #if.
+            if "CUDA_ERROR_NOT_FOUND" not in str(exc):
+                raise
+            continue
+        widest = max(widest, kernel_local_size_bytes(function))
+    return widest
+
+
+def test_frame_scan_propagates_unreadable_kernel_attributes():
+    from types import SimpleNamespace
+
+    class LookupFailure(Exception):
+        pass
+
+    class Module:
+        def get_function(self, name):
+            if name == "disabled":
+                raise LookupFailure("CUDA_ERROR_NOT_FOUND")
+            if name == "broken":
+                raise LookupFailure("CUDA_ERROR_INVALID_IMAGE")
+            if name == "unreadable":
+                return SimpleNamespace(attributes={})
+            return SimpleNamespace(attributes={"local_size_bytes": int(name)})
+
+    # A smaller frame still fits under the ceiling if the largest read fails.
+    module = Module()
+    assert _widest_local_frame(module, ["64", "disabled", "16"], LookupFailure) == 64
+    with pytest.raises(KeyError, match="local_size_bytes"):
+        _widest_local_frame(module, ["16", "unreadable"], LookupFailure)
+    with pytest.raises(LookupFailure, match="CUDA_ERROR_INVALID_IMAGE"):
+        _widest_local_frame(module, ["broken"], LookupFailure)
+
+
+# Marked slow (3.0.15 cut): it compiles all of gpuwm/core/kernels/*.cu plus the
+# logical and production units through NVRTC, so on a cold CuPy cache (every
+# fresh release box) it outlasts the device leg's 900 s pytest-timeout. Its gate
+# is named in tools/battery/must_run_gates.txt with the command that runs it.
 @pytest.mark.gpu
+@pytest.mark.slow
 def test_the_recorded_local_frames_match_the_driver():
     """Regenerate ``KERNEL_MAX_LOCAL_SIZE_BYTES`` from NVRTC + the driver.
 
@@ -6863,7 +6909,7 @@ def test_the_recorded_local_frames_match_the_driver():
     from gpuwm.certify import compile_platform
 
     cp = pytest.importorskip("cupy")
-    from gpuwm.core.kernels import load_module, kernel_local_size_bytes
+    from gpuwm.core.kernels import load_module
 
     kdir = ROOT / "gpuwm" / "core" / "kernels"
     from tools.vram_reserve_probe import _SYMBOL as symbol
@@ -6905,14 +6951,8 @@ def test_the_recorded_local_frames_match_the_driver():
         except Exception:  # noqa: BLE001  -- recorded here, repaired elsewhere
             uncompilable.add(path.stem)
             continue
-        widest = 0
-        for name in sorted(set(symbol.findall(path.read_text()))):
-            try:
-                local_bytes = kernel_local_size_bytes(module.get_function(name))
-            except Exception:  # noqa: BLE001
-                continue
-            widest = max(widest, local_bytes)
-        observed[path.stem] = widest
+        observed[path.stem] = _widest_local_frame(
+            module, symbol.findall(path.read_text()), cp.cuda.driver.CUDADriverError)
     # Logical modules with no committed .cu of their own since slimming wave 3 (lanes 11-13), the same three
     # tests/test_kernel_frame_recordings.py adds to its source set: ysu and mynn_dmp_sibling compile retained
     # files under their own names (kernels._unit_text), so they are measured here like any unit;
@@ -6921,25 +6961,13 @@ def test_the_recorded_local_frames_match_the_driver():
     from gpuwm.core.kernels import module_source
     for logical in ("ysu", "mynn_dmp_sibling"):
         module = load_module(logical)
-        widest = 0
-        for name in sorted(set(symbol.findall(module_source(logical)))):
-            try:
-                local_bytes = kernel_local_size_bytes(module.get_function(name))
-            except Exception:  # noqa: BLE001
-                continue
-            widest = max(widest, local_bytes)
-        observed[logical] = widest
+        observed[logical] = _widest_local_frame(
+            module, symbol.findall(module_source(logical)), cp.cuda.driver.CUDADriverError)
     uncompilable.add("rrtmg_lw_chain_coalesced")
     for unit in sorted(pf.PRODUCTION_LOADED_KERNEL_UNITS):
         module, source = pf.load_production_kernel_unit(unit)
-        widest = 0
-        for name in sorted(set(symbol.findall(source))):
-            try:
-                local_bytes = kernel_local_size_bytes(module.get_function(name))
-            except Exception:  # noqa: BLE001
-                continue
-            widest = max(widest, local_bytes)
-        observed[unit] = widest
+        observed[unit] = _widest_local_frame(
+            module, symbol.findall(source), cp.cuda.driver.CUDADriverError)
     assert uncompilable == set(pf.UNMEASURED_KERNEL_MODULES)
 
     # The shipped table must know about every module that compiled, and

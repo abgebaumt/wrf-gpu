@@ -50,6 +50,8 @@ pub enum LegendMode {
     #[default]
     Stepped,
     SmoothRamp,
+    /// A window onto the fill scale, sampled by value without band dividers.
+    Cropped,
     /// One band per category code. The field's values are identities (a
     /// land-use class, a soil class, a mask value), so a value between two
     /// codes means nothing: the map samples the nearest grid value, every
