@@ -72,6 +72,8 @@ flow-dependent boundary treatment.
 
 from __future__ import annotations
 from gpuwm.core.ad_seams import seam as _ad_seam
+from gpuwm.core import open_pd_fct
+from gpuwm.core.open_pd_fct import open_domain as _open_pd_edges
 from gpuwm.core.launch_observer import observed_elementwise as _observed_elementwise
 
 from functools import lru_cache
@@ -524,6 +526,46 @@ def launch_pd_renorm_apply(q0, mu_old, fxl, fxc, fyl, fyc, fzl, fzc,
     kern(grid, (_TPB, 1, 1), args)
 
 
+def add_open_pd_boundary_terms(q, q0, ru, rv, tend, dx, dy, *,
+                               open_x: bool, open_y: bool) -> None:
+    """ADD WRF advect_scalar_pd's radiative-open edge terms into ``tend``.
+
+    module_advect_em.F (4.7.1) lines 7255-7330, "the computations that
+    don't require 'cb'": on an open_xs/xe (open_ys/ye) edge the boundary
+    cell, which the positive-definite flux divergence leaves with its
+    vertical part only (:func:`launch_pd_renorm_apply` with open bounds),
+    gains the upwind inflow advection of the time-t scalar ``q0`` (WRF
+    ``field_old``) plus the stage scalar ``q`` (WRF ``field``) times the
+    edge cell's mass-flux divergence, with ``rdx``/``rdy`` unscaled by map
+    factors as there.  The x edges first, then the y edges over every
+    column, corners included, in WRF's order.  Radiative-open edges only:
+    specified and nested edges carry no such terms.  Leading axes (the
+    members of a batched state) pass through.
+    """
+    nz, ny, nx = q.shape[-3:]
+    ru = ru.reshape(q.shape[:-3] + (nz, ny, nx + 1))
+    rv = rv.reshape(q.shape[:-3] + (nz, ny + 1, nx))
+    zero, half = DTYPE(0.0), DTYPE(0.5)
+    if open_x:
+        rdx = DTYPE(1.0 / dx)
+        ub = cp.minimum(half * (ru[..., 0] + ru[..., 1]), zero)
+        tend[..., 0] -= rdx * (ub * (q0[..., 1] - q0[..., 0])
+                               + q[..., 0] * (ru[..., 1] - ru[..., 0]))
+        ub = cp.maximum(half * (ru[..., nx - 1] + ru[..., nx]), zero)
+        tend[..., nx - 1] -= rdx * (
+            ub * (q0[..., nx - 1] - q0[..., nx - 2])
+            + q[..., nx - 1] * (ru[..., nx] - ru[..., nx - 1]))
+    if open_y:
+        rdy = DTYPE(1.0 / dy)
+        vb = cp.minimum(half * (rv[..., 0, :] + rv[..., 1, :]), zero)
+        tend[..., 0, :] -= rdy * (vb * (q0[..., 1, :] - q0[..., 0, :])
+                                  + q[..., 0, :] * (rv[..., 1, :] - rv[..., 0, :]))
+        vb = cp.maximum(half * (rv[..., ny - 1, :] + rv[..., ny, :]), zero)
+        tend[..., ny - 1, :] -= rdy * (
+            vb * (q0[..., ny - 1, :] - q0[..., ny - 2, :])
+            + q[..., ny - 1, :] * (rv[..., ny, :] - rv[..., ny - 1, :]))
+
+
 @_ad_seam('moist._pd_fold_sources')
 def _pd_fold_sources(state: DomainState, cfg: RunConfig, name: str,
                      q0, chm0, dt_eff: float, physics_tendencies,
@@ -862,6 +904,9 @@ def _advance_species_wrf(state: DomainState, cfg: RunConfig, name: str, q, q0,
                                dx=cfg.dx, dy=cfg.dy, dt=dt_eff,
                                msft=state.msft, has_msf=state.has_msf,
                                open_x=boundary_x, open_y=boundary_y)
+        if _open_pd_edges(cfg):
+            add_open_pd_boundary_terms(q, q0_eff, ru, rv, tend, cfg.dx, cfg.dy,
+                                       open_x=cfg.open_x, open_y=cfg.open_y)
         if implicit is not None:
             _ieva_scalar(state, tend, q0_eff, implicit, mu0, mu, dt_eff)
         if name == "qv" and WRF_EXACT and cfg.cu_physics in (3, 6, 16):
@@ -950,11 +995,13 @@ def _fast_pd_stage(state, cfg, name, q, q0_eff, ru, rv, ww, mu0, mu, dt_eff, buf
     and update launches do, in other arithmetic.  Not with IEVA or an
     exported qv forcing (both read the tendency array this route never
     forms), nor below fifth-order horizontal advection or on an open axis
-    narrower than the fifth-order stencil.  Returns False, having done
-    nothing, everywhere it does not apply.
+    narrower than the fifth-order stencil, nor on radiative-open edges (its
+    kernels carry no :func:`add_open_pd_boundary_terms`).  Returns False,
+    having done nothing, everywhere it does not apply.
     """
     nz, ny, nx = q.shape
     if (implicit is not None or (name == "qv" and cfg.cu_physics == 16)
+            or _open_pd_edges(cfg)
             or scalar_horizontal_order(cfg) != 5
             or (boundary_x and nx < FIFTH_ORDER_STENCIL_AXIS)
             or (boundary_y and ny < FIFTH_ORDER_STENCIL_AXIS)):
@@ -1019,11 +1066,9 @@ def advance_scalars_stage(state: DomainState, cfg: RunConfig,
     path (Task 11 prerequisite) like theta.  Under SPECIFIED BCs the
     final PD stage runs with WRF's specified bounds in pd_advection.cu
     (advect_scalar_pd, module_advect_em.F:7697-7715) -- the production
-    real74 path.  Radiative-OPEN domains keep the unlimited final stage
-    plus clamp: WRF's advect_scalar_pd DOES support open BCs (it carries
-    its own non-cb open radiation blocks, module_advect_em.F:7266-7330),
-    but gpuwm's PD kernels do not implement those blocks -- an accepted,
-    documented gpuwm deviation.  On the PD final stage the
+    real74 path.  Radiative-OPEN domains run the same bounds plus WRF's
+    own non-cb open radiation blocks (module_advect_em.F:7255-7330,
+    :func:`add_open_pd_boundary_terms`).  On the PD final stage the
     accumulated stage-1 forward tendencies, physics tendencies, AND qv's
     held lateral spec+relax tendency are folded into the time-t scalar
     BEFORE the limiter (WRF
@@ -1071,23 +1116,20 @@ def advance_scalars_stage(state: DomainState, cfg: RunConfig,
     # real74 namelist runs moist_adv_opt=1 -- so the PD final stage is
     # ENABLED under specified BCs (the pre-fix routing forced the
     # unlimited-plus-clamp path there, manufacturing scalar mass).
-    # Radiative-open domains keep the non-PD routing.  WRF's
-    # advect_scalar_pd DOES support open BCs -- it carries its own non-cb
-    # open radiation blocks (module_advect_em.F:7266-7330) -- but gpuwm's
-    # PD kernels do not implement those blocks, so open domains run the
-    # unlimited final stage plus clamp instead: an accepted, documented
-    # gpuwm deviation (open-BC benchmark pins).
-    pd = (final and cfg.moist_adv_opt == 1
-          and not (cfg.open_x or cfg.open_y))
+    # Radiative-open domains run it too: WRF's advect_scalar_pd carries
+    # its own non-cb open radiation blocks (module_advect_em.F:7255-7330),
+    # added here by add_open_pd_boundary_terms.  Before 3.0.16 open domains
+    # took the unlimited final stage plus the clamp, which manufactured
+    # scalar mass wherever the unlimited stage undershot zero.
+    pd = final and cfg.moist_adv_opt == 1
     eeps_scalars = pbl_scalar_species(state)
     from gpuwm.core.dyn_lightning import DYN_LIGHTNING_SCALARS
     scalar_pd = (final and (getattr(state, "qke_adv", None) is not None
                             or bool(eeps_scalars)
                             or getattr(state, "light_pe", None) is not None)
-                 and cfg.scalar_adv_opt == 1
-                 and not (cfg.open_x or cfg.open_y))
-    tracer_pd = (final and (cfg.tracer_opt == 2 or cfg.madwrf_opt == 2) and cfg.tracer_adv_opt == 1
-                 and not (cfg.open_x or cfg.open_y))
+                 and cfg.scalar_adv_opt == 1)
+    tracer_pd = (final and (cfg.tracer_opt == 2 or cfg.madwrf_opt == 2)
+                 and cfg.tracer_adv_opt == 1)
     # The coupled update rebuilds both column masses per element, so the only
     # consumer left of a materialized ``chm0`` is the PD source fold; ``chm``
     # has none at all.
@@ -1167,6 +1209,10 @@ def advance_scalars_stage(state: DomainState, cfg: RunConfig,
                 state.scratch((nz, ny + 1, nx), "pd_fyc"),
                 state.scratch((nz + 1, ny, nx), "pd_fzl"),
                 state.scratch((nz + 1, ny, nx), "pd_fzc"))
+    # GPUWM_OPEN_PD_FCT=1 (experimental, opt-in): the flux-corrected step of
+    # gpuwm/core/open_pd_fct.py in place of WRF's limiter and edge terms.
+    open_fct = ((pd or scalar_pd or tracer_pd) and implicit is None
+                and _open_pd_edges(cfg) and open_pd_fct.enabled())
     for name in (("qv",) if getattr(state, "etanew_restart_state", None) is not None
                  else (name for name in getattr(state, "_scheme_base_fields", SPECIES) if getattr(state, name, None) is not None)):
         q = getattr(state, name)
@@ -1208,6 +1254,11 @@ def advance_scalars_stage(state: DomainState, cfg: RunConfig,
             # the advective tendency.  Nested forcing aliases ``tend`` here,
             # so retaining it would consume B once in q0_eff and again as
             # msft*B in the final update.
+            if open_fct and open_pd_fct.advance(
+                    state, cfg, name, q, q0_eff, ru, rv, ww, mu0, mu, dt_eff,
+                    bufs, horder=scalar_horizontal_order(cfg),
+                    vorder=vertical_orders(cfg)[0]):
+                continue
             tend[...] = 0
             if _fast_pd_stage(state, cfg, name, q, q0_eff, ru, rv, ww_explicit,
                               mu0, mu, dt_eff, bufs, implicit=implicit,
@@ -1224,6 +1275,10 @@ def advance_scalars_stage(state: DomainState, cfg: RunConfig,
                                    dx=cfg.dx, dy=cfg.dy, dt=dt_eff,
                                    msft=state.msft, has_msf=state.has_msf,
                                    open_x=boundary_x, open_y=boundary_y)
+            if _open_pd_edges(cfg):
+                add_open_pd_boundary_terms(q, q0_eff, ru, rv, tend, cfg.dx,
+                                           cfg.dy, open_x=cfg.open_x,
+                                           open_y=cfg.open_y)
             if implicit is not None:
                 _ieva_scalar(state, tend, q0_eff, implicit, mu0, mu, dt_eff)
             if name == "qv" and cfg.cu_physics == 16:
@@ -1313,8 +1368,7 @@ def advance_scalars_stage(state: DomainState, cfg: RunConfig,
             pd = (tracer_pd if name in TRACER_NAMES else
                   scalar_pd if (name == "qke_adv" or name in eeps_scalars
                                 or name in DYN_LIGHTNING_SCALARS) else
-                  (final and cfg.moist_adv_opt == 1
-                   and not (cfg.open_x or cfg.open_y)))
+                  (final and cfg.moist_adv_opt == 1))
             q = getattr(state, name)
             q0 = getattr(state, name + "0")
             if WRF_EXACT:
@@ -1349,6 +1403,13 @@ def advance_scalars_stage(state: DomainState, cfg: RunConfig,
                               else held_lbc.get(name)))
                 # See the qv/qc/qr loop above: WRF clears sc_tend after the
                 # positive-definite source fold and before advection.
+                if (open_fct and name not in TR17_NAMES
+                        and name not in DYN_LIGHTNING_SCALARS
+                        and open_pd_fct.advance(
+                            state, cfg, name, q, q0_eff, ru, rv, ww, mu0, mu,
+                            dt_eff, bufs, horder=scalar_horizontal_order(cfg),
+                            vorder=vertical_orders(cfg)[0])):
+                    continue
                 tend[...] = 0
                 launch_pd_fluxes(q, q0_eff, ru, rv, ww_explicit, mu, state,
                                  cfg.dx, cfg.dy, dt_eff, *bufs,
@@ -1361,6 +1422,10 @@ def advance_scalars_stage(state: DomainState, cfg: RunConfig,
                                        msft=state.msft,
                                        has_msf=state.has_msf,
                                        open_x=boundary_x, open_y=boundary_y)
+                if _open_pd_edges(cfg):
+                    add_open_pd_boundary_terms(q, q0_eff, ru, rv, tend, cfg.dx,
+                                               cfg.dy, open_x=cfg.open_x,
+                                               open_y=cfg.open_y)
                 if implicit is not None:
                     _ieva_scalar(state, tend, q0_eff, implicit, mu0, mu,
                                  dt_eff)
@@ -1594,7 +1659,7 @@ def advance_tke_stage(state: DomainState, cfg: RunConfig,
     boundary_y = cfg.open_y or cfg.specified or cfg.nested
     q = state.tke
     q0 = state.tke0
-    pd = final and not (cfg.open_x or cfg.open_y)
+    pd = final
     tend[...] = 0
     if pd:
         bufs = (state.scratch((nz, ny, nx + 1), "pd_fxl"),
@@ -1635,6 +1700,9 @@ def advance_tke_stage(state: DomainState, cfg: RunConfig,
                                dx=cfg.dx, dy=cfg.dy, dt=dt_eff,
                                msft=state.msft, has_msf=state.has_msf,
                                open_x=boundary_x, open_y=boundary_y)
+        if _open_pd_edges(cfg):
+            add_open_pd_boundary_terms(q, q0_eff, ru, rv, tend, cfg.dx, cfg.dy,
+                                       open_x=cfg.open_x, open_y=cfg.open_y)
         if implicit is not None:
             _ieva_scalar(state, tend, q0_eff, implicit, mu0, mu, dt_eff)
         if state.has_msf:

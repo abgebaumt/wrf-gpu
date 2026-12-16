@@ -15,6 +15,7 @@ acceptance gates live in ``docs/wrf_thompson_mynn_ruc_port.md`` and
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 import os
 from types import MappingProxyType
@@ -1946,12 +1947,14 @@ def _resolve_physics_component_options(
         settings: Mapping[str, object] | object,
 ) -> tuple[dict[str, str], dict[str, Mapping[str, object]]]:
     """Resolve implemented component options from selectors only."""
-    from gpuwm.physics_registry import physics_registry
+    from gpuwm.physics_registry import _physics_registry_for_reading
 
     # ONE spelling of the radiation choice before anything is matched
     # against a selector tuple; see :func:`_one_radiation_spelling`.
     settings = _one_radiation_spelling(settings)
-    registry = physics_registry()
+    # Read and never mutated; each option handed back below is a copy, so
+    # a caller still gets rows of its own, without a 1 MB parse per call.
+    registry = _physics_registry_for_reading()
     resolved: dict[str, str] = {}
     options_by_component: dict[str, Mapping[str, object]] = {}
     for component_id, raw_component in registry["components"].items():
@@ -2061,7 +2064,7 @@ def _resolve_physics_component_options(
                 f"selectors {selected}: "
                 f"{blocker or 'component is declared unimplemented'}")
         resolved[component_id] = option_id
-        options_by_component[component_id] = option
+        options_by_component[component_id] = deepcopy(option)
     return resolved, options_by_component
 
 
@@ -2996,6 +2999,12 @@ SELECTION_RECEIPT_SETTING_MAPS = frozenset({"selectors", "resolved"})
 SELECTION_RECEIPT_COMPONENT_MAPS = frozenset({"components"})
 
 
+#: Knobs a ``[[domain]]`` table may state in this build and could not before,
+#: with nothing else about them changed.  Named one by one: a scope change
+#: that came with other physics (icloud_bl in 3.0.0) is not one of these.
+KNOBS_THAT_GAINED_A_PER_DOMAIN_FORM = frozenset({"time_step_sound"})
+
+
 def physics_selection_differences(
         recorded: object, expected: Mapping[str, object], *,
         settings: Mapping[str, object] | object | None = None,
@@ -3156,6 +3165,24 @@ def physics_selection_differences(
                 return True
         return False
 
+    def knob_gained_a_per_domain_form(name: str) -> bool:
+        # A [[domain]] table may now state the knob. A preparation holds one
+        # value of it, which computes what it did; the complete old
+        # declaration must still hash exactly.  Breakage: time_step_sound
+        # became per domain in 3.0.16, and every preparation made by an
+        # earlier release was refused ("registry physics of
+        # parameters.time_step_sound (changed). Prepare again").
+        kind, _, knob = name.partition(".")
+        spec = ((registry.get("parameters") or {}).get(knob)
+                if kind == "parameters" else None)
+        if (knob not in KNOBS_THAT_GAINED_A_PER_DOMAIN_FORM
+                or not isinstance(spec, Mapping) or spec.get("per_domain") is not True):
+            return False
+        if expected_parts.get(name) != canonical_sha256(strip_registry_documentation(spec)):
+            return False
+        return recorded_parts.get(name) == canonical_sha256(
+            strip_registry_documentation({**spec, "per_domain": False}))
+
     def forbidden_values_were_extended(name: str) -> bool:
         # New forbidden values for new controls do not change an admitted
         # older selection. The complete old option must still hash exactly.
@@ -3209,6 +3236,8 @@ def physics_selection_differences(
             # reads, just as an added unread knob cannot change it.
             continue
         if parameter_enum_was_extended(name):
+            continue
+        if knob_gained_a_per_domain_form(name):
             continue
         if forbidden_values_were_extended(name):
             continue

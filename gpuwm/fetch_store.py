@@ -22,6 +22,17 @@ folder (a copy where the folder is on another file system).  A fetch folder
 therefore holds exactly the bytes it held before, with the same manifest
 entry: the stored receipt is the first download's entry.
 
+HRRR's native objects (the ``wrfnat`` atmosphere and the soil records of
+``wrfprs``, :func:`gpuwm.fetch.fetch_hrrr`) share the same store, keyed by
+cycle, product, forecast hour and the exact record selection.  That route
+takes every object's lock before its transfer pool starts (in one order, so
+two fetches cannot hold each other's locks), links what is stored, keeps the
+locks of what it downloads, and stores and releases each hour as it verifies.
+The breakage it prevents (1 km domains prepared on one machine from one
+HRRR cycle, 14 Dec 2026): every ``gpuwm go`` prepare downloaded its own
+3.5 GiB of the cycle, 302.6 s on its own and 359-1,496 s when prepares
+shared the link.
+
 Where the store is: ``GPUWM_FETCH_STORE`` (a folder, or ``off``); else the
 top of the fetch folder's own file system that this account can write, as
 ``.gpuwm-fetch-store`` there, so links never cross devices (on a box,
@@ -122,9 +133,33 @@ def object_slot(root: Path, *, source: str, key: str, selection) -> Path:
     return Path(root, source, *safe, f"sel-{digest}", remote.name)
 
 
-@contextlib.contextmanager
-def locked(path: Path, *, name: str, stopped=None):
-    """Hold an exclusive lock on ``path``; waits poll so a stopped fetch is not held here."""
+class Held:
+    """One object's exclusive lock, held until :meth:`release` (idempotent).
+
+    For a fetch that takes the locks of several objects before its pool
+    starts and lets each go as that object lands in the store, so a second
+    fetch of the same objects waits on the lock holding no connection slot
+    and links each object the moment it is stored.
+    """
+
+    def __init__(self, handle):
+        self._handle = handle
+        self._guard = threading.Lock()
+
+    def release(self) -> None:
+        with self._guard:
+            handle, self._handle = self._handle, None
+        if handle is not None:
+            _unlock(handle)
+            handle.close()
+
+    @property
+    def held(self) -> bool:
+        return self._handle is not None
+
+
+def hold(path: Path, *, name: str, stopped=None) -> Held:
+    """Take the exclusive lock on ``path`` (polling, so a stopped fetch is not held here)."""
 
     path.parent.mkdir(parents=True, exist_ok=True)
     handle = open(path, "a+b")
@@ -140,12 +175,23 @@ def locked(path: Path, *, name: str, stopped=None):
                 _say(f"{name}: another fetch on this box is downloading it; using its copy when it lands")
                 said = True
             time.sleep(0.05)
-        if said:
-            _say(f"{name}: waited {time.monotonic() - began:.0f} s for the box's copy")
+    except BaseException:
+        handle.close()
+        raise
+    if said:
+        _say(f"{name}: waited {time.monotonic() - began:.0f} s for the box's copy")
+    return Held(handle)
+
+
+@contextlib.contextmanager
+def locked(path: Path, *, name: str, stopped=None):
+    """Hold an exclusive lock on ``path``; waits poll so a stopped fetch is not held here."""
+
+    held = hold(path, name=name, stopped=stopped)
+    try:
         yield
     finally:
-        _unlock(handle)
-        handle.close()
+        held.release()
 
 
 def _try_lock(handle) -> bool:
@@ -270,6 +316,88 @@ def through(slot: Path, dest: Path, download, *, name: str, publish=None, stoppe
         return {**entry, "reused": False, "adopted": False, "downloaded": True, "box_store": str(slot)}
 
 
+def lock_path(slot: Path) -> Path:
+    """The file whose lock (:func:`hold`) guards ``slot``'s object."""
+
+    return _lock_path(slot)
+
+
+def companion(slot: Path, suffix: str) -> Path:
+    """Where a small file kept beside ``slot``'s object lives (an HRRR ``.idx``)."""
+
+    return slot.with_name(slot.name + suffix)
+
+
+def adopt(slot: Path, dest: Path, *, companions: dict | None = None) -> dict | None:
+    """Place the stored object at ``dest``, and each stored companion at its path; its entry, or None.
+
+    The caller holds the object's lock.  ``None`` when no whole, unchanged
+    object is stored.  The returned entry carries ``box_store`` and
+    ``placed`` (``linked`` or ``copied``).
+    """
+
+    found = stored_entry(slot)
+    if found is None:
+        return None
+    how = _place(slot, dest)
+    for suffix, path in (companions or {}).items():
+        stored = companion(slot, suffix)
+        if stored.is_file():
+            _place(stored, Path(path))
+    with contextlib.suppress(OSError):
+        os.utime(_receipt_path(slot))  # in use: kept from pruning
+    return {**found, "box_store": str(slot), "placed": how}
+
+
+def store(slot: Path, src: Path, entry: dict, *, companions: dict | None = None) -> None:
+    """Keep the finished, verified file ``src`` as ``slot``'s object, with ``entry`` as its receipt.
+
+    The caller holds the object's lock.  The old receipt goes first, then the
+    companions, then the object (a hard link, a copy across file systems,
+    each published by rename), then the new receipt by rename: a reader never
+    finds a receipt beside bytes it does not describe.  ``companions`` maps a
+    suffix to a small file kept beside the object; a companion is not part of
+    the receipt's identity, and one that is absent is simply not kept.
+    """
+
+    slot.parent.mkdir(parents=True, exist_ok=True)
+    receipt = _receipt_path(slot)
+    receipt.unlink(missing_ok=True)
+    for suffix, path in (companions or {}).items():
+        if Path(path).is_file():
+            _publish_file(Path(path), companion(slot, suffix))
+    _publish_file(Path(src), slot)
+    tmp = receipt.with_name(receipt.name + ".part")
+    tmp.write_text(json.dumps({
+        "schema": SCHEMA, "identity": _identity(slot),
+        "entry": {key: value for key, value in entry.items() if key not in _FOLDER_FIELDS},
+    }, indent=1, sort_keys=True, default=str) + "\n", encoding="utf-8")
+    os.replace(tmp, receipt)
+
+
+def forget(slot: Path) -> None:
+    """Stop serving ``slot``'s object (its receipt goes); the caller holds its lock.
+
+    For a stored object whose placed copy failed the fetch's own bars: the
+    next fetch downloads it again and stores the new bytes.
+    """
+
+    _receipt_path(slot).unlink(missing_ok=True)
+
+
+def _publish_file(src: Path, dest: Path) -> None:
+    with contextlib.suppress(OSError):
+        if dest.exists() and os.path.samefile(src, dest):
+            return
+    part = dest.with_name(dest.name + ".part")
+    part.unlink(missing_ok=True)
+    try:
+        os.link(src, part)
+    except OSError:
+        shutil.copyfile(src, part)
+    os.replace(part, dest)
+
+
 def keep_hours() -> float:
     raw = os.environ.get(KEEP_ENV)
     if raw is None:
@@ -325,6 +453,11 @@ def prune(root: Path, *, now: float | None = None, hours: float | None = None) -
                 try:
                     slot.unlink(missing_ok=True)
                     receipt.unlink(missing_ok=True)
+                    # Its companions (an HRRR .idx) go with it; the lock file stays (below).
+                    for other in files:
+                        if (other.startswith(slot.name + ".") and other != name
+                                and not other.endswith(".lock")):
+                            Path(directory, other).unlink(missing_ok=True)
                     removed += 1
                 finally:
                     _unlock(handle)
@@ -335,5 +468,6 @@ def prune(root: Path, *, now: float | None = None, hours: float | None = None) -
     return removed
 
 
-__all__ = ["DEFAULT_KEEP_HOURS", "KEEP_ENV", "SCHEMA", "STORE_ENV", "STORE_NAME", "keep_hours", "locked",
-           "object_slot", "prune", "store_root", "stored_entry", "through"]
+__all__ = ["DEFAULT_KEEP_HOURS", "KEEP_ENV", "SCHEMA", "STORE_ENV", "STORE_NAME", "Held", "adopt", "companion",
+           "forget", "hold", "keep_hours", "lock_path", "locked", "object_slot", "prune", "store",
+           "store_root", "stored_entry", "through"]

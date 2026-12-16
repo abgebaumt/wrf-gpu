@@ -459,3 +459,39 @@ def test_a_base_pack_image_is_reused_under_the_local_include_roots(tmp_path, mon
     assert all(options == ["-I" + site + "/cupy/_core/include"] for options in asked)
     assert result["reused"] == 1 and result["compiled"] == 1
     assert sorted((row["arch"], row["cubin_sha256"]) for row in written) == [("sm_120", "new"), ("sm_89", "sm_89")]
+
+
+def test_a_recompiled_request_replaces_its_base_row_whatever_its_metadata_key_order(tmp_path, monkeypatch):
+    """3.0.16: the regional adjoint's column units kept their source while their headers changed, so the builder compiled
+    them again beside the base pack's rows.  The base rows' metadata came back from JSON with sorted keys and the fresh
+    rows' did not, the stale row stayed in front, and the loader refused it on its header tree at every first run."""
+    from gpuwm import kernel_aot_build as build_module
+    recipe_row = {"module_key": "cupy.cache.x", "source": "src", "options": ["-O3"],
+                  "compile_request": {"extra_source": "sha256:h", "backend": "nvrtc"}}
+    written = []
+
+    class Base:
+        reason = None
+
+        def __init__(self, *args, **kwargs):
+            self.rows = [dict(recipe_row, arch="sm_120", cubin_sha256="stale",
+                              compile_request={"backend": "nvrtc", "extra_source": "sha256:h"})]
+
+        def select(self, *args, **kwargs):
+            return None, "header_tree_mismatch"
+
+        def image(self, row):
+            return b"ELF"
+
+    monkeypatch.setattr(build_module, "Pack", Base)
+    monkeypatch.setattr(build_module, "compiler_identity", lambda: {"test": 1})
+    monkeypatch.setattr(build_module, "read", lambda catalog, identity: [{"entry": 1}])
+    monkeypatch.setattr(build_module, "recipe", lambda entry: dict(recipe_row))
+    monkeypatch.setattr(build_module, "_compile_job", lambda job: dict(job[0], arch=job[1], cubin_sha256="new"))
+    monkeypatch.setattr(build_module, "write", lambda output, identity, rows: written.extend(rows))
+    import concurrent.futures
+    monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor",
+                        lambda count, mp_context=None: concurrent.futures.ThreadPoolExecutor(count))
+    build_module.build(tmp_path / "out.json.xz", [tmp_path / "catalog.json"], architectures=("sm_120",), workers=1,
+                       base_pack=tmp_path / "base.json.xz")
+    assert [row["cubin_sha256"] for row in written] == ["new"]

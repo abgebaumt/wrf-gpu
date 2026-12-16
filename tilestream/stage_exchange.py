@@ -191,6 +191,8 @@ class StageExchange:
                 with cp.cuda.Device(dev):
                     row.append(cp.cuda.Event(disable_timing=True))
             self.round_done.append(row)
+        # Built inside rank 0's step, with every rank at the barrier.
+        multigpu.settle_new_buffers(run.devices)
         self.names = names
         self.seam_bytes = sum(ch.nbytes for ch in channels) + (
             0 if self.remote is None else

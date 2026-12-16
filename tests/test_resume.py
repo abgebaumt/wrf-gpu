@@ -942,7 +942,7 @@ def test_the_refusal_names_why_a_child_cannot_be_continued(tmp_path):
                  explain=True)
     assert "parent history archive" in why
     assert "lateral boundaries" in why
-    assert "no flag that continues a child" in why
+    assert "`gpuwm downscale --restart` that continues a child" in why
 
 
 # --- the two doors, through the front door -----------------------------

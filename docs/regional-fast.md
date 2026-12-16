@@ -14,14 +14,17 @@ them.
 to `0`. Each applies only where its scheme runs (classic Thompson for the powers, legacy RRTMG for the radiation).
 
 They apply in ArWen's own doors: every `gpuwm` command (and `python -m gpuwm`), the two prepared forecast runners
-(`gpuwm-prepared-forecast`, `gpuwm-prepared-tree-forecast`), and the library entry points `run_prepared_forecast`
-and `run_prepared_tree`. Entering one sets `GPUWM_FAST_DEFAULTS=1` in the process, so the processes a run starts
-inherit it; a value already set is kept. A program that imports the engine's physics directly (gpuwm-hex, for one)
-runs 3.0.12's arithmetic unless it sets a switch by name or `GPUWM_FAST_DEFAULTS=1`.
+(`gpuwm-prepared-forecast`, `gpuwm-prepared-tree-forecast`), and the library entry points `run_prepared_forecast`,
+`run_prepared_tree` and the regional adjoint's `gpuwm.ad.regional.attach()` (the PyTorch front calls it), which takes
+the defect fixes and keeps the ordinary kernels of the five parts. Entering one sets `GPUWM_FAST_DEFAULTS=1` in the
+process, so the processes a run starts inherit it; a value already set is kept. A program that imports the engine's
+physics directly (gpuwm-hex, for one) runs 3.0.12's arithmetic unless it sets a switch by name or
+`GPUWM_FAST_DEFAULTS=1`.
 
 - Turn one off by name: `GPUWM_DYCORE_FAST_ADVECTION=0 gpuwm go case.toml`.
-- Restore the whole 3.0.12 default path: `GPUWM_FAST_DEFAULTS=0 gpuwm go case.toml`. Every history variable of that
-  run is word-identical to 3.0.12's default run (the files differ in the `GPUWM_VERSION` attribute).
+- Restore the whole 3.0.12 default arithmetic: `GPUWM_FAST_DEFAULTS=0 gpuwm go case.toml`. On 3.0.13 every history
+  variable of that run is word-identical to 3.0.12's default run (the files differ in the `GPUWM_VERSION` attribute).
+  Defect fixes made since stay on.
 - Strict numerics, `GPUWM_WRF_EXACT=1` and the regional adjoint keep the ordinary kernels without a word; their
   history variables are word-identical to 3.0.12's. (Set by name, a switch is still refused there.)
 - Under strict numerics, `GPUWM_WRF_EXACT=1` and `GPUWM_FAST_DEFAULTS=0` the positive-definite limiter is the
@@ -59,6 +62,20 @@ Turn one on with its environment variable before `gpuwm run`, `gpuwm sim` or `gp
 GPUWM_FWD_SPEED=1 gpuwm run case.toml
 GPUWM_THOMPSON_F32=1 GPUWM_REGIONAL_LES_FAST_LIBM=1 gpuwm run les.toml
 ```
+
+## Land-surface fixes on by default (3.0.16)
+
+Two defects of WRF's own surface code are fixed in fast numerics at the same doors as the defaults above. Strict
+numerics, `GPUWM_WRF_EXACT=1` and the regional adjoint keep WRF's arithmetic word for word. Setting the name to `0`
+keeps it in a fast run, and the run records that.
+
+- `GPUWM_MYNN_ZOLRI_SOLVE`: the HRRR surface layer (`mynn_sfclay_variant = "gsl_wrf39"`) searches for z/L in five
+  passes and, where that is not enough, takes 8 x Ri (5 x Ri unstable), several times the root. The root is solved
+  for there instead. On a 292 x 230 3 km winter forecast that was 89 of 276,666 stable land columns, where the heat
+  flux ran at about half its value. Every other column keeps its words.
+- `GPUWM_RUC_CANOPY_DRIP`: the water a full canopy sheds over snow. RUC drops it where rain falls on a pack with no
+  fresh snow, and adds it as a depth to a rate where rain and snow fall together on partial cover. With a full canopy
+  (LAI 4, 90% vegetation) that lost 19.5% of the rain, or added 185% of the precipitation, of a 20 s step.
 
 ## Every switch at once: `GPUWM_FWD_SPEED_ALL=1` (3.0.13)
 
@@ -284,3 +301,26 @@ The storm-scale long-step switches (`GPUWM_IEVA_LONG_STEP`, `GPUWM_MULTIRATE_PHY
 [docs/storm-scale-fast.md](storm-scale-fast.md). They are off by default, are **not** turned on by
 `GPUWM_FWD_SPEED_ALL`, and are refused by name under strict numerics, `GPUWM_WRF_EXACT=1`, regional
 adjoint recording, nested trees, and `[devices]` / `[tiles]` runs.
+
+## MYNN boundary layer: two experimental forms
+
+Both are off by default, and a run without them is unchanged. Neither is a port of a WRF or NOAA build, and no forecast
+skill has been measured with either.
+
+- `GPUWM_MYNN_RADIATION_CLOUD=preserve` changes what radiation sees under MYNN subgrid cloud (`icloud_bl = 1`). WRF and
+  the GSD fork set radiation's cloud fraction to MYNN's in every layer after the first step, so resolved cloud in a
+  layer MYNN gives no fraction is radiated as clear sky. `preserve` keeps the larger of the two fractions and of each
+  phase's water in every layer, on legacy RRTMG, RTE+RRTMGP and every other coupling that takes MYNN cloud. `wrf` is the
+  default. On a 3 km December stratus forecast over the Ohio Valley it lowered surface sunlight by 31 W/m2 and 2 m
+  temperature by 0.3 K at 4 h. Little of that is cloud the reference merge drops, which there is 7 to 9% of a thin ice
+  path and no liquid: it is MYNN's subgrid water counted where it exceeds the resolved water, which WRF leaves out.
+- `GPUWM_MYNN_W30=1` replaces the transport and the plumes of `bl_mynn_version` `wrf_461` and `gsd_41`. The columns
+  are solved in dry mixing ratios over dry-air mass with an implicit upwind mass flux; water is projected onto
+  nonnegative vapour, liquid and ice of the same total instead of repaired; heat is an enthalpy flux. A TKE sink is
+  taken implicitly, and TKE keeps the limits of the scheme it replaces: 0.001 to 150 m2 s-2 on `wrf_461`, a floor of
+  0.0001 on `gsd_41`. The run's report counts the cells they hold (`mynn_w30_tke_limits`). Plumes are integrated in
+  kinetic energy, a stalled plume stops alone, the surface heat-flux limiter is gone, and plume condensate is an
+  equilibrium liquid and ice mix at any height, its ice transported as ice. A column that cannot go on (a value that
+  is not finite, a layer with less water than its sinks take) stops the run and the message names the cause. It needs
+  fast numerics; strict numerics, `GPUWM_WRF_EXACT=1`, an attached adjoint, `bl_mynn_cloud_tendency_form = "gsd_41"`
+  and the generated `wrf_471` and `wrf_480` MYNN refuse it by name.

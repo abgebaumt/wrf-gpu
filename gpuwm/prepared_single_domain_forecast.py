@@ -1323,10 +1323,9 @@ def runner_capabilities() -> dict[str, object]:
             "physics_profile_ids_semantics": source_profile_ids_semantics,
             "limitations": [
                 "initialises from RAP's 32 km awip32 pressure-level "
-                "product; the 13 km CONUS products are not reachable as "
-                "tables (awp130pgrb has no soil state, and the native "
-                "wrfprs grid is rotated lat-lon GDT 32769, outside the "
-                "declared grid families)",
+                "product; RAP at 13 km is the rap13 (its own rotated grid, "
+                "pressure levels), rap-native-na (the same grid, hybrid "
+                "levels) and rap-native (CONUS, hybrid levels) sources",
                 "not yet accepted by unchanged stock WRF",
             ],
         },
@@ -1604,6 +1603,8 @@ def runner_capabilities() -> dict[str, object]:
                 "icon-d2": "uniform-positive-whole-hour",
                 "rap": "uniform-positive-whole-hour",
                 "rap-native": "uniform-positive-whole-hour",
+                "rap13": "uniform-positive-whole-hour",
+                "rap-native-na": "uniform-positive-whole-hour",
                 "rrfs": "uniform-positive-whole-hour",
             },
             "forcing_must_cover_run": True,
@@ -1833,6 +1834,36 @@ def _history_output_schedule(
         raise ValueError("history cadence produces duplicate WRF filenames")
     return tuple(record for record in records
                  if after_seconds is None or record[0] > after_seconds)
+
+
+def _root_output_schedule(exp, cadence_seconds, *, clock, restored_seconds,
+                          begin_seconds, end_seconds):
+    """The root's hash-bound history schedule, in model time.
+
+    A digital-filter launch (dfi_opt = 1) starts the forecast from the
+    filtered state at the window's midpoint, and WRF's history alarms follow
+    it: :meth:`gpuwm.core.clock.DomainClock.history_due` counts from
+    ``dfi_start_ticks``, which a resume restores from its checkpoint.  The
+    schedule is laid from that instant.  Breakage this closes: a DFL run's
+    36 five-minute frames (06:03:45 onward) were held to the unshifted 37
+    and the finished run was failed ("history handoff published 36 frames,
+    expected 37").  Without the filter the shift is 0 and the schedule is
+    the one every run had.
+    """
+
+    shift = float(getattr(clock, "dfi_start_ticks", 0) or 0) / float(clock.tick_den)
+    schedule = _history_output_schedule(
+        start_time=exp.start_time + timedelta(seconds=shift),
+        run_seconds=float(exp.run_seconds) - shift,
+        cadence_seconds=cadence_seconds,
+        after_seconds=(None if restored_seconds is None
+                       else restored_seconds - shift),
+        begin_seconds=begin_seconds, end_seconds=end_seconds,
+        interval2_seconds=exp.root.run.history_interval2_s,
+        change_seconds=exp.root.run.history_interval_change_s)
+    if not shift:
+        return schedule
+    return tuple((offset + shift, valid, name) for offset, valid, name in schedule)
 
 
 def _root_history_window(exp) -> tuple[float, float | None]:
@@ -6478,6 +6509,56 @@ def _validate_cache_metadata(
         prepared_root=prepared_root)
 
 
+def refuse_ring_without_numbers(cfg, reader, *, source: str,
+                                prepared_root: Path | None) -> None:
+    """Refuse to START on a preparation whose ring should hold numbers and does not.
+
+    Until 3.0.16 the lateral boundary of TEMPO and of Thompson graupel-hail
+    (gpuwm.boundary_fields HANDOVER_SEEDED_NUMBERS) brought the source's
+    cloud, rain and ice in without their numbers, and the scheme sized them
+    at its limits for the whole forecast; the same preparation's start lacks
+    them too.  Only a start is refused here: a resume is judged against its
+    checkpoint's own identity.
+    """
+    from gpuwm.boundary_fields import (HANDOVER_SEEDED_NUMBERS,
+                                       cold_start_number_pairs)
+    if int(getattr(cfg, "mp_physics", 0) or 0) not in HANDOVER_SEEDED_NUMBERS:
+        return
+    header = getattr(reader, "header", None)
+    metadata = header.get("metadata") if isinstance(header, Mapping) else None
+    lbc = metadata.get("lbc") if isinstance(metadata, Mapping) else None
+    intervals = lbc.get("intervals") if isinstance(lbc, Mapping) else None
+    for interval in intervals if isinstance(intervals, (list, tuple)) else ():
+        fields = interval.get("fields") if isinstance(interval, Mapping) else None
+        held = set(fields) if isinstance(fields, (list, tuple)) else set()
+        lacking = [f"{number} (of {mass})" for mass, number
+                   in cold_start_number_pairs(cfg)
+                   if mass in held and number not in held]
+        if lacking:
+            raise ValueError(
+                ("this prepared cache" if prepared_root is None
+                 else f"the prepared cache under {prepared_root}")
+                + " was made before 3.0.16: its lateral boundary brings "
+                "cloud, rain and ice in with no number concentration "
+                f"({', '.join(lacking)}), and the scheme (mp_physics = "
+                f"{int(cfg.mp_physics)}) sizes such a mass at its limits.  "
+                f"Re-prepare it: {_reprepare_action(source, prepared_root)}")
+
+
+def refuse_start_without_ring_numbers(inputs) -> None:
+    """:func:`refuse_ring_without_numbers` on one forecast's bound inputs: a
+    single domain's, a tree's (its root), or one ensemble member's."""
+    from gpuwm.boundary_fields import HANDOVER_SEEDED_NUMBERS
+    root = getattr(getattr(inputs, "experiment", None), "root", None)
+    cfg = getattr(root, "run", None)
+    if int(getattr(cfg, "mp_physics", 0) or 0) not in HANDOVER_SEEDED_NUMBERS:
+        return
+    domains = getattr(inputs, "domains", None)
+    refuse_ring_without_numbers(
+        cfg, getattr(domains[0] if domains else inputs, "cache_reader", None),
+        source=inputs.source, prepared_root=inputs.prepared_root)
+
+
 def _boundary_publication(source: str, mapped_paths) -> tuple[str, ...]:
     """The hydrometeor masses a prepared root's source publishes on every frame.
 
@@ -9890,6 +9971,57 @@ from gpuwm.hydro.runtime import forecast_scope as _hydro_forecast_scope
 from gpuwm.ingest.lake_state import skips_analysis_on_resume as _skips_lake_analysis_on_resume
 
 
+def _dfi_resident_experiment(exp, *, stream_init: str = "auto"):
+    """The experiment a digital-filter start runs: the whole domain resident.
+
+    Breakage this closes: ``gpuwm go`` on one domain with ``dfi_opt`` set
+    ran no filter and said nothing (rrfs-ens-hi m001 2026-12-08T06, 3 km
+    132 x 106: no DFI phase in progress.jsonl, history f00-f03 the same
+    bytes as the run without ``dfi_opt``).  This runner had no DFI call;
+    the tree and case-data routes call
+    :func:`gpuwm.core.dfi_initialization.initialize_tree`, and so does this
+    one now.
+
+    The signed passes keep the complete state on one card, so, as on the
+    tree route, ``[tiles]`` is set aside for the run (and said, when a
+    table asked for it).  The two roads that cannot hold the domain on one
+    card are refused by name before anything is restored: ``[devices]``
+    and ``--stream-init store``.  ``exp`` is returned unchanged when no
+    ``[tiles]`` table is configured.
+    """
+
+    selector = int(exp.root.run.dfi_opt)
+    if getattr(getattr(exp, "devices", None), "enabled", False):
+        raise ValueError(
+            f"dfi_opt = {selector} (digital-filter initialization) needs the "
+            "whole domain resident on one card for its startup passes, and "
+            "[devices] splits it across cards.  The filter runs on one card: "
+            "drop [devices] for this run, or set dfi_opt = 0.")
+    if stream_init == "store":
+        raise ValueError(
+            "--stream-init store builds the domain straight into a pinned "
+            f"host store, and dfi_opt = {selector} (digital-filter "
+            "initialization) needs the whole domain resident on the card for "
+            "its startup passes.  Drop --stream-init store (the filter runs "
+            "on the resident road), or set dfi_opt = 0.")
+    tiles = getattr(exp, "tiles", None) or streaming.OFF
+    configured = [label for label, options in
+                  [("[tiles]", tiles)] + [(f"d{int(dc.grid_id):02d} tiles", dc.tiles)
+                                          for dc in exp.domains
+                                          if getattr(dc, "tiles", None) is not None]
+                  if getattr(options, "enabled", False)]
+    if configured:
+        print(f"prepared forecast: dfi_opt = {selector} runs its digital "
+              "filter on the whole domain resident on the card, so "
+              f"{', '.join(configured)} is set aside for this run (as on the "
+              "domain-tree route)", flush=True)
+    if not configured and all(getattr(dc, "tiles", None) is None
+                              for dc in exp.domains) and not tiles.enabled:
+        return exp
+    return replace(exp, tiles=streaming.OFF,
+                   domains=tuple(replace(dc, tiles=None) for dc in exp.domains))
+
+
 @_hydro_forecast_scope
 @_skips_lake_analysis_on_resume
 @streaming.tile_pool_scope()
@@ -9951,6 +10083,10 @@ def run_prepared_forecast(
     # (gpuwm.core.regional_speed.arwen_door_scope).
     from gpuwm.core import regional_speed as _regional_speed
     _regional_speed.arwen_door_scope()
+    # ARWEN_PLUS=1 (experimental, gpuwm.core.arwen_plus): what it does not run is refused before the restore.
+    from gpuwm.core import arwen_plus as _arwen_plus
+    _arwen_plus.activate()
+    _arwen_plus.validate_experiment(inputs.experiment)
     if restart is not None:
         # A resume continues its checkpoint's TEMPO generation.
         from dataclasses import replace as _replace_inputs
@@ -9970,6 +10106,17 @@ def run_prepared_forecast(
             **({"prestaged_boundaries": prestaged_boundaries}
                if prestaged_boundaries is not None else {}))
 
+    if restart is None:
+        refuse_start_without_ring_numbers(inputs)
+    # DIGITAL-FILTER INITIALIZATION (dfi_opt), on this route as on the tree
+    # and case-data routes: a fresh start only (a resume continues its
+    # checkpoint's filtered trajectory), on the resident road.
+    dfi_startup = bool(inputs.experiment.root.run.dfi_opt) and restart is None
+    if dfi_startup:
+        resident = _dfi_resident_experiment(inputs.experiment,
+                                            stream_init=stream_init)
+        if resident is not inputs.experiment:
+            inputs = replace(inputs, experiment=resident)
     # The single-domain regional route compiles the configuration's whole
     # recorded kernel set on every core now, the same call the domain-tree
     # runner makes (gpuwm.kernel_plan).  Without it this route never bound a
@@ -10524,6 +10671,10 @@ def run_prepared_forecast(
         1: SimpleNamespace(
             static_fields=inputs.static, geog_selection=None,
             streamed_store=bundle,
+            # The filtered start's wrfinput_initialized_d01 is written from
+            # this route's own prepared cache, static file and geometry
+            # receipt (gpuwm.core.dfi_output.DfiOutput._initialized_prepared).
+            **({"dfi_prepared_bundle": inputs} if dfi_startup else {}),
             initial_result=(
                 restored.initial_result if bundle is None
                 else SimpleNamespace(coord=bundle.coord, base=bundle.base,
@@ -10532,6 +10683,27 @@ def run_prepared_forecast(
 
     from gpuwm.ensemble.runtime_context import bind_current_member_model
     bind_current_member_model(model)
+
+    dfi_receipt = None
+    if dfi_startup:
+        # Before the initial health gate and the history writers, as on the
+        # tree route: the gate reads, and f00 is written from, the filtered
+        # start.  The filter's phase goes into this run's progress.jsonl.
+        from gpuwm.core.dfi_initialization import initialize_tree
+        from gpuwm.progress_log import publish_step_log
+        publish_step_log(model, step_log)
+        started = time.perf_counter()
+        dfi_passes = initialize_tree(model, start_time=exp.start_time,
+                                     output_directory=outdir)
+        timing["dfi_initialization"] = time.perf_counter() - started
+        dfi_receipt = {
+            "dfi_opt": int(cfg.dfi_opt), "dfi_nfilter": int(cfg.dfi_nfilter),
+            "forecast_start_seconds": float(node.clock.ticks / node.clock.tick_den),
+            "passes": [{key: row.get(key) for key in
+                        ("backward", "start", "stop", "dt", "steps")}
+                       for row in dfi_passes],
+            "record": "dfi-initialization.json",
+        }
 
     if bundle is None:
         initial_health = _strict_json(vars(
@@ -10997,7 +11169,7 @@ def run_prepared_forecast(
         hydrometeor_ring_checkpoint, reset_hydrometeor_ring_ledger)
     reset_hydrometeor_ring_ledger(
         None if restart_info is None else
-        restart_info.headers_by_grid_id[int(model.root.cfg.grid_id)].get("hydrometeor_ring"))
+        restart_info.headers_by_grid_id.get(int(model.root.cfg.grid_id), {}).get("hydrometeor_ring"))
     from gpuwm.core import misc_diag_print as native_print
     print_rows, print_token = native_print.begin() if getattr(cfg, "diag_print", 0) else ([], None)
     try:
@@ -11114,12 +11286,10 @@ def run_prepared_forecast(
     cadence_receipt = _validate_hash_bound_history_cadence(
         exp, cadence_seconds)
     begin_s, end_s = _root_history_window(exp)
-    output_schedule = _history_output_schedule(
-        start_time=exp.start_time, run_seconds=exp.run_seconds,
-        cadence_seconds=cadence_seconds, after_seconds=restored_seconds,
-        begin_seconds=begin_s, end_seconds=end_s,
-        interval2_seconds=exp.root.run.history_interval2_s,
-        change_seconds=exp.root.run.history_interval_change_s)
+    output_schedule = _root_output_schedule(
+        exp, cadence_seconds, clock=node.clock,
+        restored_seconds=restored_seconds, begin_seconds=begin_s,
+        end_seconds=end_s)
     expected_frames = len(output_schedule)
     from gpuwm.ensemble.runtime_context import current_capture
     capture = current_capture()
@@ -11601,6 +11771,10 @@ def run_prepared_forecast(
     if radar_heating_hook is not None:
         report["radar_heating"] = radar_heating_hook.receipt()
         radar_heating_hook.require_applied()
+    # Present only on a digital-filter start, so a run without dfi_opt
+    # writes the report it wrote before.
+    if dfi_receipt is not None:
+        report["dfi_initialization"] = dfi_receipt
     if nudging_hook is not None:
         report['nudging'] = nudging_hook.receipt()
     if getattr(getattr(exp, "devices", None), "enabled", False):
@@ -11953,6 +12127,8 @@ def build_parser() -> argparse.ArgumentParser:
         help=("history cadence; must equal the hash-bound experiment's d01 "
               "history_interval_s, and defaults to it when omitted"))
     parser.add_argument("--io-mode", choices=("history",), required=True)
+    from gpuwm.core import arwen_plus
+    arwen_plus.add_argument(parser)
     parser.add_argument("--outdir", type=Path, required=True)
     parser.add_argument("--devices-table", default=None, metavar="JSON",
                         help=argparse.SUPPRESS)
@@ -12485,6 +12661,9 @@ def main(argv=None, *, observer=None, prestaged_boundaries=None,
     from gpuwm.core import regional_speed
     try:
         if argv[:1] != ["--materialize-authorities"]:
+            from gpuwm.core import arwen_plus
+            if arwen_plus.OPTION in argv:
+                os.environ[arwen_plus.ENV] = "1"
             regional_speed.door()
     except ValueError as error:
         print(f"prepared_single_domain_forecast: {error}", file=sys.stderr)
@@ -12698,6 +12877,22 @@ def main(argv=None, *, observer=None, prestaged_boundaries=None,
                {"runtime_run_overrides": runtime_run_overrides}),
             **({} if simulated_radar is None else {"simulated_radar": simulated_radar}),
             **({} if radar_heating is None else {"radar_heating": radar_heating}))
+        if getattr(inputs, "stream_head", None) is not None:
+            # A head whose clock a later boundary interval could move: the
+            # forecast starts on the seal's clock instead of stepping on the
+            # head's and starting again (the tree runner's
+            # head_clock_could_move; StreamedClockGuard ends such an attempt).
+            from gpuwm.prepared_domain_tree_forecast import head_clock_could_move
+
+            moving = head_clock_could_move(
+                getattr(inputs, "clock_basis", None),
+                dict(inputs.physics_receipt).get("terrain_clock"))
+            if moving is not None:
+                print(f"prepared forecast: the forecast starts after the "
+                      f"preparation seals: {moving}", file=sys.stderr,
+                      flush=True)
+                inputs = _sealed_binding(inputs, outdir=outdir,
+                                         observer=observer)
         preflight_seconds = time.perf_counter() - preflight_started
         preflight_complete = True
         verification = dict(inputs.physics_receipt).get("verification")

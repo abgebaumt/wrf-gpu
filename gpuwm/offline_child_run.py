@@ -137,6 +137,11 @@ _CAPABILITIES = {
     # could not ask to stream -- the RunConfig schema refused the table
     # outright as unknown.
     "tiles": "honored",
+    # A stopped child continues from its own newest checkpoint into the
+    # same output folder (--restart; gpuwm.offline_child_resume): the
+    # engine's restore into the re-prepared child, frames before the
+    # checkpoint kept.
+    "restart": "own-checkpoint-continuation",
 }
 
 
@@ -1247,9 +1252,9 @@ def child_checkpoint_retention(requested: int | None = None) -> int | None:
     and ``gpuwm go`` export for what they start), and otherwise the one set
     every forecast route keeps (:data:`gpuwm.resume.DEFAULT_KEEP_CHECKPOINTS`).
 
-    One set is all a child needs: a child is never resumed (it is re-run,
-    :func:`gpuwm.resume.offline_child_resume_refusal`), and a downscale
-    from this child binds its physics from the newest set.  Keeping every
+    One set is all a child needs: a stopped child continues from its newest
+    (:mod:`gpuwm.offline_child_resume`), and a downscale from this child
+    binds its physics from the same one.  Keeping every
     hourly set was the breakage: an 11 hour 250 m child kept 11 sets of
     2.59 GB, 28.5 GB beside 14 GB of history, with nothing warning first.
     """
@@ -3235,10 +3240,21 @@ def _run(args: argparse.Namespace,
     # ``outdir_reserved`` means the caller already applied the same
     # never-adopt reservation in this process (``gpuwm downscale`` does,
     # so the config it derives can live inside the run it describes).
-    # Absent, this is the reservation.
-    outdir = (Path(args.outdir).resolve()
-              if getattr(args, "outdir_reserved", False)
-              else _create_output_root(args.outdir))
+    # Absent, this is the reservation.  A RESTART is the one exception to
+    # never-adopt: it continues the stopped child already in the folder
+    # (gpuwm.offline_child_resume), so it claims that folder's owner file
+    # instead of creating a new one, and refuses a folder that holds no
+    # stopped child.
+    restart_spec = getattr(args, "restart", None)
+    if getattr(args, "outdir_reserved", False):
+        outdir = Path(args.outdir).resolve()
+    elif restart_spec is not None:
+        from gpuwm.offline_child_resume import claim_stopped_child
+
+        claim_stopped_child(args.outdir, flag="--outdir")
+        outdir = Path(args.outdir).resolve()
+    else:
+        outdir = _create_output_root(args.outdir)
     # The config the run is actually built on, resolved through the one
     # function `gpuwm downscale`'s plan review calls, so a --child-levels
     # ladder reaches this door with the same answer the review printed.
@@ -3365,9 +3381,10 @@ def _run(args: argparse.Namespace,
     interval = contract.interval_seconds if strip is None else float(strip.interval)
     if interval > args.max_boundary_interval_seconds:
         raise OfflineChildContractError("parent cadence exceeds the declared forcing limit")
+    from gpuwm.offline_edge import child_transport
     cfg, edge, edge_summary = plan_boundary_source(
-        strip, cfg, contract.interval_seconds, getattr(args, "child_transport", "linear"),
-        announce=True)
+        strip, cfg, contract.interval_seconds, child_transport(args, args.child_config),
+        source_mp=contract.source_mp_physics, announce=True)
     if strip is not None and not strip.header.get("live"):
         parent_file_receipts.append(_file_receipt(strip.path))
     parent_dx, parent_dy, projection_attrs = _parent_grid_metadata(
@@ -3403,6 +3420,37 @@ def _run(args: argparse.Namespace,
     # checkpoint_due is the cadence.
     cadence = child_cadence(
         cfg, health_interval_seconds=float(args.health_interval_seconds))
+    # THE CHECKPOINT A RESTART CONTINUES FROM, located and held to this
+    # child before the parent archive is interpolated: its configuration
+    # echo against the config that will run, its clock against this
+    # child's steps, and the frames it keeps against the folder.  The
+    # fingerprints that need the prepared child are checked by the
+    # restore below, before anything is overwritten.
+    child_restart = None
+    restart_frames: list[Path] = []
+    if restart_spec is not None:
+        from gpuwm.offline_child_resume import (
+            admit_child_checkpoint, kept_frames, locate_child_checkpoint)
+
+        if devices.enabled:
+            raise OfflineChildContractError(
+                "--restart continues a child on one card; a child split "
+                "across cards ([devices] count > 1) has not been continued "
+                "from a checkpoint and checked against its unbroken run, so "
+                "it is run again from its start")
+        restart_path, restart_skipped = locate_child_checkpoint(
+            outdir, restart_spec, grid_id=int(cfg.grid_id))
+        child_restart = admit_child_checkpoint(
+            restart_path, cfg, steps=cadence.steps, exact_step=exact_step,
+            requested=str(restart_spec), skipped=restart_skipped)
+        restart_frames = kept_frames(
+            outdir, start=contract.start_time, grid_id=int(cfg.grid_id),
+            output_steps=cadence.output_steps, dt=float(cfg.dt),
+            step=child_restart.step)
+        for reason in restart_skipped:
+            warn(f"--restart latest passed over a newer checkpoint: {reason}",
+                 why="A checkpoint that does not read whole is never "
+                     "continued from; the newest one that does is taken.")
     # Check the same source as plan review before interpolating the archive.
     mosaic_refusal = child_mosaic_refusal(
         cfg, own_geography=bool(static_policy.own),
@@ -3568,34 +3616,43 @@ def _run(args: argparse.Namespace,
             estimate=pricing.estimate,
             what="this downscaled child, held resident on the card")
 
+    def publish_start() -> None:
+        progress.start(
+            outdir=outdir, child_config=Path(args.child_config),
+            ratio=int(placement.parent_grid_ratio),
+            start_time=contract.start_time,
+            parent={
+                # Absolute, because a run browser finds the parent run by
+                # the folder names in this path; a relative one typed at
+                # the command line names no run folder at all.  The
+                # checkpoint the same way, so the record names one file
+                # wherever read.
+                "run_dir": os.path.abspath(
+                    Path(contract.frames[0].path).parent),
+                "restart": (None if args.parent_restart is None
+                            else os.path.abspath(args.parent_restart)),
+                "frames": len(contract.frames),
+                "cadence_seconds": float(contract.interval_seconds),
+            },
+            name=child_run_name(
+                Path(contract.frames[0].path), grid_id=int(cfg.grid_id),
+                ratio=int(placement.parent_grid_ratio), dx=float(cfg.dx)))
+        # Armed beside the manifest, so the analysis frame -- written
+        # before a single step is integrated -- becomes a picture while the
+        # child is still running, as it does on every other route.
+        progress.arm_render(outdir=outdir, render_products=render_products,
+                            parent_frame=Path(contract.frames[0].path))
+        progress.emit("stage_started", stage="initialize", phase="preprocess")
+
     # PUBLISHED HERE: after every contract that can refuse this child has
     # passed and before the first minute of preprocessing is spent, so a
     # reader watching the directory sees a run it can trust, and sees it
-    # from the beginning of the work rather than the end.
-    progress.start(
-        outdir=outdir, child_config=Path(args.child_config),
-        ratio=int(placement.parent_grid_ratio),
-        start_time=contract.start_time,
-        parent={
-            # Absolute, because a run browser finds the parent run by the
-            # folder names in this path; a relative one typed at the
-            # command line names no run folder at all.  The checkpoint
-            # the same way, so the record names one file wherever read.
-            "run_dir": os.path.abspath(Path(contract.frames[0].path).parent),
-            "restart": (None if args.parent_restart is None
-                        else os.path.abspath(args.parent_restart)),
-            "frames": len(contract.frames),
-            "cadence_seconds": float(contract.interval_seconds),
-        },
-        name=child_run_name(
-            Path(contract.frames[0].path), grid_id=int(cfg.grid_id),
-            ratio=int(placement.parent_grid_ratio), dx=float(cfg.dx)))
-    # Armed beside the manifest, so the analysis frame -- written before
-    # a single step is integrated -- becomes a picture while the child
-    # is still running, as it does on every other route.
-    progress.arm_render(outdir=outdir, render_products=render_products,
-                        parent_frame=Path(contract.frames[0].path))
-    progress.emit("stage_started", stage="initialize", phase="preprocess")
+    # from the beginning of the work rather than the end.  A RESTART
+    # publishes after its checkpoint is restored instead: until then the
+    # folder is the stopped run's, and a refused restart must leave its
+    # manifest and report exactly as the stop left them.
+    if child_restart is None:
+        publish_start()
 
     # WHERE THE INTERPOLATION RUNS, PRICED BEFORE IT ALLOCATES.  The
     # boundary interpolation holds every parent field on the PARENT's
@@ -3677,14 +3734,21 @@ def _run(args: argparse.Namespace,
         elif edge_report["near_zero"]:
             print("WARNING: Child edge serves less than 5% of the parent for "
                   + ", ".join(edge_report["near_zero"]), file=sys.stderr, flush=True)
-    edge_report.update(edge_summary)
+    if edge.policy == "auto":
+        # An archive that already resolves the cores keeps its own linear
+        # clock, and the prepared tables' report says so.
+        edge_report = {**edge_summary, **edge_report}
+        edge_seconds = edge_report["interval_seconds"]
+    else:
+        edge_report.update(edge_summary)
+        edge_seconds = edge.seconds
     boundaries = prepared.boundaries
     attach_streaming_lateral_boundaries(child, boundaries)
     # Davies clock bind (production semantics): boundary consumers take
     # WRF's post-increment dtbc recurrence from a bound integer-tick
     # clock, exactly like the experiment tree's root.
     clock = _child_boundary_clock(
-        cfg, lbc_interval_seconds=edge.seconds if strip is None else strip.interval,
+        cfg, lbc_interval_seconds=edge_seconds if strip is None else strip.interval,
         steps=steps, output_steps=output_steps, exact_step=exact_step)
     bind_lateral_boundary_clock(child, clock)
     gsfc_setup = {}
@@ -3726,6 +3790,39 @@ def _run(args: argparse.Namespace,
         except WarmStartRefusal as error:
             raise OfflineChildContractError(str(error)) from error
         _log("child_warm_start", **_jsonable(warm_receipt))
+    if child_restart is not None:
+        # THE RESTART, restored into the child just prepared -- after its
+        # driver is attached and before the stepper fills any store, so a
+        # streamed child's store is filled from the restored state.  The
+        # engine's own restore (gpuwm.io.restart.restore_restart): the
+        # configuration echo, the setup fingerprint (base state,
+        # coordinates, map factors and every lateral boundary interval
+        # built from the parent files), the physics setup and every array
+        # are checked before anything is overwritten, so a checkpoint of
+        # another child, another parent archive or another physics is
+        # refused here with the reason and the child is untouched.
+        from gpuwm.io.restart import (RestartManifestError,
+                                      RestartMismatchError, restore_restart)
+        from gpuwm.offline_child_resume import seek_child_clock
+
+        try:
+            restore_restart(child_restart.path, child, cfg)
+        except (RestartMismatchError, RestartManifestError) as error:
+            raise OfflineChildContractError(
+                f"--restart {child_restart.path} does not belong to this "
+                f"child: {error}.  The child's boundary tables are part of "
+                "that setup, so a parent file that changed since the child "
+                "stopped is refused here too") from None
+        seek_child_clock(clock, child_restart.step)
+        if (clock.ticks != child_restart.step * clock.spec.step_ticks
+                or float(child.elapsed_seconds) != float(clock.elapsed_seconds)):
+            raise OfflineChildContractError(
+                f"--restart {child_restart.path}: the restored child is at "
+                f"model second {float(child.elapsed_seconds):g} and its "
+                f"boundary clock at {float(clock.elapsed_seconds):g}")
+        _log("child_restart", **child_restart.receipt(),
+             frames_kept=[str(path) for path in restart_frames])
+        publish_start()
     cp.cuda.runtime.deviceSynchronize()
     # ``[tiles]``, wired exactly the way the prepared front doors wire it
     # (gpuwm.prepared_single_domain_forecast: decide ONCE, hand the decision
@@ -3806,7 +3903,9 @@ def _run(args: argparse.Namespace,
          boundary_device_reload_count=lateral_boundary_reload_count(child),
          memory=child_memory_initial)
 
-    output_paths: list[Path] = []
+    # A restart's frames up to its checkpoint are the run's own record:
+    # listed (and receipted in the report) as this run's, never rewritten.
+    output_paths: list[Path] = list(restart_frames)
     child_statics = None
     released_uploads = 0
 
@@ -3895,12 +3994,20 @@ def _run(args: argparse.Namespace,
     from fractions import Fraction
     strip_cfg = replace(cfg, dt=Fraction(clock.spec.step_ticks, clock.tick_den))
     strips = strip_output(outdir, strip_cfg, initial.valid_time,
-                          lambda: (initial.fields["XLAT"], initial.fields["XLONG"]))
+                          lambda: (initial.fields["XLAT"], initial.fields["XLONG"]),
+                          resume_step=None if child_restart is None else child_restart.step)
     if strips is not None:
         # The next child needs evidence for native THM in its cold-start frame.
         projection_attrs = dict(projection_attrs, USE_THETA_M=np.int32(cfg.use_theta_m))
-        strips.capture(0, child, stepper)
-    emit_output()
+        if child_restart is None:
+            strips.capture(0, child, stepper)
+    first_step = 1
+    if child_restart is None:
+        emit_output()
+    else:
+        # On from the step after the checkpoint; its own frame and every
+        # earlier one, and their strip records, are already on disk.
+        first_step = child_restart.step + 1
     if detached:
         # The first frame above was written from the whole state, as on the
         # old road; from here on the state is given back.  The static map
@@ -3955,7 +4062,7 @@ def _run(args: argparse.Namespace,
     trend: list[dict] = []
     trend_depth = nonfinite_trend_checks(
         None if health_steps is None else health_steps * float(cfg.dt))
-    for step_index in range(1, steps + 1):
+    for step_index in range(first_step, steps + 1):
         # The executor's exact per-step recurrence (core/clock.py
         # execute_schedule): dtbc zeroes at every external interval seam
         # including t=0, prepare_step applies WRF's post-increment
@@ -4107,13 +4214,13 @@ def _run(args: argparse.Namespace,
                 getattr(args, "accepted_parent_cadence", False)),
             "max_boundary_interval_seconds": float(
                 args.max_boundary_interval_seconds),
-            "effective_interval_seconds": edge.seconds,
+            "effective_interval_seconds": edge_seconds,
         },
         "boundary_clock": {
             "semantics": "wrf-dtbc-bound",
             "tick_den": int(clock.tick_den),
             "step_ticks": int(clock.spec.step_ticks),
-            "lbc_interval_seconds": edge.seconds,
+            "lbc_interval_seconds": edge_seconds,
             "final_ticks": int(clock.ticks),
         },
         # WHERE THE OZONE CAME FROM, said rather than inferred.  Under
@@ -4208,6 +4315,12 @@ def _run(args: argparse.Namespace,
             "parent's fields -- WRF's monthly WIF climatology or "
             "thompson_init's synthetic profile -- is recorded in the "
             "PARENT run's report, and is the answer for this child too")))
+    if child_restart is not None:
+        # Only a continued child carries this block, so the report of a
+        # child run from its start is the document it always was.
+        report["restart"] = dict(
+            child_restart.receipt(),
+            frames_kept=[str(path) for path in restart_frames])
     _publish_report(report, outdir)
     _log("complete", **report)
     return report
@@ -4217,6 +4330,8 @@ def _parser() -> argparse.ArgumentParser:
     from gpuwm.resume import checkpoint_sets_argument
 
     parser = argparse.ArgumentParser(description=__doc__)
+    from gpuwm.offline_edge import add_transport_argument
+    add_transport_argument(parser)
     parser.add_argument("--parent-history", type=Path, nargs="+", required=True)
     evidence = parser.add_mutually_exclusive_group(required=True)
     evidence.add_argument("--parent-restart", type=Path)
@@ -4292,6 +4407,12 @@ def _parser() -> argparse.ArgumentParser:
                         help="accumulated precipitation for the freshly "
                              "covered strip, per slot")
     parser.add_argument("--outdir", type=Path, required=True)
+    parser.add_argument("--restart", default=None, metavar="CHECKPOINT|latest",
+                        help="continue the stopped child in --outdir from "
+                             "its own checkpoint (a gpuwmrst_d0N_*.npz it "
+                             "wrote there, or 'latest' for the newest that "
+                             "reads whole) instead of starting a new child; "
+                             "every other flag must be the stopped run's")
     return parser
 
 

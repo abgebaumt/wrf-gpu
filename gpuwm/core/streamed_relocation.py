@@ -81,6 +81,26 @@ def wire_reconstruction_runner(runner):
     return runner
 
 
+def canonical_parent_node(parent_node):
+    """``parent_node`` as a nest may be interpolated from, streamed or resident.
+
+    A resident parent is itself.  A streamed parent's live state is its host
+    store, so a copy of the node carries a full-domain host view of it
+    (:class:`gpuwm.core.streamed_state.CanonicalStoreState`): the SINT stages
+    only the donors a window reads.  A relocated nest and a met_em nest born
+    mid-run both read their parent through this.
+    """
+    parent_stream = getattr(parent_node.state, "_streamed_domain", None)
+    if parent_stream is None:
+        return parent_node
+    parent = copy(parent_node)
+    template = parent_stream.template if parent_stream.template is not None else parent_node.state
+    parent.state = StreamedChildReconstruction._facade(
+        template, parent_node.cfg.run, parent_stream.store,
+        parent_stream._geography, parent_stream.scalars)
+    return parent
+
+
 class StreamedChildReconstruction:
     def __init__(self, stream, *, initializer, preparer, device_budget_bytes,
                  host_budget_bytes, rows_per_slab=None):
@@ -161,14 +181,7 @@ class StreamedChildReconstruction:
     def initialize(self, new_dc, parent_node):
         import cupy as cp
         from gpuwm.ingest.reconstruction_store import ReconstructionReservation, store_from_reconstruction
-        parent_stream = getattr(parent_node.state, "_streamed_domain", None)
-        if parent_stream is not None:
-            parent = copy(parent_node)
-            template = parent_stream.template if parent_stream.template is not None else parent_node.state
-            parent.state = self._facade(template, parent_node.cfg.run, parent_stream.store,
-                                        parent_stream._geography, parent_stream.scalars)
-        else:
-            parent = parent_node
+        parent = canonical_parent_node(parent_node)
         footprint = self.initializer.prepare_footprint(new_dc, parent)
         prepare = self.preparer.prepare_windows(new_dc, parent, footprint)
         if self.reservation is None:

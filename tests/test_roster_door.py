@@ -88,7 +88,10 @@ def _donor(root, leads=(6, 12, 18, 24, 30, 36, 42, 48, 54, 60)):
 def config(tmp_path, monkeypatch):
     path = tmp_path / "areaA54.toml"
     path.write_text(CONFIG, encoding="utf-8")
-    experiment = SimpleNamespace(start_time=datetime(2026, 9, 18, 12), run_seconds=54 * 3600.0, domains=[object()])
+    # Area A as gpuwm domain wrote it: 518 x 380 at 3 km, centred on the roster's regional domain.
+    experiment = SimpleNamespace(start_time=datetime(2026, 9, 18, 12), run_seconds=54 * 3600.0,
+                                 projection=SimpleNamespace(ref_lat=30.5, ref_lon=-80.5),
+                                 domains=[SimpleNamespace(run=SimpleNamespace(nx=518, ny=380, dx=3000.0, dy=3000.0))])
     import gpuwm.experiment
     monkeypatch.setattr(gpuwm.experiment, "load_experiment", lambda _path: experiment)
     return path
@@ -201,3 +204,24 @@ def test_after_the_run_each_row_is_filed_with_its_pool_and_record(tmp_path):
         record = json.loads((out / row / "roster-member.json").read_text())
         assert record["outcome"] == "succeeded" and (out / row / "pool" / "pool.json").is_file()
     assert P.MemberPool(out / "m6").index["member_index"] == 1
+
+
+@pytest.mark.parametrize("domain", [
+    {"lat": 32.5, "lon": -78.5, "widthKm": 1500, "heightKm": 1100},   # 2 degrees off: 290 km
+    {"lat": 30.5, "lon": -80.5, "widthKm": 3000, "heightKm": 1100},   # twice as wide
+])
+def test_a_config_that_is_not_the_rosters_regional_domain_is_refused(tmp_path, config, domain):
+    roster = _roster()
+    moved = R.validate({**roster.document, "regional": {**roster.document["regional"], "domain": domain}})
+    with pytest.raises(D.RosterRefusal, match="regional domain is"):
+        D.plan(moved, config, donor=_donor(tmp_path / "d"), log=lambda *_: None)
+
+
+def test_the_rosters_grid_spacing_does_not_refuse_a_finer_config(tmp_path, config, monkeypatch):
+    # A shipped table says 3 km and is stamped with the config's own area; the donor and its patterns depend on the
+    # area alone, so a 1 km config on that area runs.
+    import gpuwm.experiment
+    coarse = gpuwm.experiment.load_experiment(config)
+    fine = SimpleNamespace(**{**vars(coarse), "domains": [SimpleNamespace(
+        run=SimpleNamespace(nx=1554, ny=1140, dx=1000.0, dy=1000.0))]})
+    D._same_domain(_roster(), fine, config)

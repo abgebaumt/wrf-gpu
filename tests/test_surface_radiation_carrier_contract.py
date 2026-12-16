@@ -676,6 +676,7 @@ def test_the_check_is_capturable_inside_a_cuda_graph():
     fields = {name: cp.asarray(value)
               for name, value in _fields(glw=300.0, swdown=0.0).items()}
     ledger = health_ledger.HealthLedger()
+    cp.cuda.get_current_stream().synchronize()  # the arrays above are ready before another stream reads them
     stream = cp.cuda.Stream(non_blocking=True)
     with stream:
         with health_ledger.deferring(ledger):

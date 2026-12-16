@@ -208,6 +208,23 @@ def test_pin_table_binds_the_static_builders_dataset_list():
         assert archive.required_by or archive.optional_for, f"{archive.dataset} serves no door"
         unknown = set(archive.required_by + archive.optional_for) - set(geog_assets.GEOG_CONSUMERS)
         assert not unknown, f"{archive.dataset}: unknown consumer {unknown}"
+        assert set(archive.staged_for) <= set(geog_assets.GEOG_CONSUMERS), archive.dataset
+        # Like the default fetch, a door's own selection carries no licence hold.
+        assert not (archive.staged_for and archive.licence_hold), archive.dataset
+
+
+def test_the_wrf_selection_stages_what_an_hrrr_point_domain_reads():
+    """Breakage it prevents: `gpuwm fetch-geog --datasets wrf`, the command
+    the web page and SETUP.md name for regional forecasts, stages a tree
+    `gpuwm go` refuses, or a default fetch stages the BNU soil pair, whose
+    licence no one states (3.0.16 cut, 2026-12-15)."""
+    from gpuwm.geog_assets import geography_for_run
+    configs = Path(__file__).resolve().parents[1] / "configs"
+    wanted = set(geography_for_run(configs / "initdemo_bubble_off.toml")["datasets"])
+    assert "soilgrids" in wanted
+    assert wanted <= set(parse_datasets("wrf")), wanted - set(parse_datasets("wrf"))
+    for selection in (wanted, parse_datasets("wrf"), parse_datasets("default")):
+        assert not {"bnu_soiltype_top", "bnu_soiltype_bot"} & set(selection)
 
 
 def test_lake_depth_is_explicitly_fetchable_without_changing_mandatory_wrf_data():
@@ -261,7 +278,9 @@ def test_bnu_soil_pins_are_optional_ncar_data(dataset, size, digest, unpacked):
     assert archive.available_sources == ("ncar",)
     assert not archive.in_mandatory_bundle
     assert parse_datasets(dataset) == (dataset,)
+    assert dataset not in geog_assets.datasets_required_by("wrf")
     assert dataset not in parse_datasets("wrf")
+    assert archive.licence_hold and not archive.fetch_by_default
     assert dataset not in geog_assets.MANDATORY_BUNDLE_DATASETS
     assert archive_url(archive.filename, "ncar") == (
         f"https://www2.mmm.ucar.edu/wrf/src/wps_files/{dataset}.tar.bz2")
@@ -459,7 +478,9 @@ def test_a_consumer_name_selects_that_doors_datasets():
     # The subset spelling for an operator who knows they only want WRF:
     # a consumer name off the table's own scoping column, not a per-door
     # flag.  `--datasets wrf` is the WRF-only escape from the 13 GB.
-    assert parse_datasets("wrf") == WRF_PINS
+    wrf = parse_datasets("wrf")
+    assert wrf == WRF_PINS
+    assert wrf == geog_assets.datasets_staged_for(geog_assets.GEOG_CONSUMER_WRF)
     assert "soilgrids" in parse_datasets("wrf")
     assert "soiltype_top_30s" not in parse_datasets("wrf")
     assert parse_datasets("mesh") == geog_assets.datasets_required_by(
@@ -469,10 +490,9 @@ def test_a_consumer_name_selects_that_doors_datasets():
     # WRF builder does not, so wrf plus the soil archive is no longer all)
     assert parse_datasets("wrf,mesh") == tuple(
         archive.dataset for archive in geog_assets.GEOG_ARCHIVES
-        if archive.required_by and archive.fetch_by_default)
-    assert parse_datasets("wrf,soilgrids") == WRF_PINS
-    explicit = ("wrf,mesh,lake_depth,orogwd3_10m,bnu_soiltype_top,"
-                "bnu_soiltype_bot,orogwd_10m,varsso_10m")
+        if (archive.required_by or archive.staged_for) and archive.fetch_by_default)
+    assert parse_datasets("wrf,soilgrids") == wrf
+    explicit = "wrf,mesh,lake_depth,orogwd3_10m,orogwd_10m,varsso_10m"
     assert parse_datasets(explicit) == tuple(
         a.dataset for a in geog_assets.GEOG_ARCHIVES if a.fetch_by_default)
 

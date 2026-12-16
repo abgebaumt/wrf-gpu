@@ -1,7 +1,7 @@
 {
   "schema": "measured-legacy-source-extension-v1",
   "baseline": "cd336e62d6e6b6312c9636e0fdfff84801909b6a",
-  "measured_tip": "885bd9d5493cf92b0a303e31b4e4e5c4bf2d6a4e",
+  "measured_tip": "745ad008de500eddf524d02dc17c7802686bf557",
   "sources": {
     "gpuwm/core/acoustic.py": {
       "before": {
@@ -9,8 +9,8 @@
         "sha256": "2552a40bdf24715e611f5500786a4636a7fb77daac45a6e2bc4b04d6f6ca3384"
       },
       "after": {
-        "bytes": 51228,
-        "sha256": "63881bf16e84e4671b5d3b04d1f5ab028a47042e9d1c9b0a084280fff06901f3"
+        "bytes": 51559,
+        "sha256": "0eaf726eb90889df477c57b6cd4e5f524c1ec500baac3fdaf627e0a5ba179c01"
       }
     },
     "gpuwm/core/constants.py": {
@@ -29,8 +29,8 @@
         "sha256": "d4cc20c6a23c94f169228d19937724bb678b51b4e597495af09a1672ce8c263b"
       },
       "after": {
-        "bytes": 307288,
-        "sha256": "f960c2e00a398ba91e9680c893acc93f47b709167324e99090efba9a6ba07d96"
+        "bytes": 312538,
+        "sha256": "6184bd72c8b9024fecb0703a2d0d5ecfc1affacf0f5e89934baacb9b0640bda6"
       }
     },
     "gpuwm/core/kernels/__init__.py": {
@@ -39,8 +39,8 @@
         "sha256": "e44a76e72880e6cbacee4a3cf299ab7e1a0b418e737355b3b64bfd60358b67cc"
       },
       "after": {
-        "bytes": 108346,
-        "sha256": "e4539d9521a88160066fb1fa70b254b02d51ce195dde7b1a2dc6e2706093fe68"
+        "bytes": 110085,
+        "sha256": "1331c304b00b38532f13cf52356f5ba037139bce4569b4a694383511e92ee54b"
       }
     },
     "gpuwm/wrf_exact.py": {
@@ -59,8 +59,8 @@
         "sha256": "78c42865a01763a13d0349321699913de51ba2465508900bbfc4c64794e61134"
       },
       "after": {
-        "bytes": 14299,
-        "sha256": "4246d1b1e1299b3f56711be94e3cb61f4b7b4bb6617856c5b5e1ce05f246911f"
+        "bytes": 14974,
+        "sha256": "149014ed7bb5bb0a371da4fa6f6812964aa09a4ae83f03422d8816498f89f2c9"
       }
     },
     "gpuwm/verify/smallstep_vertical_oracle.py": {
@@ -162,7 +162,7 @@
   },
   "loader_slimming_replay": {
     "receipt": "slimming-loader-source-replay.json",
-    "sha256": "b600019de836a0a65d88e6a001f66c0745a08af0c02dc29eeb6bd63205d2de72"
+    "sha256": "8e44520fe47e66c88fbc84e37b2cb242cffd96e9c582094bf184d0ce80948069"
   },
   "module_sources": {
     "acoustic": {

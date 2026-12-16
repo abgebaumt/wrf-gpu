@@ -1036,6 +1036,11 @@ SM120_NVRTC_13_4_92 = KernelFrameRecording(
         # tools/vram_reserve_probe.py): 0 B for every entry point of both.
         'rrtmg_aer3': 0,
         'swint': 0,
+        # The opt-in physics options' units (docs/physics-options.md), read
+        # 2026-12-15 on a 16 GB sm_120 card at this build: 0 B on every entry.
+        'pbl3d': 0,
+        'cloud_shadow3d': 0,
+        'p3_wet_ice': 0,
         # Production loader, RTX 5090, same compiler, 2026-10-04.
         # Oracle replay covers all 2,048 columns at three radiation calls.
         'solar_albedo': 0,

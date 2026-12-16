@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from functools import partial
 import hashlib
 import json
 import os
@@ -492,8 +493,50 @@ def _validate(path: Path, item: dict, metadata: dict) -> None:
                 raise ValueError(f"{path.name}: the provider returned times {actual}, expected {item['valid_times']}")
 
 
+def _set_aside(path: Path, *, tag: str, source: str) -> None:
+    """Move ``path`` aside and say where it went; nothing is deleted."""
+    aside = fetch_guard.quarantine(path, tag=tag)
+    print(f"fetch {source}: moved {path.name} aside to {aside.name}", file=sys.stderr)
+
+
+def examine(folder, *, items, identity) -> object:
+    """What ``folder`` holds for this subset, a :class:`gpuwm.fetch_folder.Found`; writes nothing."""
+    from gpuwm.fetch_examine import CHANGED, NO_RECEIPT, holds_files
+    from gpuwm.fetch_folder import Found
+    folder, found = Path(folder), Found()
+    if not holds_files(folder):
+        return found
+    old = _cached_document(folder / REQUEST_NAME)
+    if old is None:
+        found.other = NO_RECEIPT
+    elif old != identity:
+        found.other = "its receipt is for another request"
+    for item in items:
+        path = folder / item["name"]
+        if not path.exists():
+            continue
+        stamp = _cached_document(path.with_suffix(".nc.fetch.json"))
+        if stamp is None:
+            found.refused[path.name] = "no receipt says where it came from"
+        elif stamp.get("url") != item["url"]:
+            found.refused[path.name] = "it is another subset of this archive"
+        elif stamp.get("sha256") != sha256(path):
+            found.refused[path.name] = CHANGED
+        else:
+            found.usable[path.name] = stamp
+    # The fixed fields bound from those files: the fetch writes the pair again
+    # unless each is the one the other names.
+    bound, receipt = folder / "invariant.nc", folder / "invariant.provenance.json"
+    if (bound.exists() or receipt.exists()) and not (
+            bound.is_file() and (_cached_document(receipt) or {}).get("supplement_sha256") == sha256(bound)):
+        for path in (bound, receipt):
+            if path.exists():
+                found.refused[path.name] = "it and the file it was written with do not name each other"
+    return found
+
+
 def acquire(*, source: str, cycle: datetime, hours: int, cadence: int | None,
-            area, out: Path, workers: int = 2, force: bool = False) -> dict:
+            area, out: Path, workers: int = 2, force: bool = False, settled=None) -> dict:
     from gpuwm import fetch_routes
     from gpuwm.netcdf_bridge import resolve_netcdf_bin, _run
     metadata = row(source)
@@ -529,7 +572,7 @@ def acquire(*, source: str, cycle: datetime, hours: int, cadence: int | None,
             for name in dict.fromkeys(owned):
                 path = out / name
                 if path.is_file():
-                    fetch_guard.quarantine(path, tag="previous-request")
+                    _set_aside(path, tag="previous-request", source=source)
         _json(request_path, identity)
 
         policy = courtesy(source)
@@ -538,12 +581,15 @@ def acquire(*, source: str, cycle: datetime, hours: int, cadence: int | None,
         def transfer(item, stop):
             destination = out / item["name"]
             stamp = destination.with_suffix(".nc.fetch.json")
+            beside = None if settled is None else settled.place(item["name"])
+            if beside is not None and not stamp.exists():
+                _json(stamp, beside)  # found to match beside this folder, and linked here
             cached = _cached_document(stamp)
             reusable = (destination.is_file() and cached is not None
                         and cached.get("url") == item["url"] and cached.get("sha256") == sha256(destination))
             if not reusable:
                 if destination.exists():
-                    fetch_guard.quarantine(destination, tag="unverified")
+                    _set_aside(destination, tag="unverified", source=source)
                 _fetch(item["url"], destination, policy, deadline=deadline, stop=stop)
             try:
                 _validate(destination, item, metadata)
@@ -568,9 +614,9 @@ def acquire(*, source: str, cycle: datetime, hours: int, cadence: int | None,
                     and receipt.get("supplement_sha256") == sha256(supplement))
         if not reusable:
             if supplement.exists():
-                fetch_guard.quarantine(supplement, tag="unverified")
+                _set_aside(supplement, tag="unverified", source=source)
             if receipt_path.exists():
-                fetch_guard.quarantine(receipt_path, tag="unverified")
+                _set_aside(receipt_path, tag="unverified", source=source)
             completed = _run([str(binary), "bind-invariants", str(out / "published-height.nc"),
                 metadata["invariants"]["height"]["variable"], str(out / "published-land.nc"),
                 metadata["invariants"]["land"]["variable"], str(supplement), *map(str, time_files)],
@@ -617,8 +663,16 @@ def cli(args) -> int:
         cycle = latest_cycle(source,args.hours,args.cadence)
     else:
         cycle = parse_cycle(args.cycle, source)
+    area, settled = _resolve_area(args), None
+    if area is not None:
+        from gpuwm.fetch import _settle_folder
+        times = validate_window(source, cycle, args.hours, args.cadence)
+        identity = request_identity(source, times, area)
+        settled = _settle_folder(args, {"request": identity}, partial(
+            examine, items=plans(source, times, area), identity=identity))
     manifest = acquire(source=source, cycle=cycle, hours=args.hours, cadence=args.cadence,
-                       area=_resolve_area(args), out=args.out,
-                       workers=args.fetch_workers or 2, force=args.force_refetch)
+                       area=area, out=args.out,
+                       workers=args.fetch_workers or 2, force=args.force_refetch,
+                       settled=settled)
     print(json.dumps(manifest, sort_keys=True, allow_nan=False))
     return 0

@@ -744,6 +744,7 @@ def _store_from_prepared_cache_once(path, *, expected_identity, cfg, static,
                               verify_payload: bool = True,
                               center_lat=None, constant_glw_wm2=None,
                               inventory_fn=None, physics_initializer=None,
+                              state_initializer=None,
                               reader=None, boundary_source=None,
                               cache_payload=None,
                               retain_template_rows: int | None = None,
@@ -760,6 +761,14 @@ def _store_from_prepared_cache_once(path, *, expected_identity, cfg, static,
     physics contract on each row window. It receives the same inputs as
     ``initialize_prepared_physics`` plus ``row_start`` and ``domain_rows``
     for windowing caller-owned setup fields. The default is unchanged.
+
+    ``state_initializer`` optionally builds each slab's atmosphere in place
+    of the cache's own rows: a nest born mid-run from its live parent
+    (``gpuwm run --met-em`` with ``fine_input_stream = 2``) takes only its
+    ground and its land surface from the cache.  It receives the slab's
+    ``cfg``, the shared ``coord``, the slab's windowed ``base`` and
+    ``static``, and ``row_start``, and returns a slab-height state on that
+    ground.  The default reads the cache, unchanged.
 
     ``reader`` may be the checked start-state reader of a chained head.
     Its ``boundary_source`` is retained lazily on the host, so each tile
@@ -910,10 +919,13 @@ def _store_from_prepared_cache_once(path, *, expected_identity, cfg, static,
         # the physics must agree about which rows the base describes.
         base_slab = _slab_base(base, j0, rows, ny)
 
-        state = _slab_state(
-            cfg_slab, coord, base_slab, static_slab,
-            lambda name: _row_window(cached[f"state/{name}"], j0, rows, ny),
-            state_names)
+        if state_initializer is None:
+            state = _slab_state(
+                cfg_slab, coord, base_slab, static_slab,
+                lambda name: _row_window(cached[f"state/{name}"], j0, rows, ny),
+                state_names)
+        else:
+            state = state_initializer(cfg_slab, coord, base_slab, static_slab, row_start=j0)
         result = CachedInitialResult(
             state=state, coord=coord, base=base_slab,
             surface_pressure=_row_window(

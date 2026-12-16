@@ -85,7 +85,7 @@ dj_parent_cells = 0
 """
 
 
-def _drive(tmp_path, monkeypatch, follow=False, **intent):
+def _drive(tmp_path, monkeypatch, follow=False, grow=None, **intent):
     """Run the chain with every stage captured and nothing executed."""
 
     plan = _plan(tmp_path, **intent)
@@ -100,6 +100,11 @@ def _drive(tmp_path, monkeypatch, follow=False, **intent):
         config.write_text(
             config.read_text(encoding="utf-8") + _follow_block(exp),
             encoding="utf-8")
+        exp = load_experiment(config)
+    if grow is not None:
+        from gpuwm.experiment import load_experiment
+
+        config.write_text(grow(config.read_text(encoding="utf-8"), exp), encoding="utf-8")
         exp = load_experiment(config)
 
     staged: list[tuple[str, list[str]]] = []
@@ -288,6 +293,25 @@ def test_a_follow_config_puts_the_corridor_flag_on_the_hierarchy_stage(
     # Not on the root preparation, and not on the fetch.
     assert "--statics-corridor" not in _stage(staged, "prepare")
     assert "--statics-corridor" not in _stage(staged, "fetch")
+
+
+def test_a_dormant_nest_puts_its_own_corridor_on_the_hierarchy_stage(
+        tmp_path, monkeypatch):
+    """A nest born during the run takes its ground from a sealed corridor
+    too.  This chain asked only for a follow source, so ``gpuwm go`` on an
+    HRRR tree with a fixed ``spawn`` nest fetched and prepared a bundle its
+    own forecast stage then refused ("seals no statics corridor")."""
+    from gpuwm.hrrr_hierarchy_direct import _parser
+
+    def spawned(text, exp):
+        head, last = text.split("grid_id = 2", 1)
+        at = float(exp.root.run.dt) * 2
+        return (f'{head}grid_id = 2\nspawn = {{ trigger = "time", at_s = {at:.1f} }}{last}')
+
+    staged, _captured, _tree, _config = _drive(tmp_path, monkeypatch, grow=spawned)
+    parsed = _parser().parse_args(_stage(staged, "hierarchy")[3:])
+    assert parsed.statics_corridor == "2"
+    assert parsed.lifecycle_config is not None
 
 
 def test_a_still_nested_hrrr_plan_composes_exactly_what_it_always_did(

@@ -68,7 +68,6 @@ split nest from a checkpoint.
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from typing import Any
 
@@ -79,32 +78,6 @@ DEVICE_KEYS = frozenset({"count", "grid", "ids", "transport", "domains", "shares
 
 #: The transports ``transport`` may name; see the module docstring.
 DEVICE_TRANSPORTS = ("auto", "peer", "staged", "host")
-
-
-#: Opt-in for the split nest birth, which is refused by default in 3.0.11.
-SPLIT_BIRTH_ENV = "GPUWM_EXPERIMENTAL_SPLIT_BIRTH"
-
-
-def split_birth_refusal(grid_ids) -> str:
-    """Why a nest born after the start may not be split over cards (3.0.11).
-
-    THE BREAKAGE THIS PREVENTS: a nest born mid-run on a split domain does
-    not match the same nest on one card.  Measured on a 16 GB sm_120 card (ERA5 12/3/1 km
-    tree, d03 born at 300 s, strict numerics, one arm on one card and one
-    split over two slabs of the same card): the born state matched in every
-    history field, and from the first minute after the birth every interior
-    cell differed (dry mass 0.07 Pa, temperature 6e-4 K), growing to 0.1 K
-    in temperature ten minutes later; the multi-card record measured 0.30 K
-    on the south boundary row.  A nest split from the start matches one card.
-    """
-    names = ", ".join(f"d{int(gid):02d}" for gid in grid_ids)
-    return (
-        f"[devices] splits {names}, a nest born after the start (spawn): refused "
-        "in this release. A nest born on a split domain differs from the same nest "
-        "on one card (up to 0.30 K measured), so the split birth is not offered. "
-        f"Leave {names} out of [devices] domains (it is then born on one card), or "
-        "start it with the run (no spawn) to split it. "
-        f"{SPLIT_BIRTH_ENV}=1 runs the experimental split birth anyway.")
 
 
 def parse_grid(value) -> tuple[int, int] | None:
@@ -435,6 +408,17 @@ def validate_ranked_physics(cfg):
             "radiation-time state that resident slabs do not carry. "
             "Run this grid resident (leave it out of [devices] domains), "
             "or set slope_rad = 0.")
+    for key, reads in (
+            ("cloud_shadow_3d", "the ray to the sun crosses up to a hundred "
+             "kilometres of neighbouring columns at a low sun"),
+            ("pbl3d_opt", "the turbulence terms read the neighbouring columns' "
+             "QKE, which no halo exchange carries")):
+        if int(getattr(cfg, key, 0) or 0) == 1:
+            raise DevicesRefused(
+                f"[devices] grid_id = {grid} sets {key} = 1: {reads}, and a "
+                "slab holds only its own columns and a narrow halo. Run this "
+                "grid resident (leave it out of [devices] domains), or set "
+                f"{key} = 0.")
     # sf_surface_mosaic = 1 is accepted: the rank factory
     # (gpuwm.core.streaming.prepared_tile_state_factory) builds each slab's
     # land-use tiles with the initialization door's builder, and the slab
@@ -508,8 +492,6 @@ def validate_tree_devices(exp):
             "they would keep stepping the old position")
     spawned = {int(dc.grid_id): dc for dc in domains
                if int(dc.grid_id) in split and getattr(dc, "spawn", None) is not None}
-    if spawned and os.environ.get(SPLIT_BIRTH_ENV) != "1":
-        raise DevicesRefused(split_birth_refusal(sorted(spawned)))
     for gid, dc in spawned.items():
         prefix = f"[devices] experimental spawn for d{gid:02d}"
         parent = next(candidate for candidate in domains

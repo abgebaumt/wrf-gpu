@@ -3741,6 +3741,24 @@ def _decode_netcdf(mapping: Mapping[str, object], files: Sequence[Path]) -> _Dec
     )
 
 
+def _record_places(records) -> str:
+    """The messages a refusal is about: "field 12 of A and field 40 of B"."""
+
+    places = [f"field {record.index} of {record.source}" for record in records]
+    if not places:
+        return "no message"
+    if len(places) == 1:
+        return places[0]
+    return ", ".join(places[:-1]) + " and " + places[-1]
+
+
+def _reference_files(references) -> str:
+    """The distinct files ``<path>:<record index>`` references came from."""
+
+    files = sorted({str(reference).rsplit(":", 1)[0] for reference in references})
+    return ", ".join(files) if files else "no file"
+
+
 @dataclass(frozen=True)
 class _GribRecord:
     source: Path
@@ -4741,7 +4759,8 @@ def _grib2_inventory(source: Path, executable: Path) -> list[dict[str, str]]:
 
 
 def _regular_latlon_frame(
-    row: Mapping[str, str], raw: np.ndarray,
+    row: Mapping[str, str], raw: np.ndarray, *,
+    index: int | None = None, source: object = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """One canonical ascending-latitude frame from a regular GDT-0 record.
 
@@ -4766,6 +4785,7 @@ def _regular_latlon_frame(
             "north-to-south, normalized at decode), or a mapping.grid "
             "declaration for a supported projected family; got GDT "
             f"{gdt} scan mode 0x{scan:02x}"
+            + (f" in field {index} of {source}" if source is not None else "")
         )
     nx = int(row["nx"])
     ny = int(row["ny"])
@@ -4902,13 +4922,17 @@ def _grib2_records(
                 values = np.fromfile(dump / detail["filename"], dtype="<f8")
                 if values.size != nx * ny:
                     raise ValueError(
-                        f"GRIB2 field {index} decoded count differs from grid")
+                        f"GRIB2 field {index} in {source} decoded count "
+                        f"{values.size} differs from grid {nx}x{ny}")
                 values = values.reshape(ny, nx).copy()
             else:
                 raw = np.fromfile(dump / detail["filename"], dtype="<f8")
                 if raw.size != nx * ny:
-                    raise ValueError(f"GRIB2 field {index} decoded count differs from grid")
-                latitude, longitude, values = _regular_latlon_frame(row, raw)
+                    raise ValueError(
+                        f"GRIB2 field {index} in {source} decoded count "
+                        f"{raw.size} differs from grid {nx}x{ny}")
+                latitude, longitude, values = _regular_latlon_frame(
+                    row, raw, index=index, source=source)
             second_type = int(row["second_level_type"])
             second_value = float(row["second_level_value"])
             reference = datetime.fromisoformat(row["reference_time"])
@@ -5449,7 +5473,9 @@ def _assemble_grib(
             if len(chosen) > 1 and repeated_last:
                 chosen = chosen[-1:]
             if len(chosen) != 1:
-                raise ValueError(f"duplicate GRIB messages for scalar field {field_name} at {valid_time}")
+                raise ValueError(
+                    f"duplicate GRIB messages for scalar field {field_name} at {valid_time}: "
+                    f"{_record_places(chosen)}")
             used = chosen
             values = scaled(chosen[0], best)
             materialized_axes = source_axes
@@ -5466,7 +5492,8 @@ def _assemble_grib(
                     continue
                 if record.level_value in by_level and not repeated_last:
                     raise ValueError(
-                        f"duplicate {field_name} GRIB level {record.level_value} at {valid_time}"
+                        f"duplicate {field_name} GRIB level {record.level_value} at {valid_time}: "
+                        f"{_record_places([by_level[record.level_value], record])}"
                     )
                 by_level[record.level_value] = record
                 level_rank[record.level_value] = rank
@@ -5495,8 +5522,10 @@ def _assemble_grib(
             # reject policy, whose NaN can mean nothing but "absent".
             completes = field_name in completed and policy["kind"] == "reject"
             if (missing and not completes) or extra:
+                files = ", ".join(sorted({str(record.source) for record in group}))
                 raise ValueError(
-                    f"{field_name} vertical coverage mismatch; missing={missing}, extra={extra}"
+                    f"{field_name} vertical coverage mismatch; missing={missing}, extra={extra}; "
+                    f"its records at {valid_time} come from {files}"
                 )
             absent_levels = len(missing)
             plane = next(iter(by_level.values())).values.shape
@@ -5534,7 +5563,8 @@ def _assemble_grib(
                 if selector_index in by_selector:
                     raise ValueError(
                         f"duplicate {field_name} GRIB soil selector "
-                        f"{selector_index} at {valid_time}"
+                        f"{selector_index} at {valid_time}: "
+                        f"{_record_places([by_selector[selector_index], record])}"
                     )
                 by_selector[selector_index] = record
             missing_selectors = sorted(set(range(len(selectors))) - set(by_selector))
@@ -7025,9 +7055,16 @@ def _materialize_frames(
                         progress = True
             if not progress:
                 if pending:
+                    files = _reference_files(
+                        reference
+                        for (time_value, member_value, _), direct
+                        in collection.direct.items()
+                        if time_value == valid_time and member_value == member
+                        for reference in direct.references)
                     raise ValueError(
                         "derived fields have missing dependencies or a cycle: "
                         + ", ".join(sorted(pending))
+                        + f"; the fields read for that time came from {files}"
                     )
                 # What is left is a completion whose operands this source
                 # does not carry: the frame lacks that field, and says so
@@ -7047,7 +7084,14 @@ def _materialize_frames(
         }
         missing = sorted(required_names - set(available))
         if missing:
-            raise ValueError(f"mapped frame at {valid_time} lacks required fields {missing}")
+            files = _reference_files(
+                reference
+                for (time_value, member_value, _), direct in collection.direct.items()
+                if time_value == valid_time and member_value == member
+                for reference in direct.references)
+            raise ValueError(
+                f"mapped frame at {valid_time} lacks required fields {missing}; "
+                f"the fields read for that time came from {files}")
         for name in finite_required:
             if not np.isfinite(available[name].values).all():
                 raise ValueError(f"required mapped field {name} is not finite at {valid_time}")

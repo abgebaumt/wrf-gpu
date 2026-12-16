@@ -2701,6 +2701,14 @@ def test_the_compose_registry_covers_every_registered_composition_source():
         # Lambert grid, which only the Rust engine reads (grib1.rs tests,
         # and the 2012-03-02 Kentucky run in the research-ready record).
         "nam218": "no staged NAM 218 analysis pair",
+        # 3.0.16: RAP's own grid is rotated lat-lon (NCEP GDT 3.32769), which
+        # the Python engine refuses to decode, so there is no two-engine
+        # comparison; grib-core and the mapped engine hold the placement and
+        # the wind turn in their own tests.
+        "rap13": "no staged RAP wrfprs pair; rotated lat-lon is read by the "
+                 "Rust engine only",
+        "rap-native-na": "no staged RAP wrfnat pair; rotated lat-lon is read "
+                         "by the Rust engine only",
         "nam": "no staged NAM awphys forecast pair; it reads the nam218 profile",
         "rrfs-public": "no staged RRFS retrospective file; it reads the rrfs "
                        "profile with one file in both roles",

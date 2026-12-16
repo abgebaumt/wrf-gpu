@@ -59,6 +59,46 @@ pub(crate) fn is_total_qpf_recipe(slug: &str) -> bool {
     slug == "total_qpf"
 }
 
+/// The top of a precipitation window's scale, in inches: 1 h at 3, 3 h at 6, 6 h at 8. Other windows have no cut:
+/// 12 h keeps the whole 0.01-15 in, 24 h and longer take [`qpf_total_inches_scale`] ([`qpf_window_inches_scale`]).
+pub(crate) fn qpf_window_top_inches(hours: u32) -> Option<f64> {
+    match hours {
+        1 => Some(3.0),
+        3 => Some(6.0),
+        6 => Some(8.0),
+        _ => None,
+    }
+}
+
+/// The one scale of a precipitation window of `hours`, on every map that window draws: a single run's window map and
+/// every ensemble statistic, percentile and postage stamp of it, on every engine, view and run. [`qpf_inches_scale`]'s
+/// classes and colours cut at the window's top ([`qpf_window_top_inches`]: an amount above it takes the top class's
+/// colour under the bar's arrow); 24 h and longer on [`qpf_total_inches_scale`], as the run total. Drawn with
+/// [`qpf_legend_mode`]. Nothing in it reads the field, so the bar of a window is the same on every run.
+///
+/// THE BREAKAGE THIS PREVENTS (WOOF, 14 Dec 2026): a single run's 1 h map ran to 15 in while the ensemble's 1 h maps ran
+/// to 3 in, and the live ensemble maps ran to 15 in with the classes resampled linearly on a stepped bar, so 0.01-0.2 in
+/// of western Washington rain in an hour was one flat light green; one window's rain read differently map to map.
+pub(crate) fn qpf_window_inches_scale(hours: u32) -> DiscreteColorScale {
+    if hours >= 24 {
+        return qpf_total_inches_scale();
+    }
+    let scale = qpf_inches_scale();
+    match qpf_window_top_inches(hours) {
+        Some(top) => cut_classes_at(scale, top),
+        None => scale,
+    }
+}
+
+/// `scale`'s classes up to and including the first level at or above `top`, one colour per class.
+pub(crate) fn cut_classes_at(mut scale: DiscreteColorScale, top: f64) -> DiscreteColorScale {
+    if let Some(i) = scale.levels.iter().position(|&level| level >= top) {
+        scale.levels.truncate(i + 1);
+        scale.colors.truncate(i.max(1));
+    }
+    scale
+}
+
 pub(crate) fn qpf_inches_levels() -> Vec<f64> {
     vec![
         0.01, 0.05, 0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90, 1.00, 1.20, 1.40, 1.60,
@@ -227,6 +267,27 @@ mod tests {
         let (c10, c17, c22, c27, c40) = (cmap.map(12.0), cmap.map(17.0), cmap.map(22.0), cmap.map(27.0), cmap.map(40.0));
         assert!(c10 != c17 && c17 != c22 && c22 != c27, "each band above 15 in has its own colour");
         assert_eq!(c40, c27, "above 30 in draws the top band's colour");
+    }
+
+    #[test]
+    fn each_window_has_one_scale_cut_at_its_top_with_the_same_colours() {
+        let whole = qpf_inches_scale();
+        for (hours, top) in [(1, 3.0), (3, 6.0), (6, 8.0)] {
+            let window = qpf_window_inches_scale(hours);
+            assert_eq!(window.levels.last(), Some(&top), "{hours} h");
+            assert_eq!(window.colors.len(), window.levels.len() - 1, "{hours} h: one colour per class");
+            assert_eq!(&window.levels[..], &whole.levels[..window.levels.len()], "{hours} h");
+            assert_eq!(&window.colors[..], &whole.colors[..window.colors.len()], "{hours} h");
+            assert_eq!((window.extend, window.mask_below), (ExtendMode::Max, Some(0.01)), "{hours} h");
+        }
+        assert_eq!(qpf_window_inches_scale(12), whole);
+        assert_eq!(qpf_window_inches_scale(24), qpf_total_inches_scale());
+        assert_eq!(qpf_window_inches_scale(48), qpf_total_inches_scale());
+        // Light rain keeps its own classes: 0.01, 0.05, 0.1 and 0.2 in each start a band of the 1 h scale.
+        let one = qpf_window_inches_scale(1);
+        for edge in [0.01, 0.05, 0.10, 0.20, 0.30] {
+            assert!(one.levels.contains(&edge), "{edge} in");
+        }
     }
 
     #[test]

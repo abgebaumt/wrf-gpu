@@ -134,7 +134,8 @@ def test_inactive_unsquared_flag_retains_the_original_default_omitted_arguments(
     assert validate_production_physics_group(drivers, configs)["members"] == 2
     assert _mynn_pbl_selectors(configs[0]) == {"bl_mynn_version": "wrf_461",
         "bl_mynn_gsd41_unsquared_qtke": False, "bl_mynn_cloud_tendency_form": "wrf_461",
-        "mynn_fixes_v61": False, "mynn_boulac_down_sign": False}
+        "mynn_fixes_v61": False, "mynn_boulac_down_sign": False,
+        "mynn_column_mass": False}
 
 
 @pytest.mark.parametrize("version,unsquared,cloud", [("wrf_461", False, "wrf_461"),
@@ -177,7 +178,7 @@ def test_pbl_leaf_forwards_actual_generation_options_without_losing_default_omis
     assert {name: seen[0][name] for name in _mynn_pbl_selectors(configs[0])} == {
         "bl_mynn_version": version, "bl_mynn_gsd41_unsquared_qtke": unsquared,
         "bl_mynn_cloud_tendency_form": cloud, "mynn_fixes_v61": False,
-        "mynn_boulac_down_sign": False}
+        "mynn_boulac_down_sign": False, "mynn_column_mass": False}
     assert len(gathers) == 2
     requests[1][1]["bl_mynn_gsd41_unsquared_qtke"] = not unsquared
     with pytest.raises(ValueError, match="actual member configuration"):

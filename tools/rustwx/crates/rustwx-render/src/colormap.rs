@@ -201,6 +201,25 @@ pub struct LeveledColormap {
     /// in the bottom ~40 px with no tick below 1 in, and the 0.1-60 in
     /// snowfall bars did the same below 5 in (R10 look, 2.9.4).
     pub equal_bands: bool,
+    /// A name for each band, bottom up ([`name_bands`]): drawn between the edge labels of a planned bar when every one
+    /// fits, else not at all. Empty for a product that names none.
+    pub band_names: Vec<String>,
+}
+
+static BAND_NAMES: std::sync::RwLock<std::collections::BTreeMap<String, Vec<String>>> =
+    std::sync::RwLock::new(std::collections::BTreeMap::new());
+
+/// Name the bands of `product`'s colour bar, bottom up, for every later map of it in this process. An empty list
+/// clears them.
+pub fn name_bands(product: &str, names: &[String]) {
+    let mut table = BAND_NAMES.write().unwrap_or_else(|poison| poison.into_inner());
+    if names.is_empty() { table.remove(product); } else { table.insert(product.to_owned(), names.to_vec()); }
+}
+
+/// The names [`name_bands`] gave `product`, when there is one for each of `bands` bands.
+pub(crate) fn band_names(product: &str, bands: usize) -> Vec<String> {
+    let table = BAND_NAMES.read().unwrap_or_else(|poison| poison.into_inner());
+    table.get(product).filter(|names| names.len() == bands).cloned().unwrap_or_default()
 }
 
 impl LeveledColormap {
@@ -242,7 +261,7 @@ impl LeveledColormap {
             over_color,
             mask_below,
             categories: true,
-            equal_bands: false,
+            equal_bands: false, band_names: Vec::new(),
         }
     }
 
@@ -328,7 +347,7 @@ impl LeveledColormap {
                 over_color: None,
                 mask_below,
                 categories: false,
-                equal_bands: false,
+                equal_bands: false, band_names: Vec::new(),
             };
         }
 
@@ -359,7 +378,7 @@ impl LeveledColormap {
             over_color,
             mask_below,
             categories: false,
-            equal_bands: false,
+            equal_bands: false, band_names: Vec::new(),
         }
     }
 

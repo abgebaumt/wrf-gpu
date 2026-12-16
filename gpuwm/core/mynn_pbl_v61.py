@@ -162,8 +162,13 @@ class MynnV61SourceError(RuntimeError):
 def mynn_v61_source(frozen: str) -> str:
     """The ``mynn_pbl_v61`` unit text from the frozen ``mynn_pbl.cu`` text."""
 
+    from gpuwm.core import mynn_w30
+    # GPUWM_MYNN_W30=1 (experimental) has its own tendency solve: A1 and A2 edit the one it replaces.
+    replaced = mynn_w30.V61_REPLACED if mynn_w30.enabled() else ()
     text = frozen
     for ident, old, new in MYNN_V61_EDITS:
+        if ident in replaced:
+            continue
         found = text.count(old)
         if found != 1:
             raise MynnV61SourceError(

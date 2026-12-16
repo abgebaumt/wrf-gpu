@@ -11,9 +11,42 @@ DFI_KEYS = frozenset(('dfi_opt','dfi_savehydmeteors','dfi_nfilter',
     'moist_adv_dfi_opt','dfi_constant_bc','dfi_time_dim'))
 
 
+#: The selectors a run may use.  2 and 3 are WRF's and stay refused until
+#: their backward pass holds on a real case.
+SUPPORTED_SELECTORS = (0,1)
+
+
+def unsupported_selector(selector):
+    """Why ``dfi_opt`` 2 or 3 cannot run, and what can; None for 0 and 1.
+
+    Breakage this closes: TDFI and DDFI starts were accepted, fetched and
+    prepared, and stopped about a minute into the run.  The backward pass
+    went to not-a-number on both real 3 km cases TDFI was tried on
+    (rrfs-ens-hi Hawaii, HRRR Ohio); DDFI, which begins with the same pass,
+    failed on the one it was tried on.
+    """
+    if selector in SUPPORTED_SELECTORS:
+        return None
+    name = {2:'DDFI',3:'TDFI'}[selector]
+    return (f'dfi_opt = {selector} ({name}) is not supported: it begins with a '
+            'backward integration that goes to not-a-number on real 3 km '
+            'cases, so no filtered start can be formed. dfi_opt = 1 (DFL) '
+            'works and integrates forward only: set dfi_opt = 1 with '
+            'dfi_fwdstop after the start, or dfi_opt = 0 for no filter')
+
+
 def validate_dfi(cfg):
+    """The check every configuration door shares (config.validate_run_config)."""
     if type(cfg.dfi_opt) is not int or cfg.dfi_opt not in (0,1,2,3):
-        raise ValueError('dfi_opt must be 0 (off), 1 (DFL), 2 (DDFI) or 3 (TDFI)')
+        raise ValueError('dfi_opt must be 0 (off) or 1 (DFL)')
+    refusal = unsupported_selector(cfg.dfi_opt)
+    if refusal is not None:
+        raise ValueError(refusal)
+    validate_dfi_controls(cfg)
+
+
+def validate_dfi_controls(cfg):
+    """WRF's own limits on the filter's controls, for every native selector."""
     if not cfg.dfi_opt:
         return
     if cfg.bl_pbl_physics == 10:
@@ -54,6 +87,34 @@ def validate_dfi(cfg):
             raise ValueError(key+' must be boolean')
 
 
+#: The commands whose forecast runners run the filter
+#: (gpuwm.core.dfi_initialization.initialize_tree): the prepared
+#: single-domain and domain-tree runners and the case-data route.
+FILTERING_ROUTES = "gpuwm go and gpuwm run"
+
+
+def refuse_unfiltered_route(exp, route):
+    """Refuse ``dfi_opt`` by name on a route that does not run the filter.
+
+    Breakage this closes: the ensemble engine's member legs integrate
+    through the frozen single-domain loop
+    (gpuwm.runtime.integrate_prepared_case), which has no digital-filter
+    call, so a member configured with ``dfi_opt`` started from the
+    unfiltered analysis and nothing said so.  The refusal names the
+    commands that do run the filter.
+    """
+    selector = max((int(getattr(dc.run, 'dfi_opt', 0) or 0) for dc in exp.domains),
+                   default=0)
+    if not selector:
+        return
+    raise ValueError(
+        f"dfi_opt = {selector} (digital-filter initialization) is not run by "
+        f"the {route} route; refused rather than ignored, because the forecast "
+        "would start from the unfiltered analysis under a configuration that "
+        f"asks for the filter.  {FILTERING_ROUTES} run it: run this "
+        "configuration there, or set dfi_opt = 0.")
+
+
 def import_dfi(inp, *, error):
     """Translate the stock Registry controls without changing the UTC origin."""
     from datetime import datetime
@@ -62,7 +123,10 @@ def import_dfi(inp, *, error):
     if not selector or (inp.get('time_control',{}).get('restart') or [False])[0]:
         return {}
     if type(selector) is not int or selector not in (1,2,3):
-        raise error('dfi_control','dfi_opt',selector,'must be 0, 1, 2 or 3')
+        raise error('dfi_control','dfi_opt',selector,'must be 0 or 1')
+    refusal = unsupported_selector(selector)
+    if refusal is not None:
+        raise error('dfi_control','dfi_opt',selector,refusal)
     defaults = dict(dfi_savehydmeteors=0,dfi_nfilter=7,dfi_cutoff_seconds=3600,
         dfi_write_filtered_input=True,dfi_write_dfi_history=False,dfi_time_dim=1000)
     dates = {}
@@ -113,7 +177,13 @@ def registry_parameters():
                     default=default,per_domain=key=='moist_adv_dfi_opt',
                     consuming_read='gpuwm/core/dfi_initialization.py')
             for key,default in defaults.items()}
+    # WRF's four stay listed: the list is part of the physics identity every
+    # preparation binds, and a shorter one refused each 3.0.15 preparation,
+    # filter or not.  The doors refuse 2 and 3 (validate_dfi).
     rows['dfi_opt']['enum'] = [0,1,2,3]
+    rows['dfi_opt']['warnings'] = ['Only 0 (off) and 1 (DFL) run. 2 (DDFI) and 3 (TDFI) are '
+        'refused by name before the run starts: their backward pass goes to '
+        'not-a-number on real 3 km cases.']
     rows['dfi_savehydmeteors']['enum'] = [0,1]
     rows['dfi_nfilter']['enum'] = list(range(9))
     rows['dfi_nfilter']['warnings'] = ['Opt-in filter 8: '+RHO_LABEL+

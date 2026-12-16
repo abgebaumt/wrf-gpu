@@ -23,6 +23,7 @@ from gpuwm.core.mynn_radiation import (
     merge_mynn_bl_clouds,
     mynn_bl_cloud_active,
     wrf_itimestep,
+    phase_elapsed,
 )
 
 
@@ -507,7 +508,7 @@ class DudhiaShortwaveRadiation:
             cldfra_bl=cldfra_bl,
             bl_pbl_physics=getattr(cfg, "bl_pbl_physics", 0),
             icloud_bl=(getattr(cfg, "icloud_bl", 0) if self.icloud not in (2, 3) else 0),
-            itimestep=(wrf_itimestep(state.elapsed_seconds, cfg.dt)
+            itimestep=(wrf_itimestep(phase_elapsed(state), cfg.dt)
                        if active_bl else 1),
             bl_mynn_version=getattr(cfg, "bl_mynn_version", "wrf_461"),
             temperature=self._top_down(temperature) if active_bl else None,

@@ -31,7 +31,7 @@ use rustwx_products::derived::{
 use rustwx_products::direct::{
     DirectBatchRequest, DirectRenderedRecipe, build_projected_map_with_projection,
     direct_map_frame_aspect_ratio, direct_render_chunk_size, panel_resolved_projection,
-    render_direct_recipes_chunked_from_loader,
+    CompositeDoesNotFit, render_direct_recipes_chunked_from_loader,
 };
 use rustwx_products::plot_design::StaticPlotDesign;
 use rustwx_products::viewer::{
@@ -442,6 +442,8 @@ pub struct DirectStoreOutcome {
 /// renderable iff every selector in its model-identity-free store
 /// requirements resolves in the store; unresolvable recipes are returned
 /// as skips naming the missing fields (never a model-identity reason).
+/// A composite whose maps do not fit the canvas size the caller named is a
+/// skip too, naming the smallest size that holds it.
 pub fn render_direct_recipes_from_store(
     source: &StoreFieldSource,
     request: &DirectBatchRequest,
@@ -492,18 +494,33 @@ pub fn render_direct_recipes_from_store(
     }
 
     let mut load_field = |selector: &FieldSelector| source.fetch(selector);
-    let rendered = render_direct_recipes_chunked_from_loader(
-        request,
-        latest,
-        &renderable,
-        &mut load_field,
-        direct_render_chunk_size(),
-        chunk_gate,
-        "rw-store",
-        source.hour_path().display().to_string(),
-        source.fetch_key(),
-    )?;
-    Ok(DirectStoreOutcome { rendered, skipped })
+    loop {
+        let outcome = render_direct_recipes_chunked_from_loader(
+            request,
+            latest,
+            &renderable,
+            &mut load_field,
+            direct_render_chunk_size(),
+            chunk_gate,
+            "rw-store",
+            source.hour_path().display().to_string(),
+            source.fetch_key(),
+        );
+        // A composite refused for its size stops its own drawing only: `--products all` on a small canvas still
+        // draws every other product, and the refusal is reported as the skip it is.
+        let refused = match outcome {
+            Ok(rendered) => return Ok(DirectStoreOutcome { rendered, skipped }),
+            Err(error) => *error.downcast::<CompositeDoesNotFit>()?,
+        };
+        renderable.retain(|slug| *slug != refused.slug);
+        skipped.push(StoreRenderSkip {
+            slug: refused.slug,
+            reason: format!("not drawn at this size: {}", refused.size),
+        });
+        if renderable.is_empty() {
+            return Ok(DirectStoreOutcome { rendered: Vec::new(), skipped });
+        }
+    }
 }
 
 /// Outcome of one derived/heavy-lane store render pass.

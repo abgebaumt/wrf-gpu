@@ -391,6 +391,37 @@ def _anomaly_rows(rows):
     return [row for row in rows if (row.get("perturbation") or {}).get("kind") == "anomaly"]
 
 
+def _same_domain(roster, experiment, config):
+    """Refuse a config whose d01 is not the roster's regional domain.
+
+    THE BREAKAGE THIS PREVENTS: the GEFS donor is cropped and its patterns are chosen over the roster's
+    ``regional.domain``, while the members run on the config's grid.  A config 270 km off the roster's
+    domain passed the dry run, and its members would have been perturbed with patterns chosen over another box.
+    The grid spacing is not judged: the donor and its patterns do not depend on it.
+    """
+    import math
+    domain = roster.document["regional"]["domain"]
+    projection = experiment.projection
+    run = experiment.domains[0].run
+    lat1, lon1 = math.radians(float(projection.ref_lat)), math.radians(float(projection.ref_lon))
+    lat2, lon2 = math.radians(float(domain["lat"])), math.radians(float(domain["lon"]))
+    centre_km = 2 * 6371.0 * math.asin(math.sqrt(
+        math.sin((lat2 - lat1) / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2))
+    width_km, height_km = float(run.nx) * float(run.dx) / 1000.0, float(run.ny) * float(run.dy) / 1000.0
+    run_dx_km = float(run.dx) / 1000.0
+    reach_km = max(3 * run_dx_km, 0.05 * min(float(domain["widthKm"]), float(domain["heightKm"])))
+    if (centre_km > reach_km
+            or not 0.9 <= width_km / float(domain["widthKm"]) <= 1.25
+            or not 0.9 <= height_km / float(domain["heightKm"]) <= 1.25):
+        raise RosterRefusal(
+            f"{config.name} is a {width_km:.0f} x {height_km:.0f} km grid at {math.degrees(lat1):.2f}, "
+            f"{math.degrees(lon1):.2f}, and the roster's regional domain is "
+            f"{float(domain['widthKm']):g} x {float(domain['heightKm']):g} km at {float(domain['lat']):.2f}, "
+            f"{float(domain['lon']):.2f}, {centre_km:.0f} km apart: the members' large-scale "
+            "patterns are chosen over the roster's domain. Write the config from the roster's domain "
+            "(gpuwm domain) or the roster's domain from the config")
+
+
 def plan(roster, config, *, rows=None, donor=None, dry_run=False, log=print, cards="all", members_per_card="auto",
          visible=None):
     """Write the expanded member-roster config and the roster plan; returns ``(config, plan)``.
@@ -411,6 +442,7 @@ def plan(roster, config, *, rows=None, donor=None, dry_run=False, log=print, car
         raise RosterRefusal(f"{config.name} already has an [ensemble] table; --roster writes the members itself")
     if len(experiment.domains) != 1:
         raise RosterRefusal("roster members share one regional domain; this config has a domain tree")
+    _same_domain(roster, experiment, config)
     selected = selected_rows(roster, rows)
     start = experiment.start_time.replace(tzinfo=timezone.utc) if experiment.start_time.tzinfo is None \
         else experiment.start_time.astimezone(timezone.utc)
@@ -998,7 +1030,10 @@ class _HourlyPool:
                 folder = found.get(member["row"])
                 if folder is None or not (folder / "pool.json").is_file():
                     return None
-                members.append(P.MemberPool(folder, identity=member["row"], lag_hours=lag))
+                # The row's label too, as its filed record carries it. THE BREAKAGE THIS PREVENTS: an hour drawn here named
+                # its members by id alone and the filed members by id and label, so after a failed hourly draw
+                # _pool_groups could not add the remaining hours to this output and their maps were lost.
+                members.append(P.MemberPool(folder, identity=member["row"], lag_hours=lag, label=member.get("label")))
         return members
 
     def poll(self, *, filed=False):

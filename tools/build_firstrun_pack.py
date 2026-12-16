@@ -19,7 +19,9 @@ context here; the recordings need a card), e.g.::
 
 A wheel file holds a trimmed share (``--max-bytes``, from the whole pack with ``--from-pack``): the default doors'
 requests first (``--first`` their recordings; ``--door-manifest`` lists them for the test that the share serves a
-cold default run alone), then the rest by build compile seconds per byte.
+cold default run alone), then the rest by build compile seconds per byte.  ``--grouped`` writes the images in
+groups (``gpuwm.kernel_pack``, v2: about half the bytes), the default doors' first; ``--max-file-bytes`` then cuts the
+share to the file's own size.  Build whole packs without ``--grouped`` and group the finished one with ``--regroup``.
 
 Without ``--output`` it writes ``firstrun-<compiler digest>.json.xz`` beside
 the other unit packs in the gpuwm-kernels companion.
@@ -77,19 +79,9 @@ def request_key(row):
     return (row["module_key"], tuple(row["options"]), json.dumps(row.get("compile_request"), sort_keys=True))
 
 
-def trimmed(rows, max_bytes, first=frozenset()):
-    """The rows of the requests that save the most first-run compile seconds per shipped byte, within ``max_bytes``.
-
-    A request's images for every architecture, and a CuPy-route row and the raw row that share its image, are kept
-    or dropped together; a dropped request compiles at first use, as before.  Seconds are the build's own compile
-    seconds (``compile_seconds``), bytes the compressed images (the pack file is about their sum).
-
-    ``first``: request keys (:func:`request_key`) of the default doors, kept before any other whatever their seconds
-    per byte.  Ranked by seconds per byte alone, the default ``gpuwm run --wrfinput`` start's Noah soil
-    initialisation image (5.9 MB, low seconds per byte) fell out of the wheel share once the adjoint, LES, TEMPO and
-    HRRR doors were recorded, and a fresh install without the whole pack compiled it at its first default run for
-    about 33 s (3.0.8).  Refused when the default doors alone do not fit.
-    """
+def scored_groups(rows, first):
+    """``(holds a default door's request, compile seconds per byte, image bytes, rows)`` of every set of rows that
+    stands or falls together, the default doors' first, then by what a shipped byte saves."""
     parent = list(range(len(rows)))
 
     def find(i):
@@ -117,6 +109,23 @@ def trimmed(rows, max_bytes, first=frozenset()):
         door = any(request_key(row) in first for row in members)
         scored.append((door, seconds / max(size, 1), size, members))
     scored.sort(key=lambda item: (not item[0], -item[1]))
+    return scored
+
+
+def trimmed(rows, max_bytes, first=frozenset()):
+    """The rows of the requests that save the most first-run compile seconds per shipped byte, within ``max_bytes``.
+
+    A request's images for every architecture, and a CuPy-route row and the raw row that share its image, are kept
+    or dropped together; a dropped request compiles at first use, as before.  Seconds are the build's own compile
+    seconds (``compile_seconds``), bytes the compressed images (the pack file is about their sum).
+
+    ``first``: request keys (:func:`request_key`) of the default doors, kept before any other whatever their seconds
+    per byte.  Ranked by seconds per byte alone, the default ``gpuwm run --wrfinput`` start's Noah soil
+    initialisation image (5.9 MB, low seconds per byte) fell out of the wheel share once the adjoint, LES, TEMPO and
+    HRRR doors were recorded, and a fresh install without the whole pack compiled it at its first default run for
+    about 33 s (3.0.8).  Refused when the default doors alone do not fit.
+    """
+    scored = scored_groups(rows, first)
     doors = sum(size for door, _rate, size, _members in scored if door)
     if doors > max_bytes:
         raise SystemExit(f"the default doors' images alone are {doors:,} B, over --max-bytes {max_bytes:,}")
@@ -126,6 +135,41 @@ def trimmed(rows, max_bytes, first=frozenset()):
             kept.extend(members)
             total += size
     return kept
+
+
+def fitted(rows, limit, first, output, identity):
+    """Write the share of ``rows`` whose grouped file is at most ``limit`` bytes, the default doors' requests first.
+
+    The grouped size of a cut is known only once it is written, so the image budget is corrected by the ratio measured
+    on the last cut until the file is within 1.5 % under the limit.  Refused when the default doors alone are over it.
+    """
+    from gpuwm.kernel_pack import write
+    scored = scored_groups(rows, first)
+    everything = sum(size for _door, _rate, size, _members in scored)
+    doors = sum(size for door, _rate, size, _members in scored if door)
+    budget, best, kept = min(everything, max(doors, 2 * limit)), None, None
+
+    def cut(image_bytes):
+        nonlocal kept
+        kept = trimmed(rows, image_bytes, first)
+        write(output, identity, kept, grouped=True, first=lambda row: request_key(row) in first)
+        return output.stat().st_size
+
+    for _attempt in range(6):
+        size = cut(budget)
+        if size <= limit and (best is None or len(kept) > len(best)):
+            best = kept
+        if budget <= doors or (size <= limit and (budget >= everything or size >= 0.985 * limit)):
+            break
+        budget = min(everything, max(doors, int(budget * limit / size * 0.995)))
+    if best is None:
+        size = cut(doors)
+        if size > limit:
+            raise SystemExit(f"the default doors' images alone make a {size:,} B file, over --max-file-bytes {limit:,}")
+        best = kept
+    if best is not kept:
+        write(output, identity, best, grouped=True, first=lambda row: request_key(row) in first)
+    return best
 
 
 def unit_sources():
@@ -185,7 +229,7 @@ DOOR_MANIFEST = Path(__file__).resolve().parent / "firstrun_doors.json"
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--recordings", type=Path, nargs="+", required=True,
+    parser.add_argument("--recordings", type=Path, nargs="+", default=[],
                         help="GPUWM_AOT_RECORD catalogs written in this environment")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--workers", type=int)
@@ -202,12 +246,31 @@ def main():
                         help="write the --first requests into the door manifest (default tools/firstrun_doors.json)")
     parser.add_argument("--doors", nargs="*", default=[],
                         help="the commands the --first recordings ran, as the manifest names them")
+    parser.add_argument("--grouped", action="store_true",
+                        help="write the images in groups (gpuwm.kernel-pack/v2), the --first requests' groups first")
+    parser.add_argument("--max-file-bytes", type=int,
+                        help="with --grouped: cut the share so that the pack file is at most this many bytes")
+    parser.add_argument("--regroup", type=Path,
+                        help="write every row of this finished pack to --output in groups, and build nothing")
     args = parser.parse_args()
+    if not args.recordings and not args.regroup:
+        parser.error("--recordings is required")
+    if args.max_file_bytes and not args.grouped:
+        parser.error("--max-file-bytes needs --grouped")
+    if args.regroup and not args.output:
+        parser.error("--regroup needs --output")
     args.recordings = [*args.recordings, *(path for path in args.first if path not in args.recordings)]
     from gpuwm import kernel_aot as aot
     from gpuwm.kernel_aot_build import build
-    from gpuwm.kernel_pack import read, write
+    from gpuwm.kernel_pack import alone, read, write
     identity = aot.compiler_identity()
+    if args.regroup:
+        rows = read(args.regroup, identity)
+        doors = {request_key(request) for request in door_requests(args.first, identity)}
+        write(args.output, identity, rows, grouped=True, first=lambda row: request_key(row) in doors)
+        print(json.dumps({"entries": len(rows), "output": str(args.output), "bytes": args.output.stat().st_size,
+                          "from_bytes": args.regroup.stat().st_size, "compiler": identity}, sort_keys=True))
+        return
     packs = shipped_without_firstrun(identity)
     entries, skipped, snapshots = {}, {"served": 0, "unsupported_route": 0, "unbound_headers": 0}, {}
     for catalog in args.recordings:
@@ -229,7 +292,7 @@ def main():
     output = args.output or aot.unit_pack_path("firstrun", identity)
     if args.from_pack:
         wanted = {request_key(aot.recipe(entry)) for entry in entries.values()}
-        rows = [row for row in read(args.from_pack, identity) if request_key(row) in wanted]
+        rows = [alone(row) for row in read(args.from_pack, identity) if request_key(row) in wanted]
         result = {"modules": len(wanted), "reused_from": str(args.from_pack), "entries": len(rows)}
     else:
         with tempfile.TemporaryDirectory() as work:
@@ -249,7 +312,13 @@ def main():
     # carry the build host's install path either.
     for row in rows:
         row["effective_compile"]["options"] = aot.portable_options(row["effective_compile"]["options"])
-    write(output, identity, rows)
+    if args.max_file_bytes:
+        built = len(rows)
+        rows = fitted(rows, args.max_file_bytes, first, output, identity)
+        result.update(trimmed_from=built, entries=len(rows), file_bytes=output.stat().st_size,
+                      door_rows=sum(request_key(row) in first for row in rows))
+    else:
+        write(output, identity, rows, grouped=args.grouped, first=lambda row: request_key(row) in first)
     print(json.dumps(dict(result, output=str(output), skipped=skipped, compiler=identity), sort_keys=True))
 
 

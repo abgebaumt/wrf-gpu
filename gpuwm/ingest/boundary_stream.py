@@ -2820,6 +2820,12 @@ class PreparedTreeWriter:
     def _stop_heartbeat(self, *, final: str) -> None:
         if self._heartbeat is not None:
             self._heartbeat.stop(final=final)
+            # Joined, not dropped: a thread whose last reference goes on
+            # another thread while it exits is detached there by CPython,
+            # and glibc before 2.40 (BZ #19951; the live image has 2.39)
+            # can read freed memory in that pthread_detach.  The beat loop
+            # wakes at once on the stop, so the join waits one file write.
+            self._heartbeat.join()
             self._heartbeat = None
 
 

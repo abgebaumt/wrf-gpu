@@ -262,6 +262,18 @@ def _row(row, where, donors, roster_hours, *, fallback=False):
         _row(row["fallback"], f"{where}.fallback", donors, roster_hours, fallback=True)
 
 
+#: Row keys that name or schedule a member without changing what it computes.
+_WORDS_ONLY = ("id", "label", "keepForLag", "fallback", "hours")
+
+
+def _member_key(row, centre):
+    """What a row computes, for refusing a member counted twice: its start resolved, no words."""
+    computed = {key: value for key, value in row.items() if key not in _WORDS_ONLY and value is not None}
+    if computed.get("start") == "centre" and row.get("engine") in centre:
+        computed["start"] = centre[row["engine"]]
+    return json.dumps(computed, sort_keys=True)
+
+
 def validate(document):
     """The validated :class:`Roster` of ``document``, or a :class:`RosterError` naming the field."""
     _keys(document, "document", ("schema", "roster", "cycle", "hours", "place", "centre", "hex",
@@ -343,6 +355,16 @@ def validate(document):
         if row["engine"] == "reuse":
             _require(row["from"]["row"] in seen, f"rows[{number}].from.row",
                      f"names {row['from']['row']!r}, which is not a row of this roster")
+    # Two rows that differ only in their words are one member counted twice.  THE BREAKAGE THIS
+    # PREVENTS: a regional row copied under a new id (same start, edges, anomaly and seed) ran as a
+    # second member, because its anomaly declaration names its row and so differed by digest.
+    members = {}
+    for number, row in enumerate(rows):
+        key = _member_key(row, centre)
+        _require(key not in members, f"rows[{number}]",
+                 f"is the same member as {members.get(key)!r} (only its id, label, length or fallback "
+                 "differ); give it its own start, edges, perturbation, stochastic seed or physics")
+        members[key] = row["id"]
     if "lattice" in document:
         _keys(document["lattice"], "lattice", ("kind", "mask"), ("kind",))
         _require(document["lattice"]["kind"] == "regional-domain", "lattice.kind", 'must be "regional-domain"')

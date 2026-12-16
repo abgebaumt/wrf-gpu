@@ -23,6 +23,7 @@ pub mod dynamics;
 pub mod emit;
 pub mod hinterp;
 pub mod metfile;
+pub mod one_ice;
 pub mod soil;
 pub mod ruc;
 pub mod aerosol;

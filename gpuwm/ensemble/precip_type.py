@@ -45,8 +45,9 @@ NBM_INDEX = "snowlr_index.json"
 #: the step ends, ready or refused). A frame after the start waits for the index while it is there, so the first
 #: intervals are not added up without their ratio: a total missing one interval stays missing for the whole run.
 NBM_PENDING = "snowlr_pending"
-#: The longest one run's collector waits for the step (it fetches every step at once, about 10 s).
+#: The longest one run's collector waits for the step for one grid (it fetches every step at once, about 10 s).
 NBM_WAIT_SECONDS = 180.0
+#: The (folder, grid key) pairs already waited for: each grid of a nested run waits for its own index once.
 _NBM_WAITED = set()
 #: nvrtc options of the type kernel (see SavedFramePrecipType._kernel).
 KERNEL_OPTIONS = ("--std=c++17", "--fmad=false")
@@ -98,13 +99,25 @@ def nbm_grid_key(latitude, longitude):
     return digest.hexdigest()[:16]
 
 
-def _await_nbm_step(directory, valid):
-    """Wait, once per folder and at most NBM_WAIT_SECONDS, for the NBM step to write its index, when the caller
-    has marked it pending and ``valid`` (unix seconds) is after the run's start (the start frame needs no ratio)."""
+def _await_nbm_step(directory, valid, key):
+    """Wait, once per grid and at most NBM_WAIT_SECONDS, for the NBM step to write the index of the grid ``key``
+    (``snowlr_index-<key>.json``), when the caller has marked the step pending, ``valid`` (unix seconds) is after
+    the run's start (the start frame needs no ratio) and that index is not there yet.
+
+    THE BREAKAGE THIS PREVENTS (nested runs; found on a recorded run, 14 Dec 2026, an HRRR 17Z wofs ensemble with
+    d01 3 km 172 x 142 and d02 1 km 456 x 366): a nested run's domains share the folder, and each grid's index is
+    written when the box's step has that grid's first frame, which for a nest lands after its parent's (on that run the
+    nest's first outputs came 21 to 32 s after the parent's). The wait was once per folder and only for the mark, so the
+    parent, its own index written, waited on the nest's step, and the nest, asked after the parent had waited, did not
+    wait: it read the folder's index (the parent's), found another grid and added up its first interval without a ratio,
+    which leaves its NBM-ratio snowfall missing for the whole run. Now each grid waits once, for its own index, while
+    the mark is there, as rw_soundings does (rw-soundings nbm.rs ``index``)."""
     import time
-    pending = directory / NBM_PENDING
-    if str(directory) in _NBM_WAITED:
+    own = directory / f"snowlr_index-{key}.json"
+    waited = (str(directory), key)
+    if waited in _NBM_WAITED or own.is_file():
         return
+    pending = directory / NBM_PENDING
     try:
         start = int(pending.read_text().strip())
     except (OSError, ValueError):
@@ -112,11 +125,11 @@ def _await_nbm_step(directory, valid):
     if valid <= start:
         return
     deadline = time.monotonic() + NBM_WAIT_SECONDS
-    # Until the step has ended (the caller removes the mark after rw_nbm_slr exits), not until an index file
-    # appears: one being written may not parse yet.
-    while time.monotonic() < deadline and pending.is_file():
+    # Until this grid's index is written (rw_nbm_slr writes it whole, by rename) or the step has ended (the caller
+    # removes the mark after the last rw_nbm_slr exits, ready or refused).
+    while time.monotonic() < deadline and pending.is_file() and not own.is_file():
         time.sleep(0.2)
-    _NBM_WAITED.add(str(directory))
+    _NBM_WAITED.add(waited)
 
 
 def nbm_ratio_plane(latitude, longitude, valid_time, directory=None):
@@ -132,8 +145,8 @@ def nbm_ratio_plane(latitude, longitude, valid_time, directory=None):
     else:
         from datetime import datetime, timezone
         valid = int(datetime.strptime(str(valid_time), "%Y-%m-%d_%H:%M:%S").replace(tzinfo=timezone.utc).timestamp())
-    _await_nbm_step(Path(directory), valid)
     key = nbm_grid_key(latitude, longitude)
+    _await_nbm_step(Path(directory), valid, key)
     # This grid's own index first (a nested run's domains share the folder: rw_nbm_slr writes
     # snowlr_index-<grid>.json for each), else the folder's.
     index = None

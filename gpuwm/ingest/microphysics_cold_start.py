@@ -86,7 +86,9 @@ def source_absent_microphysics(cfg):
         # the paired analysed mass is zero. For mp=28, real.exe seeds the
         # number where mass is positive (cold_start_seeded_numbers below).
         # WRF v4.7.1 module_initialize_real.F:4801-4804 excludes mp=38
-        # from that block, so its initial numbers remain zero everywhere.
+        # from that block: in exact mode its initial numbers remain zero
+        # everywhere, and correct-mode HN1 seeds them as for TEMPO, with its
+        # graupel number and volume.
         #
         # nwfa/nifa (and the two 2-D emission fields) are deliberately NOT
         # here.  Their initial condition is not "absent from the analysed
@@ -119,8 +121,9 @@ def source_absent_microphysics(cfg):
     named = _named_scheme(mp)
     if named is not None:
         # A named scheme: every moment species starts at exact zero (the
-        # allocation value); the scheme's own entry block and its adapter's
-        # first-call graupel seeding fill them from the analysed masses.
+        # allocation value).  TEMPO's numbers and its graupel volume are then
+        # seeded where their mass is positive (cold_start_seeded_numbers
+        # below).
         # The aerosol tracers are owned by the aerosol initialisation, as
         # for mp=28.
         wrf_names = {"nc": "QNCLOUD", "nr": "QNRAIN", "ni": "QNICE",
@@ -131,7 +134,7 @@ def source_absent_microphysics(cfg):
 
 
 def cold_start_seeded_numbers(cfg):
-    """Number moments a Thompson cold start seeds from their analysed mass.
+    """Number moments a cold start seeds from their analysed mass.
 
     Returns ``{state number field: (paired state mass field, seed receipt
     key)}``.  :func:`source_absent_microphysics` gives the ALLOCATION value
@@ -165,10 +168,26 @@ def cold_start_seeded_numbers(cfg):
             seeded["ni"] = ("qi", "ice_number_seed")
             seeded["ns"] = ("qs", "snow_number_seed")
             seeded["ng"] = ("qg", "graupel_number_seed")
-    # Named schemes seed nothing here: their own entry blocks set every
-    # number moment from its mass under the scheme's assumed distribution
-    # and their adapters seed graupel
-    # number and volume from graupel mass on the first call.
+    from gpuwm.boundary_fields import (
+        HANDOVER_SEEDED_NUMBERS, cold_start_number_pairs,
+        handover_graupel_moments)
+    if mp in HANDOVER_SEEDED_NUMBERS:
+        # TEMPO (900): real.exe seeds it nothing, and its first call sizes a
+        # cloud, rain or ice mass with no number at its own limits, so under
+        # HN1 it takes Thompson's three seeds and TEMPO's own single-moment
+        # graupel number and volume (gpuwm.boundary_fields).  Off in exact
+        # mode and in a strict WRF process, where its first call seeds the
+        # graupel pair at one 5 mm size.  Thompson graupel-hail (38) the
+        # same, with its own graupel relation; its first call leaves the pair
+        # at 25.4 mm and 800 kg m^-3.  P3 (50 to 53) and ISHMAEL (55) take the
+        # same seeds for the numbers they carry.
+        keys = {"nc": "droplet_number_seed", "nr": "rain_number_seed",
+                "ni": "ice_number_seed"}
+        for mass, number in cold_start_number_pairs(cfg):
+            seeded[number] = (mass, keys[number])
+        for moment, key in zip(handover_graupel_moments(cfg),
+                               ("graupel_number_seed", "graupel_volume_seed")):
+            seeded[moment] = ("qg", key)
     return seeded
 
 

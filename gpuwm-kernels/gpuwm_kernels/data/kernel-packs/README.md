@@ -97,22 +97,29 @@ derivative-only options), on a real 3 km start (`--wrfinput`, exact and held)
 and on the LES case, `gpuwm run` on a real 3 km start (default suite and
 SA-TKE-EDMF with GFS SAS), and `gpuwm go` on 3 km domains with the
 `gpuwm domain` default suite, TEMPO and the HRRR suite. It
-rides the unit-family route above, with the same checks. The 13.2.86 and
-12.8.93 files are in this folder, the 13.4.92 and 12.9.86 files in
-gpuwm-kernels-startup, so each wheel stays under PyPI's 100 MB file limit. The
-four whole packs are 325 MB, so each wheel file holds a share (`--max-bytes`:
-19,900,000 image bytes for 13.2.86, 19,700,000 for 12.8.93, 14,450,000 for
-13.4.92 and 16,450,000 for 12.9.86, which keeps each wheel under 100,000,000 B):
-first every request of the default door (`--first`, its recording: `gpuwm go` on
-a `gpuwm domain` default-suite domain; `tools/firstrun_doors.json` lists them and
-`tests/test_kernel_pack_fresh_resolve.py` checks the shipped packs hold them
-alone), then the requests with the most build compile seconds per byte, among
-them those of `gpuwm run --wrfinput` on a real 3 km start. Since 3.0.13 the two
-doors together need 22 to 31 MB of images per compiler, more than a wheel file can
-carry beside the other packs, so the `gpuwm run --wrfinput` door is served whole
-only by the whole pack. That
-door compiles nothing on a fresh install without the whole pack; the other doors
-fetch it as below, and the run says in one line which it uses. The manifest names the kernel unit of each
+rides the unit-family route above, with the same checks. Since 3.0.16 the four files are in gpuwm-kernels-startup and
+the 13.4.92 compiler pack is in this folder (the loader looks for each compiler-bound file in both companions), so each
+wheel stays under PyPI's 100,000,000 byte file limit. These files, the whole packs and the 13.4.92 compiler pack hold
+their images in groups (`gpuwm.kernel-pack/v2`, docs/kernel_packs.md), about half the bytes of images compressed one by
+one. A wheel file holds a share of its whole pack: every request of the default doors first (`--first`, their
+recordings; `tools/firstrun_doors.json` lists them and `tests/test_kernel_pack_fresh_resolve.py` checks the shipped packs
+hold them alone), then the requests with the most build compile seconds per byte, up to `--max-file-bytes`. The PyTorch
+check's images (its adjoint units) are too many for the wheels beside the forecast doors: a share holds what fits of them,
+and the whole pack, which a first PyTorch run fetches from the release's assets, holds them all:
+
+| NVRTC | bytes | default doors held whole |
+|---|---|---|
+| 13.4.92 | 20,125,656 | `gpuwm go` from HRRR, `gpuwm go` from GFS and `gpuwm run --wrfinput` |
+| 13.2.86 | 23,827,884 | `gpuwm go` from HRRR, `gpuwm go` from GFS and `gpuwm run --wrfinput` |
+| 12.9.86 | 22,500,176 | `gpuwm go` from HRRR, `gpuwm go` from GFS and `gpuwm run --wrfinput` |
+| 12.8.93 | 25,518,460 | `gpuwm go` from HRRR, `gpuwm go` from GFS and `gpuwm run --wrfinput` |
+
+`gpuwm go` is one command on a 3 km domain of the `gpuwm domain` default suite; from HRRR it starts with HRRR's own
+vertical motion and particle numbers. `gpuwm run --wrfinput` is a real 3 km case. The `gpuwm go` recordings were made
+on cards of 32 GB and 24 GB. The MYNN boundary layer, the acoustic step, the advection and the boundary relaxation are
+compiled for the number of columns a card takes at once, so a domain of another size still compiles those few kernels at
+its first run. Rows whose source only an earlier tree's kernel unit made leave every pack at each rebuild.
+The manifest names the kernel unit of each
 request whose source is a unit's plain source, and the same test fails when the tree's source of a door unit no
 longer makes the listed request: re-record the doors and rebuild every pack that holds the unit (in 3.0.8 the
 HAILCAST column workspace changed `hail.cu`, whose images sat in the 13.4.92 compiler-profile pack, the CUDA 12

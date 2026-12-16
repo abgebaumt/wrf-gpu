@@ -219,10 +219,17 @@ def test_rk3_graph_restart_scratch_classified():
     assert classify_scratch_slot("rk3g_phy_ex_rqnwfa") == "rebuild"
 
 
-def test_rk3_graph_adaptive_dt_specified_matches_eager(monkeypatch):
+@pytest.mark.parametrize("qv_mass", ["standard", "step_start"])
+def test_rk3_graph_adaptive_dt_specified_matches_eager(monkeypatch, qv_mass):
     from gpuwm.core import dycore, rk3_graph
 
     s_ref, cfg_ref = _make_domain(specified=True, use_theta_m=0)
+    cfg_ref = dataclasses.replace(cfg_ref, qv_relaxation_mass=qv_mass)
+    alternate = "standard" if qv_mass == "step_start" else "step_start"
+    other = dataclasses.replace(cfg_ref, qv_relaxation_mass=alternate)
+    # A graph captures the pointers for the vapor and mass pair.
+    assert (rk3_graph._lbc_step_info(s_ref, cfg_ref)[1]
+            != rk3_graph._lbc_step_info(s_ref, other)[1])
     s_gr, cfg_gr = _clone_state(s_ref, cfg_ref), dataclasses.replace(cfg_ref)
 
     bdt = float(cfg_ref.dt)

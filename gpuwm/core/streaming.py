@@ -3259,8 +3259,19 @@ class StreamedDomain:
             self._run.fill_scratch(key, 1, plane=1)
         return True
 
-    def impose_clock(self, seconds: float) -> None:
+    def impose_clock(self, seconds: float, *,
+                     start_offset: float | None = None) -> None:
         """Set the DOMAIN clock the next sweep imposes on every tile.
+
+        ``start_offset`` is the model second the domain itself started at
+        (``state.domain_start_offset``, set from the same integer ticks).
+        Physics numbers a domain's steps from it: WRF's ITIMESTEP is 1 on a
+        nest's first step, whenever that is.  The tiles are handed it with
+        the clock, because without it each slab of a nest born at 300 s
+        numbered its first 5 s step 61: the first-step radiation, surface
+        and boundary-layer calls were skipped or taken as later ones, and
+        every cell of the nest left the one-card forecast within its first
+        minute (2 m temperature by up to 2.1 K in five, on a 1 km nest).
 
         ``gpuwm.core.clock`` is the calendar authority for a resident domain:
         ``execute_experiment`` calls ``refresh_model_time`` before and after
@@ -3303,8 +3314,11 @@ class StreamedDomain:
 
         bind_streamed_clock(self.scalars, source_store, seconds)
         self.scalars["elapsed_seconds"] = float(seconds)
+        if start_offset is not None:
+            self.scalars["domain_start_offset"] = float(start_offset)
         if getattr(self, "ranked", False):
-            self._run.impose_domain_clock(seconds)
+            self._run.impose_domain_clock(seconds, **(
+                {} if start_offset is None else {"start_offset": start_offset}))
             if "_nwp_itimestep" in self.scalars:
                 self._run.impose_nwp_itimestep(self.scalars["_nwp_itimestep"])
 
@@ -4709,6 +4723,7 @@ def prime_lazy_carriers(state, cfg) -> tuple:
     if prime_refl_10cm(state, cfg):
         primed.append(REFL_STORE_KEY)
     primed.extend(prime_hmix_k_diag(state, cfg))
+    primed.extend(prime_hail_size(state, cfg))
     driver = getattr(state, "physics", None)
     cumulus = getattr(driver, "cumulus_callable", None)
     ensure = getattr(cumulus, "ensure_trigger_history", None)
@@ -4718,6 +4733,38 @@ def prime_lazy_carriers(state, cfg) -> tuple:
         primed.extend(f"cumulus/{name}" for name in sorted(CUMULUS_CALLABLE_ARRAYS)
                       if getattr(cumulus, name, None) is not None)
     return tuple(primed)
+
+
+def prime_hail_size(state, cfg) -> tuple:
+    """Make hail-aware Thompson's size rows before the store is sized.
+
+    GRAUPEL_MVD, GRAUPEL_MVD_MAX and GRAUPEL_DENSITY (mp_physics = 38) are
+    written by ``stash_hail_size`` into three scratch slots at initialization
+    and at every output-due reflectivity call, and nothing reads them back,
+    so the transport carries them as output-only diagnostics
+    (tilestream.output._DIAGNOSTIC_PRODUCERS).  The store and every tile
+    buffer must hold them before the first sweep, or the inventories differ
+    and the first frame cannot be published.
+
+    Made by the scheme's own ``stash_hail_size`` rather than as zeros: on a
+    domain or a prepared slab that the initialization did not stash, these
+    are the analysis-time values the first frame publishes; a tile buffer's
+    values are replaced by the store's window at its first gather.  A state
+    that already holds them is left as it is (its values are the run's).
+    """
+    if state is None or not hasattr(state, "existing_scratch"):
+        return ()
+    from gpuwm.config import THOMPSON_AEROSOL_FAMILY
+    family = THOMPSON_AEROSOL_FAMILY.get(int(getattr(cfg, "mp_physics", 0) or 0))
+    if family is None or not family.hail_aware:
+        return ()
+    from gpuwm.io.history_layout import THOMPSON_HAIL_SIZE_DIAGNOSTICS
+    if all(state.existing_scratch(slot) is not None
+           for _, slot in THOMPSON_HAIL_SIZE_DIAGNOSTICS):
+        return ()
+    from gpuwm.core.thompson_aerosol_state import stash_hail_size
+    stash_hail_size(state)
+    return tuple(f"diag/{name}" for name, _ in THOMPSON_HAIL_SIZE_DIAGNOSTICS)
 
 
 def prime_coordinate_reference(state, cfg) -> tuple:
@@ -5064,6 +5111,16 @@ def attach(state, cfg, decision: StreamingDecision, *, tile_state_factory,
             "holds radiation-time state no tile carries, so it cannot run "
             "streamed.  Run this domain resident ([tiles] mode = 'off'), or "
             "set slope_rad = 0.")
+    for key, reads in (
+            ("cloud_shadow_3d", "the ray to the sun crosses up to a hundred "
+             "kilometres of neighbouring columns at a low sun"),
+            ("pbl3d_opt", "the turbulence terms read the neighbouring columns' "
+             "QKE, which no tile halo carries")):
+        if int(getattr(cfg, key, 0) or 0) == 1:
+            raise StreamingRefused(
+                f"grid_id = {int(getattr(cfg, 'grid_id', 0))} sets {key} = 1: "
+                f"{reads}, so it cannot run streamed.  Run this domain resident "
+                f"([tiles] mode = 'off'), or set {key} = 0.")
     # sf_surface_mosaic = 1 streams: prepared_tile_state_factory builds each
     # buffer's land-use tiles with the initialization door's own builder
     # (_attach_tile_noah_mosaic) and the carrier gather fills them from the
@@ -8728,11 +8785,30 @@ def _decide_tree(nodes, options=None, *, machine=None,
                           allow_resident=gid not in forced_stream)
         if decision.stream and reserve:
             budget_before = int(decision.budget_bytes or 0)
-            tile_machine = reduced(spent + overhead_offset + int(reserve),
-                                   host_spent, own_transient)
+            def within(held):
+                return decide(cfg, node_options,
+                              machine=reduced(spent + overhead_offset + int(held),
+                                              host_spent, own_transient),
+                              allow_resident=gid not in forced_stream)
             try:
-                decision = decide(cfg, node_options, machine=tile_machine,
-                                  allow_resident=gid not in forced_stream)
+                try:
+                    decision = within(reserve)
+                except _CannotPlan():
+                    # A domain under mode 'on' always streams, and its floor
+                    # above is its resident price wherever that fits the card.
+                    # Where that leaves this domain no tile, hold what the
+                    # domains below can stream in instead.  Breakage (3 km
+                    # 960x960 d01 over a 301x301 d02, mode 'on', 9 GiB): the
+                    # resident 2.42 GiB of d02 was held and the tree refused,
+                    # while 8.5 GiB and 9.5 GiB both ran.
+                    floor = _tree_reservations(
+                        nodes, claim_budget, per_domain, machine=machine0,
+                        forced_stream=frozenset(forced_stream) | {
+                            int(n.cfg.grid_id) for n, o in zip(nodes, per_domain)
+                            if o.mode == "on"})[len(decided)][0]
+                    if floor >= reserve:
+                        raise
+                    decision, reserve = within(floor), floor
             except _CannotPlan() as exc:
                 raise StreamingRefused(
                     f"d{gid:02d} streams, and the domains still undecided "
@@ -8758,7 +8834,16 @@ def _decide_tree(nodes, options=None, *, machine=None,
             from gpuwm.core.nest_stream import corridor_claim_bytes
 
             corridor = corridor_claim_bytes(node, decision=decision)
-            if (decision.stream and node_options.mode == "auto"
+            # Mode 'on' under a declared budget reserves it too: the check
+            # below refuses a tree over that budget, so a child tile chosen
+            # without its corridor refused a run that fits.  Breakage (3 km
+            # d01 over a 1 km d02, gpuwm run --met-em --tiles on
+            # --tiles-vram-gib 8): "The tiled tree needs 8,667,194,786 bytes
+            # ... against a budget of 8,589,934,592", while --tiles auto
+            # planned the same tree inside the same 8 GiB.
+            if (decision.stream
+                    and (node_options.mode == "auto"
+                         or options.vram_budget_bytes is not None)
                     and node_options.tile_nx is None and consults_planner
                     and tree_overhead + spent + claim + corridor + reserve > total_budget):
                 # Packed per-buffer coupling belongs beside this child's tile,

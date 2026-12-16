@@ -263,7 +263,8 @@ def _pbl_options(options):
                  # Correct-mode MY1 (gpuwm/core/mynn_pbl_v61.py): the member
                  # wrapper passes it only where it runs, at wrf_461.
                  "mynn_fixes_v61": False,
-                 "mynn_boulac_down_sign": False}
+                 "mynn_boulac_down_sign": False,
+                 "mynn_column_mass": False}
     allowed = set(fixed) | set(selectors) | {"bl_mynn_mixlength"}
     if set(options) - allowed:
         raise ValueError(f"MYNN PBL batch has no bound argument for {sorted(set(options) - allowed)}")
@@ -279,6 +280,10 @@ def _pbl_options(options):
         raise ValueError("MYNN PBL mynn_boulac_down_sign must be bool; another type binds no BouLac length form")
     if result["mynn_boulac_down_sign"] and result["bl_mynn_version"] not in ("wrf_461", "gsd_41"):
         raise ValueError("MYNN PBL mynn_boulac_down_sign is compiled into the wrf_461 and gsd_41 length kernels only")
+    if type(result["mynn_column_mass"]) is not bool:
+        raise ValueError("MYNN PBL mynn_column_mass must be bool; another type binds no transport form")
+    if result["mynn_column_mass"] and result["bl_mynn_version"] == "wrf_461":
+        raise ValueError("MYNN PBL mynn_column_mass changes nothing in the wrf_461 unit; the batch would claim it")
     cloud = result["bl_mynn_cloud_tendency_form"]
     if type(cloud) is not str or cloud not in ("wrf_461", "gsd_41"):
         raise ValueError("MYNN PBL cloud tendency form must be wrf_461 or gsd_41")
@@ -432,7 +437,9 @@ def prepare_mynn_pbl_column_batch(atmosphere, fields, *, w, members, ny, nx,
         "transient_reserved_bytes": mynn_pbl_transient_bytes(
             nz=nz, column_chunk=chunk, bl_mynn_version=options["bl_mynn_version"]),
         "defines": ([] if options["bl_mynn_version"] == "wrf_461" else [["MYNN_GSD41", 1]])
-            + ([["MYNN_BOULAC_DOWN_SIGN", 1]] if options["mynn_boulac_down_sign"] else []),
+            + ([["MYNN_BOULAC_DOWN_SIGN", 1]] if options["mynn_boulac_down_sign"] else [])
+            + ([["MYNN_COLUMN_MASS", 1]]
+               if options["mynn_column_mass"] and options["bl_mynn_version"] == "gsd_41" else []),
         "workspace_slots": len(buffers) - len(outputs),
         **_source_receipt("mynn_pbl", mynn_pbl_step, entry="ordinary MYNN wrapper column sequence")}
     return launch

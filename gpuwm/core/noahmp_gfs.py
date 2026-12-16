@@ -20,6 +20,14 @@ OPTIONS.  The GFS v17 option set (the lsm 2 block of the CCPP SCM namelist input
 the compiler drops every branch GFS does not take.  Only this verified set is accepted unless
 ``allow_unverified_options`` is given.
 
+LAND HEAT.  With GFS v17's words the pinned source closes the canopy of short vegetation in full sun: 60 to 85 C
+skin on dry afternoon land.  NOAA's own compiled Fortran does the same on the same columns, so this is the scheme,
+not the port.  The kernel carries one correction under the option word HEAT, in the form NOAA's source uses for the
+same quantity elsewhere (LAND_HEAT in tools/noahmp_gfs/f2cu_noahmp.py names the lines): the Jarvis canopy resistance
+takes the lowest-level air temperature, as the same form in Noah's sflx.f does, not the leaf's.  The thermal
+roughness is NOAA's as written.  On in every fast-numerics run.  Strict numerics and ``GPUWM_GFS_V17_LAND_HEAT=0`` run the source as
+written, which is what the word-for-word figures below are of.
+
 PRECISION.  ``"f64"`` (strict): binary64, no contraction, the engine's glibc-equal exp/log/pow
 (glibc_flt64.cuh) and fdlibm log10 on it, so a call reproduces gfortran -O2 -fdefault-real-8 word for word on
 99.5 % of words of 2,048 real columns and to <= 3e-13 relative on the rest.  ``"f64-fast"``: binary64 with FMA and
@@ -33,6 +41,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -47,7 +56,34 @@ GFS_V17_OPTIONS = {
     "DVEG": 4, "CRS": 2, "BTR": 1, "RUN": 1, "SFC": 3, "FRZ": 1, "INF": 1, "RAD": 3, "ALB": 1, "SNF": 4,
     "TBOT": 2, "STC": 3, "TRS": 2, "DIAG": 2,
     "RSF": 4, "SOIL": 1, "PEDO": 1, "CROP": 0, "GLA": 2, "Z0M": 1,
+    # not a GFS word: the engine's land heat correction (LAND HEAT above)
+    "HEAT": 1,
 }
+
+#: The same words on the pinned source as NOAA wrote it: what the Fortran reference ran.
+SOURCE_OPTIONS = dict(GFS_V17_OPTIONS, HEAT=0)
+
+#: ``0`` runs the pinned source as written; unset, a fast-numerics run takes the land heat correction.
+LAND_HEAT_ENV = "GPUWM_GFS_V17_LAND_HEAT"
+
+
+def land_heat() -> bool:
+    """Whether this process runs Noah-MP with the land heat correction.  The forward, its binary32 forms and the
+    tangent-linear and adjoint all ask here, so a run's derivative is of the land its forecast ran."""
+    from gpuwm.core import regional_speed
+    raw = os.environ.get(LAND_HEAT_ENV, "").strip()
+    if raw not in ("", "0", "1"):
+        raise ValueError(f"{LAND_HEAT_ENV} takes 1 or 0, got {raw!r}")
+    strict = regional_speed.strict_requested()
+    if raw == "1" and strict:
+        raise ValueError(f"{LAND_HEAT_ENV}=1 is refused under strict numerics: those runs are NOAA's GFS v17 "
+                         "land model as written")
+    return raw == "1" if raw else not strict
+
+
+def suite_options() -> dict:
+    """The option words this process runs Noah-MP with."""
+    return dict(GFS_V17_OPTIONS if land_heat() else SOURCE_OPTIONS)
 
 #: Layer set-up GFS v17 runs (noahmpdrv_run: zsoil -0.1,-0.4,-1.0,-2.0 m; 3 snow layers; lsnowl -2).
 NSOIL, NSNOW, LSNOWL = 4, 3, -2
@@ -76,10 +112,10 @@ class NoahmpGFS:
         if precision not in ("f64", "f64-fast", "f32"):
             raise ValueError(f"GFS Noah-MP precision {precision!r}: use 'f64', 'f64-fast' or 'f32'")
         self.rt = np.float32 if precision == "f32" else np.float64
-        opts = dict(GFS_V17_OPTIONS)
+        opts = suite_options()
         if options:
             opts.update({k.upper(): int(v) for k, v in options.items()})
-        if opts != GFS_V17_OPTIONS and not allow_unverified_options:
+        if opts not in (GFS_V17_OPTIONS, SOURCE_OPTIONS) and not allow_unverified_options:
             raise ValueError("only the GFS v17 Noah-MP option set is verified against the Fortran reference; "
                              f"asked {opts}")
         self.options = opts

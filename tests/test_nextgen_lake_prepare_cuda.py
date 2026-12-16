@@ -101,6 +101,7 @@ class PreparedLakeTests(unittest.TestCase):
         whole, _ = self.component()
         continued, _ = self.component()
         a, b = self.driver(whole), self.driver(continued)
+        cp.cuda.get_current_stream().synchronize()  # the arrays above are ready before another stream reads them
         self.advance(a, stream)
         self.advance(a, stream)
         self.advance(b, stream)

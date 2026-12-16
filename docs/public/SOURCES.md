@@ -44,12 +44,14 @@ List the whole registry with `gpuwm prep --list-sources`, or one row with
 | `ecmwf-ens` | `ifs-ens`, `ecmwf-ensemble` | 3 h | f360 | global, one perturbed member (`p01`..`p50`) |
 | `aifs` | `aifs-v2`, `aifs-single` | 6 h | f360 | global |
 | `rap` | `rap-awip32` | 1 h | f051 | AWIPS 221, 349x277 Lambert at 32 km (North America) |
+| `rap13` | `rap-wrfprs` | 1 h | f051 (03/09/15/21Z), f021 otherwise | RAP's own 13 km grid, 953x834 rotated lat-lon (all of North America), 39 pressure levels; from 2021-04-26, and the 00 to 09Z runs from 2021-02-22 (experimental) |
+| `rap-native-na` | `rap-wrfnat` | 1 h | f051 (03/09/15/21Z), f021 otherwise | the same 13 km grid, 50 native hybrid levels; the same dates (experimental) |
 | `rap-native` | `rap-awp130bgrb` | 1 h | f051 | AWIPS 130, 451x337 Lambert at 13.545 km, 50 native hybrid levels (CONUS) |
 | `rrfs` | `rrfs-ops` | 1 h | f084 | 1799x1059 Lambert at 3 km (CONUS; HRRR's grid, measured identical) |
 | `rrfs-public` | `rrfs-retro`, `rrfs-retrospective` | 1 h | f084 | `rrfs`'s 3 km CONUS grid; NOAA's public RRFS v1 retrospectives only: 00/06/12/18Z cycles from 2023-07-01 to 2023-07-31, 2024-01-08 to 2024-02-08 and 2024-05-02 to 2024-05-31 (experimental) |
 | `hrrr-ak` | `hrrrak`, `hrrr-alaska` | 1 h | f048 (00/06/12/18Z), f018 otherwise | 1299x919 polar stereographic at 3 km (Alaska); cycles every 3 h from 2018-07-11 (experimental) |
 | `nam` | `nam-12km`, `nam12`, `nam-awphys` | 3 h | f084 | AWIPS 218, 614x428 Lambert at 12.19 km (CONUS); NOAA's AWS archive from 2021-09-16 00Z to the last NAM cycle, 2026-11-03 06Z (experimental) |
-| `nam218` | `nam-218`, `namanl` | 6 h | analysis only | AWIPS 218 analyses from 2012-01-01 to 2017-03-21 06Z, from NCAR's archive with NCEI as the second door; a series of analyses drives the boundaries (experimental). Later cycles are refused by name: the archive names them `.awphys00.tm00.grib2` and they carry a larger record set this release's decoder has not been checked against |
+| `nam218` | `nam-218`, `namanl` | 6 h | analysis only | AWIPS 218 analyses from 2012-01-01 to NAM's last run, 2026-11-03 06Z, from NCAR's archive, with NCEI as the second door from 2017-04-01; a series of analyses drives the boundaries (experimental). A window may not cross 2013-07-25 12Z, 2017-03-21 12Z or 2019-08-21 12Z, where the model's terrain changed |
 | `era5` | -- | 6 h | analysis only | global |
 | `era5-l137` | `era5-model-level`, `era5-ml` | 1 h | analysis only | global |
 | `20crv3` | `20cr`, `twentycrv3`, `20crv3-member` | 3 h | analysis only | global |
@@ -62,6 +64,18 @@ fields. The producer interpolates those levels horizontally onto AWIPS grid
 profiles carry analyzed cloud, ice, rain and aerosol number concentrations.
 The older `rap` pressure product remains a separate 32 km source with a
 50 hPa uppermost pressure level.
+
+`rap13` and `rap-native-na` read RAP on the grid the model runs on, which
+reaches Alaska, all of Canada, Mexico and the Caribbean, so a domain outside
+the CONUS can start from RAP at 13 km. `rap13` has the 39 pressure levels of
+`rap` (top 50 hPa) with the published specific humidity, and its start also
+reads the file's cloud, ice, rain, snow and graupel; its boundary rows carry
+water vapour. `rap-native-na` has the 50 hybrid levels of `rap-native`, with
+vertical velocity, the five condensates and the droplet, ice, rain and aerosol
+numbers. Each hour is about 90 MB (`rap13`) or 255 MB (`rap-native-na`): the
+fetch takes only the records the preparation reads, by the index beside each
+file. NOAA's archive holds no index beside `wrfnat` before April 2024, and
+those files (about 310 MB) are downloaded whole.
 
 ### Experimental dry ERA5 preparation
 
@@ -79,7 +93,7 @@ companion stock-WRF export refusal for `mp_physics=0` in its proof.
 The boundary cadence column is the default. `--cadence N` writes another
 spacing when the publisher posts every lead of the window at it and the
 source's preparation takes it: `gdas`, `icon-eu`, `icon-d2`, `icon-global`,
-`gefs`, `ecmwf-open-data`, `gem-gdps`, `hrrr-prs`, `rap`, `rrfs`, `aigfs`,
+`gefs`, `ecmwf-open-data`, `gem-gdps`, `hrrr-prs`, `rap`, `rap13`, `rrfs`, `aigfs`,
 `aigefs` and `aifs` take any whole multiple of the spacing their publisher
 posts (`icon-global` posts hourly to f078, then every 3 h), so
 `gpuwm domain --source gdas --hours 9 --cadence 3` writes
@@ -143,6 +157,11 @@ the native CF subset contract (`gpuwm/authorities/native-cf-fetch.v1.json`,
 not plan. `rrfs-ens`: `gpuwm fetch` downloads its public member subset,
 and the wizard does not plan it, because that column stops at 250 hPa and
 carries no land state (its registry row is `explicit_composition_required`).
+A preparation that composes a member with its deterministic companion
+(`gpuwm go`, `gpuwm prep`) composes one valid time per engine process, as
+`gpuwm source-intermediate` does, with as many engine workers as the host's
+available memory holds beside one valid time (`--preprocess-workers` names
+the count).
 `rrfs-ens-ak`, `rrfs-ens-hi` and `rrfs-ens-pr` are the same member subset on
 NOAA's other RRFS v1 domains, each with the deterministic RRFS run of the same
 domain as its companion: Alaska 1649x1105 polar stereographic at 2976 m,
@@ -158,7 +177,7 @@ wizard refuses them by that state.
 
 | how the bytes arrive | sources |
 |---|---|
-| table route (whole published objects, in parallel) | `hrrr-prs`, `hrrr-native`, `hrrr-ak`, `rap`, `rap-native`, `rrfs`, `rrfs-public`, `rrfs-ens`, `rrfs-ens-ak`, `rrfs-ens-hi`, `rrfs-ens-pr`, `nam`, `nam218`, `narr`, `gefs`, `gefs-v11`, `gefs-v11-flat`, `gefs-reforecast`, `gefs-reforecast-weekly`, `gefs-reforecast-land`, `ncep-r1-seaice`, `gfs-pressure`, `hafs-a`, `hafs-b`, `aigfs`, `aigefs`, `ecmwf-open-data`, `ecmwf-open-data-0p1`, `ecmwf-ens`, `aifs`, `icon-global`, `icon-eu`, `icon-d2`, `gem-gdps`, `gem-hrdps`, `gem-rdps` |
+| table route (whole published objects, in parallel) | `hrrr-prs`, `hrrr-native`, `hrrr-ak`, `rap`, `rap13`, `rap-native`, `rap-native-na`, `rrfs`, `rrfs-public`, `rrfs-ens`, `rrfs-ens-ak`, `rrfs-ens-hi`, `rrfs-ens-pr`, `nam`, `nam218`, `narr`, `gefs`, `gefs-v11`, `gefs-v11-flat`, `gefs-reforecast`, `gefs-reforecast-weekly`, `gefs-reforecast-land`, `ncep-r1-seaice`, `gfs-pressure`, `hafs-a`, `hafs-b`, `aigfs`, `aigefs`, `ecmwf-open-data`, `ecmwf-open-data-0p1`, `ecmwf-ens`, `aifs`, `icon-global`, `icon-eu`, `icon-d2`, `gem-gdps`, `gem-hrdps`, `gem-rdps` |
 | native CF subset (the publisher's own subsetting service) | `20crv3-cf` (NOAA PSL THREDDS, annual per-variable files) |
 | hand-written transport (publisher-side subsetting) | `gfs`, `gdas` (NOMADS grib-filter or the S3 archive), `hrrr` (`.idx` byte ranges, live-cycle wait), `era5` (the public ARCO Zarr store with no key, or a Copernicus CDS retrieval under your own key) |
 
@@ -238,7 +257,7 @@ sits on (61.7 m RMS apart at 400-800 m terrain in the Kentucky window on
 wrong at 134 mountain points of a 12 km Kentucky start where `nam218` and
 ERA5 agree within 0.5 hPa. `gpuwm domain` and `gpuwm prep` refuse it with
 that reason and name `--source era5 --era5-provider arco` (1940 on) and
-`--source nam218` (2012-01-01 to 2017-03-21 06Z).
+`--source nam218` (2012-01-01 to 2026-11-03 06Z).
 
 Adding a download route for one of them is a row in the route document
 plus the profile work its status names. It is not a new code path.

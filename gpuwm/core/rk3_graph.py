@@ -616,6 +616,7 @@ def _lbc_step_info(state, cfg):
     lbc_key = (
         "specified", id(iv_start), int(resident.external_reload_count),
         width, int(cfg.spec_zone), int(cfg.relax_zone),
+        getattr(cfg, "qv_relaxation_mass", "standard"),
     )
     return True, lbc_key, dtbc_start, dtbc_end, width, fcx, gcx, dev_iv
 
@@ -1586,6 +1587,7 @@ def run_rk3_core(
     struct_key = (
         cfg.nx, cfg.ny, cfg.nz, nsubs, cfg.diff_opt, cfg.km_opt,
         cfg.diff_6th_opt, cfg.damp_opt, cfg.specified, cfg.nested,
+        cfg.moist_mix6_off, cfg.rain_mix6_off,
         cfg.w_damping, cfg.mp_physics, cfg.use_theta_m,
         lbc_key, cfl_enabled, lbc_mod.fused_relaxation_enabled(),
         dycore_fast.acoustic_enabled(), dycore_fast.advection_enabled(),

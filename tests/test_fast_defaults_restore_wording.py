@@ -29,8 +29,9 @@ def test_regional_fast_page_states_the_restored_path_word_identical():
     assert "byte-identical" not in text
     assert ("With all of them off (`GPUWM_FAST_DEFAULTS=0` and none set) every history variable of a "
             "forecast is word-identical to one without them.") in text
-    assert ("Every history variable of that run is word-identical to 3.0.12's default run "
-            "(the files differ in the `GPUWM_VERSION` attribute).") in text
+    # 3.0.13 carried no default-on defect fix; a later release's stay on with the fast arithmetic off.
+    assert ("On 3.0.13 every history variable of that run is word-identical to 3.0.12's default run "
+            "(the files differ in the `GPUWM_VERSION` attribute). Defect fixes made since stay on.") in text
 
 
 def test_changelog_3013_carries_the_form_the_pages_follow():

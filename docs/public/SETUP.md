@@ -58,12 +58,12 @@ terminal, native weather processing, and remote-control workflows can run on a
 computer without a local CUDA installation.
 
 Only an intentionally viewer-only or remote-control installation should use
-`gpuwm[render]==3.0.15` without a GPU extra. It cannot execute local forecasts.
+`gpuwm[render]==3.0.16` without a GPU extra. It cannot execute local forecasts.
 
 ## Geography and offline setup
 
 `gpuwm setup --with-geog` stages native tools, physics tables and geography.
-The default geography set is about 2.7 GB to download and 34 GB unpacked.
+The default geography set is about 2.7 GB to download and 32 GB unpacked.
 Use `gpuwm fetch-geog --list` to inspect the datasets before downloading.
 `gpuwm fetch-geog --datasets wrf` stages only the regional set; the doctor
 can still report missing mesh geography for global workflows.
@@ -85,7 +85,7 @@ For a manual free-threaded environment:
 
 ```bash
 uv venv --seed --python 3.14t .venv
-.venv/bin/python -m pip install --prefer-binary 'gpuwm[all-cu12]==3.0.15'
+.venv/bin/python -m pip install --prefer-binary 'gpuwm[all-cu12]==3.0.16'
 ```
 
 On Windows, use `.venv\Scripts\python.exe` for the second line.

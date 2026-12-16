@@ -81,7 +81,17 @@ def prepare(state,cfg,atmosphere):
     if cfg.icloud==1 and mynn_bl_cloud_active(cfg.bl_pbl_physics,cfg.icloud_bl):
         from gpuwm.core.rrtmg_legacy import _adapter_kernel
         f=state.physics.fields
-        _adapter_kernel('rla_mynn')(((cfg.nz*n+127)//128,),(128,),
+        from gpuwm.core.mynn_radiation import preserve_resolved_cloud
+        if preserve_resolved_cloud():
+            # EXPERIMENTAL, opt-in (GPUWM_MYNN_RADIATION_CLOUD=preserve): the
+            # solar products see the cloud radiation sees.
+            _adapter_kernel('rla_mynn_preserve')(((cfg.nz*n+127)//128,),(128,),
+                (np.int64(cfg.nz*n),s('solar_input_qc_tot'),s('solar_input_qi_tot'),
+                 f['qc_bl'],f['qi_bl'],f['cldfra_bl'],atmosphere['temperature'],
+                 np.int32(getattr(cfg,'bl_mynn_version','wrf_461')=='gsd_41'),cl,
+                 np.uint64(0),np.uint64(0),np.int32(0)))
+        else:
+            _adapter_kernel('rla_mynn')(((cfg.nz*n+127)//128,),(128,),
             (np.int64(cfg.nz*n),s('solar_input_qc_tot'),s('solar_input_qi_tot'),
              f['qc_bl'],f['qi_bl'],f['cldfra_bl'],cl,np.int32(state.elapsed_seconds>float(getattr(state,'domain_start_offset',0.) or 0.)),
              np.uint64(0),np.uint64(0),np.int32(0),np.float32(1.e-6),np.float32(1.e-8),np.float32(.001)))

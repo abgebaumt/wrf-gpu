@@ -206,12 +206,13 @@ class Endpoint:
     available_after_hours: float | None = None
     key_rewrite: tuple[str, str] | None = None
     #: The cycles this host holds, ``(first, end)`` as ``YYYY-MM-DDTHH``,
-    #: end exclusive (a host row's ``cycle_window``).  A cycle outside it
+    #: end exclusive, ``None`` for a host that holds every later one (a host
+    #: row's ``cycle_window``).  A cycle outside it
     #: is not asked of this host.  THE BREAKAGE THIS PREVENTS: the public
     #: RRFS retrospectives sit in three season folders (summer 2023, winter
     #: 2023-24, spring 2024) of one bucket, and a cycle asked of the wrong
     #: folder is a 404 that reads as a missing cycle.
-    cycle_window: tuple[str, str] | None = None
+    cycle_window: tuple[str, str | None] | None = None
 
     @property
     def host(self) -> str:
@@ -263,9 +264,10 @@ class Endpoint:
 
     def supports_cycle(self, cycle: datetime) -> bool:
         stamp = cycle.strftime("%Y-%m-%dT%H")
-        if self.cycle_window is not None and not (
-                self.cycle_window[0] <= stamp < self.cycle_window[1]):
-            return False
+        if self.cycle_window is not None:
+            first, end = self.cycle_window
+            if stamp < first or (end is not None and stamp >= end):
+                return False
         return not self.layouts or any(
             stamp >= row["record_start"] and
             (not row.get("cycle_until") or stamp < row["cycle_until"])

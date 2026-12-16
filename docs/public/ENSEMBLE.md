@@ -105,6 +105,10 @@ a roster file is used as written. Each row names:
 - or a perturbation: a plus or minus pattern of the GEFS spread (`eof1` to `eof3`) added to the start and to every
   edge before real initialization, with humidity kept between zero and saturation.
 
+A row that repeats another under a new id is refused, since it would count one member twice; rows that differ in their
+stochastic seed or physics are different members. CONFIG's grid must be the roster's regional domain, because the donor's
+patterns are chosen over it.
+
 `--roster-rows m1,m2` runs only those rows; `--roster-donor donor.json` uses a prepared GEFS donor store instead of
 fetching one beside CONFIG. Rows at several starts, or with and without stochastic physics, run as one child run each,
 side by side on their own cards; `--cards` and `--members-per-card` (default two a card) place them. Every member keeps
@@ -115,6 +119,23 @@ This experimental form accepts a list of pool folders or records with a `pool` p
 or `--source-label WORDS` to label the maps. With no `--hour`, the collector processes the full window.
 Repeat `--hour` to select valid times. For example, to add an hour to existing output, run
 `gpuwm ensemble-products --members LIST.json --out DIR --hour 2026-11-18T09:00:00`.
+
+Stamps and the paintball and spaghetti keys name each member by its `id` and `label` in LIST.json, or by its record's
+when the list names neither, so they read against the list whichever members a set holds:
+
+```json
+[{"pool": "run/members/m1", "id": "m1", "label": "HRRR start"}, {"pool": "run/members/m4", "id": "m4", "label": "RRFS start"}]
+```
+
+Two more sets are drawn when asked for (experimental; without them every file and map is the same):
+
+- `--neighbourhood` adds the chance of each reflectivity, rain and updraft-helicity event anywhere within 40 km of a
+  point (`ens_nmep_<field>_..._r40km`): the share of members that have it at any grid point inside that circle.
+  `--neighbourhood 20,40` draws those distances instead. It is reduced on the GPU and refused by name where no card is
+  visible.
+- `--heavy-rain` adds 2 in within an hour, 2 to 12 in since the start, and 24 h and 48 h rain (`qpf_24h`, `qpf_48h`)
+  at 1 to 8 in and 1 to 12 in, with their means, spreads, stamps and paintballs. A 24 h or 48 h map is drawn at each
+  hour whose window's first frame every member holds.
 
 Start-up: the forecast runner starts once member 0 is prepared, and each member waits only for its own preparation;
 each source object is downloaded once per machine; member kernels are compiled beside the preparation. With
@@ -128,5 +149,39 @@ opt-in; the prepared arrays are byte for byte each member's own).
 This door enables `nwp_diagnostics = 1` by default, retains member histories and diagnostics, and generates in-run mean/spread, exceedance probability, paintball, spaghetti and postage maps. Reflectivity and total precipitation also have a probability-matched mean (PMM), with equal mean ranks sharing their matched intensities. Reductions and plots run through the parallel Rust product engine. UH uses the model's `UP_HELI_MAX` diagnostic with the ensemble product threshold 75 m² s⁻². Explicit config settings remain selectable. A rolling QPF window appears once the run has accumulated that duration; unavailable fields are listed in the receipt. A postage stamp of a member whose grid has more points than the stamp has pixels (a 3 km CONUS member in a 480 x 360 stamp) still shows an echo of a few points: a lone point that takes a colour keeps one pixel. A stamp with nothing on its colour scale carries "No values to plot".
 
 These probabilities describe this roster's members; they are not an observation-calibrated probability forecast. Four-member validation maps therefore have probabilities in quarter-member increments.
+
+### Percentile maps (experimental, opt-in)
+
+`--products all,percentile` (or the `percentile` map kind given to the collector) adds the 10th, 25th, 50th, 75th and
+90th percentiles across members of the 1, 3 and 6 h rain windows, the rain total, 10 m wind speed and gust: the low and
+high cases beside the mean. Each level is a map `ens_pct10_<field>`, `ens_pct25_<field>`, ... titled "Ensemble 10th
+percentile 1 h precipitation (in)"; the 50th is "Ensemble median ...". They take the field's own colours, exactly as
+the mean does, and the header keeps the member count and valid time. The aggregate NetCDF carries them as
+`<field>_percentile` (level, south_north, west_east) with the levels in `<field>_percentiles` (percent). Off by
+default: without the keyword every ensemble map and NetCDF is as before. The single run draws nothing for the keyword.
+A host turns the same switch on with `GPUWM_ENSEMBLE_PERCENTILES=on` (`on`, `1` or `true`, any case, or a comma list of
+the table levels; anything else is off), without touching the product list, as `GPUWM_ENSEMBLE_MAPS=none` stands for
+`--products none`; no ensemble map asked (`none`) draws no percentile either. `GPUWM_ENSEMBLE_PERCENTILES=on` draws
+all five levels; a comma list of them (for example `10,50,90`) draws those only. The pooled collector takes
+`--percentile` and the same variable.
+
+Definition, one arithmetic in the in-run Rust reducer and the CUDA kernel: at each cell and hour the p-th percentile
+of the n members is numpy's default (`numpy.percentile`, method "linear", Hyndman and Fan type 7): with the members
+sorted, x(0) <= ... <= x(n-1), h = (n - 1) p / 100, k = floor(h), and the percentile is x(k) + (h - k)(x(k+1) - x(k)).
+Ties are kept in member order. With unequal member weights w (members of zero weight take no part), x(i) sits at
+c(i) = (S(i) - w(i)/2 - w(0)/2) / (W - w(0)/2 - w(n-1)/2), S(i) the weight of x(0) to x(i) and W the total, and the
+percentile interpolates x linearly over c at p / 100; with equal weights c(i) = i / (n - 1), type 7 again. One member
+gives every level as that member. A cell where any member is not finite has no percentile (NaN), as the mean,
+minimum and maximum are; `finite_count` says how many members were finite there. A percentile of 8 or 16 members is
+read as a statement about those members, not a calibrated quantile of the weather.
+
+An hour with fewer than 5 members makes no percentiles (with fewer, a 10th percentile is an interpolation between two
+or three members); its mean, minimum and maximum stay. A percentile reduction or drawing that fails, and a members'
+gust that fails, take nothing else with them: every other product of the hour is written as without the switch, and
+the hour lists the percentiles (or the gust, for the rest of the run) unavailable with the reason. The percentile
+variables come after every other variable of the aggregate NetCDF, so its other variables keep their order.
+
+The maps need an `rw_ensbatch` built from this release (its `--ensemble-products-abi` line lists `percentile`); with
+an older one the percentiles are left out and each hour lists them unavailable with the reason.
 
 For saved analysis checkpoints and completion-driven placement across all cards, use the [checkpoint research ensemble door](MASS-ENSEMBLE.md).

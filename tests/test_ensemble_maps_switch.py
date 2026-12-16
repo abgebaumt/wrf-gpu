@@ -166,6 +166,7 @@ def test_the_switch_does_not_reach_the_separate_pooled_map_command(tmp_path, mon
     class Member:
         def __init__(self, index):
             self.identity, self.engine, self.lag_hours, self.record = f"m{index}", "arwen", 0, {}
+            self.words, self.label = self.identity, None
             self.lattice = "a" * 64
             self.path = tmp_path / f"pool-{index}"
             self.path.mkdir()

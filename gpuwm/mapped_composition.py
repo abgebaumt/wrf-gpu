@@ -3707,6 +3707,17 @@ _BATCH_TIME_LIST_KEYS = frozenset({
 #: Alignment receipt keys the whole decode takes from its first valid time
 #: (``plan_bound_fields`` hashes the first valid time's subset only).
 _FIRST_TIME_KEYS = frozenset({"field_subset_sha256"})
+#: Keys of a companion binding's ``companion`` receipt that the engine hashes
+#: at the first valid time alone (tools/rw_wps/crates/mapped-engine/src/join.rs
+#: takes each stacked slab's and lent column's digest once, at the first
+#: primary time; gpuwm.mapped_composition's Python join does the same), so the
+#: whole decode's value is the first batch's.
+_COMPANION_FIRST_TIME_KEYS = frozenset({"companion_slab_sha256", "lent_column_sha256"})
+
+
+def _without_first_time_companion_keys(value):
+    return {key: item for key, item in value.items()
+            if key not in _COMPANION_FIRST_TIME_KEYS}
 
 
 def merge_batch_alignment(receipts: Sequence[Mapping[str, object]], *,
@@ -3733,6 +3744,12 @@ def merge_batch_alignment(receipts: Sequence[Mapping[str, object]], *,
         if all(value == values[0] for value in values):
             merged[key] = values[0]
         elif key in _FIRST_TIME_KEYS:
+            merged[key] = values[0]
+        elif key == "companion" and all(
+                isinstance(value, Mapping) for value in values) and all(
+                _without_first_time_companion_keys(value)
+                == _without_first_time_companion_keys(values[0])
+                for value in values):
             merged[key] = values[0]
         elif key in _BATCH_TIME_LIST_KEYS and all(
                 isinstance(value, list) for value in values):

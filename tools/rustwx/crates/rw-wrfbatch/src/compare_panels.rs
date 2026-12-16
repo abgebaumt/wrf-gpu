@@ -1100,6 +1100,7 @@ pub(super) fn run(
             if coverage_drawn {
                 facts.push(NO_COVERAGE_LEGEND.to_string());
             }
+            let panel_size = sheet_rows[0][0].dimensions();
             let sheet = rw_wrfbatch::compare::compose_sheet_rows(
                 &sheet_rows,
                 &SheetHeader {
@@ -1155,7 +1156,7 @@ pub(super) fn run(
                 "title": spec.title, "display_units": header_units,
                 "run_source_label": args.source_label, "domain": domain_token,
                 "order": column_tokens, "rows": row_receipts,
-                "panel_size": [args.width, args.height], "sheet": path,
+                "panel_size": [panel_size.0, panel_size.1], "sheet": path,
             });
             std::fs::write(
                 path.with_extension("json"),

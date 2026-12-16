@@ -157,7 +157,12 @@ ROUTE_TABLE_SHA256 = (
     # mapping binds (record_index) and its ladder is GFS 0.25's own (hourly
     # to f120, 3-hourly to f384), for an HRRR start under GFS edges.
     # Moved by 3.0.15: the rows' "why" texts name no recorded run (the routes are unchanged).
-    "5fac64f6cc73296a19cd300deca4e6684ba1c22cd67cb0679dd67ee5b49e0d8c"
+    # Moved by 3.0.16: the rap13 and rap-native-na routes (RAP's wrfprs and
+    # wrfnat on its own rotated grid); nam218's later era is read (its
+    # refusal is gone, its last run is dated, and a window may not cross a
+    # change of the model's terrain) and its NCEI door is two dated doors at
+    # NCEI's present address.
+    "6380aa781ffdf26a6b2062b1fda515b6a45b4d7cd68454c5303deb92b9f17305"
 )
 
 #: Sources whose acquisition predates the route table and keeps its own
@@ -183,6 +188,10 @@ PATH_TOKENS = frozenset({
     # of one run, so a window of analyses is one route row too.
     "VYYYY", "VMM", "VDD", "VHH", "VYYYYMMDD", "VYYYYMMDDHH",
 })
+
+#: The tokens that name an object by its valid time.
+VALID_TIME_TOKENS = frozenset(token for token in PATH_TOKENS
+                              if token.startswith("V"))
 
 _TOKEN_RE = re.compile(r"\{([A-Za-z_]+)\}")
 
@@ -372,6 +381,9 @@ class Route:
     prep: Mapping[str, object]
     first_lead: int = 0
     publication_eras: tuple[PublicationEra, ...] = ()
+    #: Times a window may not cross, each with its reason: an analysis
+    #: series whose model terrain changed on the way.
+    window_breaks: tuple[tuple[datetime, str], ...] = ()
     #: How a cycle posts and how long a run waits for a lead
     #: (:class:`PostingRow`).  Every loaded route has one: the loader
     #: refuses a row without it.
@@ -943,6 +955,9 @@ def _build_routes() -> Mapping[str, Route]:
                     prep_refusal=str(era.get("prep_refusal", "")),
                     steps=tuple((int(last), int(step)) for last, step in era.get("steps", [])),
                 ) for era in raw.get("publication_eras", [])),
+            window_breaks=tuple(
+                (datetime.fromisoformat(row["at"]), str(row["why"]))
+                for row in raw.get("window_breaks", [])),
         )
     for route in routes.values():
         if not route.hosts:
@@ -1418,11 +1433,55 @@ def publication_era(route: Route, cycle: datetime) -> PublicationEra | None:
         if cycle < first:
             raise ValueError(
                 f"{route.label} begins {first:%Y-%m-%dT%H} UTC; this cycle predates it")
+        closed = record_closed_at(route)
+        if closed is not None and cycle >= closed:
+            raise ValueError(
+                f"{route.label} ended before {closed:%Y-%m-%dT%H} UTC; "
+                "no publication era holds this cycle")
         reason = "no publication era" if not matches else "overlapping publication eras"
         raise ValueError(
             f"--source {route.source_id} --cycle {cycle:%Y-%m-%dT%H}: {reason}; "
             "the route table cannot select a file layout for this cycle")
     return matches[0]
+
+
+def _named_by_valid_time(row: FileRow) -> bool:
+    """Whether a file row's object is named by its VALID time, not its cycle."""
+
+    return any("{" + token + "}" in row.path for token in VALID_TIME_TOKENS)
+
+
+def _row_at_valid_time(route: Route, row: FileRow, valid: datetime) -> FileRow:
+    """``row`` as the archive names it at ``valid``.
+
+    An analysis series (NAM 218) names each file by its valid time, so the
+    layout of a file is the era open at THAT time.  Breakage it prevents: a
+    window that runs past the series' last analysis asked for files that were
+    never made, and ended on a 404.
+    """
+
+    if not route.publication_eras or not _named_by_valid_time(row):
+        return row
+    era = publication_era(route, valid)
+    return next((other for other in era.files if other.role == row.role), row)
+
+
+def _refuse_a_broken_window(route: Route, cycle: datetime, leads) -> None:
+    """Refuse a window across a time the route's row says it may not cross.
+
+    Breakage it prevents: a preparation holds one model terrain for the whole
+    window, so a NAM 218 window from 2017-03-21 06Z to 12Z was downloaded and
+    then stopped on "terrain supplement changes across supplied valid times".
+    """
+
+    first, last = (cycle + timedelta(hours=lead) for lead in (min(leads), max(leads)))
+    for at, why in route.window_breaks:
+        if first < at <= last:
+            raise ValueError(
+                f"--source {route.source_id} --cycle {cycle:%Y-%m-%dT%H}: the window "
+                f"{first:%Y-%m-%dT%H} to {last:%Y-%m-%dT%H} UTC crosses {at:%Y-%m-%dT%H}, and "
+                f"{why}; a preparation holds one model terrain. Start at {at:%Y-%m-%dT%H} or "
+                "later, or end before it.")
 
 
 def _era_cycles(era: PublicationEra) -> tuple[datetime, ...]:
@@ -1441,6 +1500,13 @@ def first_preparable_cycle(route: Route) -> datetime | None:
     """One authority for the calendar's bound and the fetch's remedy."""
     return min((cycle for era in route.publication_eras if not era.prep_refusal
                 for cycle in _era_cycles(era)), default=None)
+
+
+def record_closed_at(route: Route) -> datetime | None:
+    """When the last era of a closed archive ends; None while one is open."""
+
+    ends = [era.valid_until for era in route.publication_eras]
+    return max(ends) if ends and None not in ends else None
 
 
 def planning_cycles(route: Route) -> tuple[datetime, ...]:
@@ -2159,6 +2225,7 @@ def resolve_request(source: str, *, cycle: datetime, hours: int,
     files = era.files if era is not None else route.files
     leads = resolve_leads(route, cycle, hours, cadence=cadence,
                           start_hour=start_hour)
+    _refuse_a_broken_window(route, cycle, leads)
     if host is not None:
         route.host(host)          # refuses in the route's own words
     ladder = endpoint_ladder(route, cycle, host=host, now=now)
@@ -2167,7 +2234,9 @@ def resolve_request(source: str, *, cycle: datetime, hours: int,
         # RRFS retrospectives' three seasons): a cycle outside every window
         # is held by no host.  It used to stop on an IndexError here.
         held = "; ".join(
-            f"{rung.name} {rung.cycle_window[0]}Z to {rung.cycle_window[1]}Z"
+            f"{rung.name} {rung.cycle_window[0]}Z "
+            + ("on" if rung.cycle_window[1] is None
+               else f"to {rung.cycle_window[1]}Z")
             for rung in fetch_endpoints.ladder(route.source_id)
             if rung.cycle_window is not None)
         raise ValueError(
@@ -2215,6 +2284,7 @@ def resolve_request(source: str, *, cycle: datetime, hours: int,
         lead_context = dict(context)
         if lead is not None:
             lead_context.update(_lead_context(cycle, lead))
+            row = _row_at_valid_time(route, row, cycle + timedelta(hours=lead))
         for entry in (_axis_entries(route, row.axis) if row.axis else ({},)):
             key = _render(row.path, {**lead_context, **entry})
             identity = (key, lead) if row.member_index and row.member_index.get("format") == "wgrib2" else key
@@ -2900,6 +2970,9 @@ def _quarantine(out: Path, progress) -> Path | None:
                if not entry.name.startswith("quarantine-")]
     if not entries:
         return None
+    from gpuwm.fetch_folder import refuse_move
+
+    refuse_move(entries[0])
     stamp = datetime.now().strftime("%Y%m%dT%H%M%S")
     aside = out / f"quarantine-{stamp}"
     generation = 0
@@ -2926,7 +2999,7 @@ def _quarantine(out: Path, progress) -> Path | None:
 def run_plan(plan: FetchPlan, *, out: Path, force: bool = False,
              file_workers: int | None = None, progress=print,
              opener=None, downloader=None, probe=None,
-             lead_gate=None, on_lead=None) -> dict:
+             lead_gate=None, on_lead=None, settled=None) -> dict:
     """Move the planned objects, compose the primaries, write the receipts.
 
     Every file rides :mod:`gpuwm.fetch_pool`, so a table route is
@@ -2953,6 +3026,9 @@ def run_plan(plan: FetchPlan, *, out: Path, force: bool = False,
     composition and after the manifest is republished for the verified
     prefix with ``complete: false``; the last manifest says
     ``complete: true``.  Without the hooks nothing here changes.
+
+    ``settled`` is a run's :class:`gpuwm.fetch_folder.Settled`: the objects it
+    found to match this plan, in this folder or beside it, are used as they are.
     """
 
     out = _io_path(Path(out))
@@ -3019,6 +3095,14 @@ def run_plan(plan: FetchPlan, *, out: Path, force: bool = False,
     from gpuwm.fetch_adoption import adopt
 
     def local_entry(obj):
+        beside = None if settled is None else settled.place(obj.relpath)
+        if beside is not None and (out / obj.relpath).is_file():
+            by_hand = bool(beside.get("adoption"))
+            entry = {**beside, "relpath": obj.relpath, "role": obj.role, "lead": obj.lead,
+                     "adopted": by_hand, "reused": not by_hand, "downloaded": False}
+            _write_json(_recovery_path(out, obj), {
+                "request": _request_identity(plan), "key": obj.key, "file": entry})
+            return entry
         known = _reusable_entry(out, plan, obj, prior)
         if known is not None:
             return {**known, "adopted": False, "reused": True,
@@ -3443,7 +3527,9 @@ def _through_companion_cache(slot: Path, dest: Path, download, *, progress, sour
     receipt = slot.with_name(slot.name + ".entry.json")
     with _exclusive(slot.with_name(slot.name + ".lock")):
         if dest.exists():
-            dest.unlink()
+            from gpuwm.fetch_guard import quarantine
+            aside = quarantine(dest)
+            progress(f"fetch {source}: moved rejected file aside to {aside.name}")
         dest.parent.mkdir(parents=True, exist_ok=True)
         if slot.is_file() and receipt.is_file():
             entry = json.loads(receipt.read_text(encoding="utf-8"))

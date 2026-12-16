@@ -27,8 +27,11 @@
 //!   difference of two sentinels.
 //! * An RGB product and a category product carry no quantity to subtract
 //!   and are refused by name.  So is a sheet composed of several panels.
-//! * Overlays (contours, barbs, streamlines) are left out: two runs'
-//!   contours cannot be subtracted into one set of lines.
+//! * Overlays (contours, shaded contours, barbs, streamlines) are left out:
+//!   two runs' contours cannot be subtracted into one set of lines.  So a
+//!   map of several fields is differenced in the one it fills, and the
+//!   title, the units and the printed extent are that field's
+//!   ([`difference_title`]).
 //! * The colour bar is symmetric about zero; its half range comes from
 //!   `data/difference.json` (see [`half_range`]) and the rule that set it is
 //!   reported with every panel.  A table range is a fixed bar for a loop,
@@ -79,8 +82,8 @@ pub struct DifferenceTable {
     pub percentile: f64,
     pub colors: Vec<String>,
     pub rows: Vec<DifferenceRow>,
-    /// Products whose title names more than the filled field in a way the
-    /// ` / ` rule of [`difference_title`] cannot take apart.
+    /// Products whose title names more than the filled field and whose lane
+    /// does not say which part is the fill (see [`difference_title`]).
     #[serde(default)]
     pub titles: Vec<DifferenceTitle>,
 }
@@ -206,10 +209,10 @@ impl DifferenceTable {
         Ok(())
     }
 
-    /// The largest |A - B| a bar of `half_range` draws in its neutral
-    /// colour: the inner edge of the first coloured band either side of
-    /// zero.  A field whose every |A - B| is at or below this draws as no
-    /// difference at all.
+    /// How far a bar of `half_range` is neutral, the same on both sides of
+    /// zero: the inner edge of the first coloured band.  A field whose every
+    /// |A - B| is below this draws as no difference at all (a value on the
+    /// edge is in the coloured band, `neutral_band.rs`).
     pub fn neutral_reach(&self, half_range: f64) -> f64 {
         let bands = self.bands.max(2);
         let neutral = self.neutral_bands.min(bands);
@@ -683,12 +686,18 @@ fn split_tokens(text: Option<&str>) -> Vec<String> {
 /// metadata row as it does on every map.
 ///
 /// Only the filled field is differenced; the overlays are dropped.  So a
-/// product that drew overlays is named by its filled field alone: the
-/// table's title row when it has one, otherwise the title up to its first
-/// ` / ` (`MSLP / 10m Winds` differences MSLP).  Without this the title of
-/// a wind-speed difference said it differenced the wind direction too.
+/// product that draws several fields is named by its filled one alone: the
+/// table's title row when it has one, else what the lane that drew the map
+/// says it fills ([`MapRenderRequest::fill_title`]), else, under overlays,
+/// the title up to its first ` / ` (`Composite Reflectivity / UH`).
+///
+/// The text alone cannot say it: `MSLP / 10m Winds` and `500mb Height /
+/// Winds` fill the wind speed and contour what they name first, so their
+/// wind-speed differences were titled `MSLP difference (kt)` and `500mb
+/// Height difference (kt)`.
 pub fn difference_title(
     a_title: Option<&str>,
+    fill_title: Option<&str>,
     product_key: &str,
     units: &str,
     had_overlays: bool,
@@ -700,12 +709,12 @@ pub fn difference_title(
     } else {
         base
     };
-    if had_overlays {
-        if let Some(title) = table.title_for(product_key) {
-            base = title.to_string();
-        } else if let Some((filled, _)) = base.split_once(" / ") {
-            base = filled.trim().to_string();
-        }
+    if let Some(title) = table.title_for(product_key).filter(|_| had_overlays) {
+        base = title.to_string();
+    } else if let Some(title) = fill_title {
+        base = title.to_string();
+    } else if let Some((filled, _)) = base.split_once(" / ").filter(|_| had_overlays) {
+        base = filled.trim().to_string();
     }
     if !units.is_empty() {
         base = base.replace(&format!(" ({units})"), "");
@@ -801,6 +810,7 @@ pub fn difference_request(
     let scale = difference_scale(table, half);
     let step = 2.0 * half / table.bands.max(2) as f64;
     let had_overlays = !a.contours.is_empty()
+        || !a.contour_fills.is_empty()
         || !a.wind_barbs.is_empty()
         || !a.wind_streamlines.is_empty();
     let mut request = a.clone();
@@ -825,10 +835,12 @@ pub fn difference_request(
     request.visual_mode = ProductVisualMode::FilledMeteorology;
     request.rgba_grid = None;
     request.contours.clear();
+    request.contour_fills.clear();
     request.wind_barbs.clear();
     request.wind_streamlines.clear();
     request.title = Some(difference_title(
         a.title.as_deref(),
+        a.fill_title.as_deref(),
         product_key,
         &units,
         had_overlays,
@@ -1277,7 +1289,8 @@ mod tests {
         let (half, rule) = half_range(table, "d01-12km_2m_temperature", "°F", &outlier);
         assert!(matches!(rule, RangeRule::Adaptive { .. }), "{rule:?}");
         assert!(0.9 > table.neutral_reach(half), "{half}");
-        // Reflectivity: a 10 dBZ edge on the +/-50 dBZ bar is still neutral.
+        // Reflectivity: nothing past the 10 dBZ edge of the +/-50 dBZ bar's
+        // neutral bands, so the bar is fitted.
         let (half, rule) = half_range(table, "composite_reflectivity", "dBZ", &[0.0, 4.0, -10.0]);
         assert!(matches!(rule, RangeRule::Adaptive { .. }), "{rule:?}");
         assert!(half < 50.0);
@@ -1357,21 +1370,28 @@ mod tests {
     fn the_title_says_a_minus_b_with_units_and_the_metadata_names_both_runs() {
         let table = DifferenceTable::builtin();
         let title =
-            difference_title(Some("2m AGL Temperature (d01 3 km)"), "k", "°F", false, table);
+            difference_title(Some("2m AGL Temperature (d01 3 km)"), None, "k", "°F", false, table);
         assert_eq!(title, "2m AGL Temperature difference (°F), A minus B (d01 3 km)");
         // Overlays are not differenced, so the title names the filled field
-        // only: by the table's row, or by the part before ` / `.
+        // only: by the table's row, by what the map says it fills, or by the
+        // part before ` / `.
         let wind = difference_title(
             Some("10m AGL Wind Speed and Direction (d01 3 km)"),
+            None,
             "d01-3km_10m_wind_speed_and_direction",
             "kt",
             true,
             table,
         );
         assert_eq!(wind, "10m AGL Wind Speed difference (kt), A minus B (d01 3 km)");
-        let mslp = difference_title(Some("MSLP / 10m Winds"), "mslp_10m_winds", "hPa", true, table);
-        assert_eq!(mslp, "MSLP difference (hPa), A minus B");
-        let plain = difference_title(Some("A / B ratio"), "ratio", "", false, table);
+        let uh = difference_title(Some("Composite Reflectivity / UH"), None, "cref_uh", "dBZ", true, table);
+        assert_eq!(uh, "Composite Reflectivity difference (dBZ), A minus B");
+        for had_overlays in [true, false] {
+            let mslp = difference_title(Some("MSLP / 10m Winds (d01 3 km)"), Some("10m AGL Wind Speed"),
+                "d01-3km_mslp_10m_winds", "kt", had_overlays, table);
+            assert_eq!(mslp, "10m AGL Wind Speed difference (kt), A minus B (d01 3 km)");
+        }
+        let plain = difference_title(Some("A / B ratio"), None, "ratio", "", false, table);
         assert_eq!(plain, "A / B ratio difference, A minus B");
         let labels = DifferenceLabels {
             a: "IFS start".into(),

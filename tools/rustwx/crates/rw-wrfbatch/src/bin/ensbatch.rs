@@ -25,7 +25,7 @@
 //!             [--products mean,spread,prob,pmm,paintball,max]
 //!             [--threshold V] [--neighborhood-km V] [--frames all|N]
 //!             [--nan-policy mask|refuse] [--pmm-tie-rule flat-index|average]
-//!             [--accept-status LIST] [--width N] [--height N]
+//!             [--accept-status LIST] [--width N --height N | --layout-scale S]
 //!             [--source-label TEXT] [--overlays FILE] [--annotate FILE]
 //! rw_ensbatch --list-fields | --help | --abi
 //! ```
@@ -46,18 +46,13 @@ use rustwx_render::{
 };
 use rusty_weather::render_all::StoreFieldSource;
 use rw_wrfbatch::annotate::{MapOverlays, PanelAnnotations, parse_color};
-use rw_wrfbatch::panel::{PanelRequest, layout_path, render_panel, safe_component};
+use rw_wrfbatch::panel::{PanelRequest, canvas_size, layout_path, render_panel, safe_component};
 use rw_wrfbatch::scales;
 use rw_wrfbatch::wrf_process::{WrfProcessMessage, WrfProcessOptions, spawn_process_paths};
 
 /// The `--abi` contract line, in the shape the two sibling binaries use:
 /// the vocabulary the PYTHON half parses, not a version number.
 use crate::cli_contracts::ENSBATCH as ABI_MARKER;
-
-/// The uncalibrated-ensemble stamp.  These products have never been
-/// verified against observations, and a panel that does not say so gets
-/// screenshotted into a briefing that assumes it was.
-const EXPERIMENTAL_STAMP: &str = "EXPERIMENTAL -- uncalibrated ensemble";
 
 /// Member statuses averaged without an explicit opt-in.
 ///
@@ -301,6 +296,8 @@ struct Args {
     tie_rule: PmmTieRule,
     width: u32,
     height: u32,
+    /// `--layout-scale`: each planned canvas this many times its standard size.
+    layout_scale: f64,
     source_label: String,
     overlays: Option<MapOverlays>,
     annotations: Option<PanelAnnotations>,
@@ -311,7 +308,7 @@ fn usage() -> &'static str {
 (--manifest FILE.json | --member N=WRFOUT_OR_MEMBER_DIR ...) [--field refl|uh|precip|t2|wspd10|visibility|fog_prob] \
 [--products mean,spread,prob,pmm,paintball,max] [--threshold V] [--neighborhood-km V] \
 [--frames all|N] [--nan-policy mask|refuse] [--pmm-tie-rule flat-index|average] \
-[--accept-status LIST] [--domain dNN] [--width N] [--height N] [--source-label TEXT] \
+[--accept-status LIST] [--domain dNN] [--width N --height N | --layout-scale S] [--source-label TEXT] \
 [--overlays FILE.json] [--annotate FILE.json]\n       \
 rw_ensbatch --list-fields | --help | --abi"
 }
@@ -340,8 +337,8 @@ fn parse_args() -> Result<Invocation, String> {
     let mut frames: Option<usize> = None;
     let mut nan_policy = NanPolicy::Mask;
     let mut tie_rule = PmmTieRule::FlatIndex;
-    let mut width = 1_200u32;
-    let mut height = 900u32;
+    let (mut width, mut height) = (None, None);
+    let mut layout_scale: Option<f64> = None;
     let mut source_label = crate::cli_contracts::default_source_label();
     let mut accept_status: Vec<String> =
         DEFAULT_ACCEPT_STATUS.iter().map(|s| s.to_string()).collect();
@@ -421,14 +418,14 @@ fn parse_args() -> Result<Invocation, String> {
                     .collect();
             }
             "--width" => {
-                width = value()?
+                width = Some(value()?
                     .parse()
-                    .map_err(|err| format!("invalid --width: {err}"))?
+                    .map_err(|err| format!("invalid --width: {err}"))?)
             }
             "--height" => {
-                height = value()?
+                height = Some(value()?
                     .parse()
-                    .map_err(|err| format!("invalid --height: {err}"))?
+                    .map_err(|err| format!("invalid --height: {err}"))?)
             }
             // Which nest to reduce.  A member directory holding two
             // nests is two forecasts, and the roster loader refuses it
@@ -443,6 +440,13 @@ fn parse_args() -> Result<Invocation, String> {
                 domain = Some(token);
             }
             "--source-label" => source_label = value()?,
+            "--layout-scale" => {
+                let scale: f64 = value()?.parse().map_err(|err| format!("invalid --layout-scale: {err}"))?;
+                if !(0.25..=4.0).contains(&scale) {
+                    return Err(format!("--layout-scale {scale} is outside 0.25 to 4"));
+                }
+                layout_scale = Some(scale);
+            }
             "--overlays" => overlays_path = Some(PathBuf::from(value()?)),
             "--annotate" => annotate_path = Some(PathBuf::from(value()?)),
             "--list-fields" => return Ok(Invocation::ListFields),
@@ -495,6 +499,12 @@ fn parse_args() -> Result<Invocation, String> {
         }
     }
 
+    if layout_scale.is_some() && (width.is_some() || height.is_some()) {
+        return Err("--layout-scale sizes a planned canvas; --width and --height name the pixels instead".into());
+    }
+    let layout_scale = layout_scale.unwrap_or(1.0);
+    // No size: each map's canvas is planned from the members' grid (a whole globe keeps its own canvas).
+    let (width, height) = canvas_size(width, height, rw_wrfbatch::ensemble_products::DEFAULT_CANVAS);
     Ok(Invocation::Run(Box::new(Args {
         store_root: store_root.ok_or("--store-root is required")?,
         out_dir: out_dir.ok_or("--out-dir is required")?,
@@ -509,6 +519,7 @@ fn parse_args() -> Result<Invocation, String> {
         tie_rule,
         width,
         height,
+        layout_scale,
         source_label,
         overlays: overlays_path
             .as_deref()
@@ -837,6 +848,12 @@ pub(crate) fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> Result<(), String> {
+    if args.layout_scale != 1.0 {
+        rustwx_render::set_layout_mode(rustwx_render::LayoutMode::Auto {
+            class: rustwx_render::SizeClass::Standard,
+            scale: args.layout_scale,
+        });
+    }
     let specs = field_specs();
     let spec = specs
         .iter()
@@ -1074,6 +1091,11 @@ fn run(args: Args) -> Result<(), String> {
 
     let domain_token = format!("ens{:02}", stack.len());
     let valid_day = "ensemble".to_string();
+    // The valid time as the ensemble's other maps write it ("Valid Mon 14 Dec 00Z"), from the members' frame name.
+    let valid_line = args.members.first()
+        .and_then(|(_, frames)| frames.get(args.frames.unwrap_or(0)))
+        .and_then(|frame| frame_valid_stamp(frame))
+        .map(|stamp| format!("Valid {}", rw_wrfbatch::ensemble_products::valid_text(&stamp)));
     let mut rendered = 0usize;
     let mut failed = 0usize;
 
@@ -1114,6 +1136,7 @@ fn run(args: Args) -> Result<(), String> {
             style.as_ref(),
             &domain_token,
             &valid_day,
+            valid_line.as_deref(),
             nest_frame,
         );
         match outcome {
@@ -1152,6 +1175,7 @@ fn render_product(
     style: Option<&rustwx_products::viewer::StoreVariableStyle>,
     domain_token: &str,
     valid_day: &str,
+    valid: Option<&str>,
     nest_frame: bool,
 ) -> Result<Option<PathBuf>, String> {
     let members = stack.len();
@@ -1175,8 +1199,9 @@ fn render_product(
             LegendMode::Categories
         } else if let Some(a) = &amount {
             a.legend.mode
-        } else if spec.name == "precip" && matches!(product, "mean" | "max" | "min" | "pmm" | "lpmm") {
-            // The total precipitation's classes and class-break bar, as the single run draws it.
+        } else if spec.name == "precip" && matches!(product, "mean" | "max" | "min" | "pmm" | "lpmm" | "spread") {
+            // The total precipitation's classes and class-break bar, as the single run draws it (a spread of an
+            // amount is an amount).
             style.map(|s| s.legend_mode).unwrap_or(LegendMode::Stepped)
         } else {
             LegendMode::Stepped
@@ -1195,10 +1220,10 @@ fn render_product(
             let (values, scale, units) = field_panel(&mean, style, spec, threshold);
             (
                 values,
-                format!("Ensemble mean {} ({members} members)", spec.title),
+                format!("Ensemble mean {}", spec.title),
                 units,
                 scale,
-                coverage_line(coverage, args, members),
+                subtitle_line(coverage, members, valid),
                 Vec::new(),
                 format!("ens_mean_{}", spec.name),
                 true,
@@ -1212,10 +1237,10 @@ fn render_product(
             let (values, scale, units) = field_panel(&max, style, spec, threshold);
             (
                 values,
-                format!("Ensemble max {} ({members} members)", spec.title),
+                format!("Ensemble max {}", spec.title),
                 units,
                 scale,
-                coverage_line(coverage, args, members),
+                subtitle_line(coverage, members, valid),
                 Vec::new(),
                 format!("ens_max_{}", spec.name),
                 true,
@@ -1223,21 +1248,21 @@ fn render_product(
         }
         "spread" => {
             let spread = ensemble_spread(stack, 1, args.nan_policy).map_err(|e| e.to_string())?;
-            let upper = finite_max(&spread).unwrap_or(1.0);
-            // A spread of an amount is an amount: the amount's classes and inches.
-            let (values, units, scale) = match &amount {
-                Some(a) => (spread.iter().map(|v| a.convert.apply(*v as f32)).collect(), a.display_units.clone(), a.scale.clone()),
-                None => (to_f32(&spread), spec.units.to_string(), scales::spread_scale(upper)),
+            // A spread of an amount is an amount: the amount's classes and inches (the winter amounts, and the rain
+            // since the start on the total precipitation's classes). Every other spread on a ramp of a fixed top per
+            // field (spread_top), never one fitted to the frame. THE BREAKAGE THIS PREVENTS (WOOF, 14 Dec 2026): the
+            // ramp ran to each frame's largest spread, so one spread read in other colours frame to frame and run to run.
+            let (values, units, scale) = match (&amount, style) {
+                (Some(a), _) => (spread.iter().map(|v| a.convert.apply(*v as f32)).collect(), a.display_units.clone(), a.scale.clone()),
+                (None, Some(s)) if spec.name == "precip" => (spread.iter().map(|v| s.convert.apply(*v as f32)).collect(), s.display_units.clone(), s.scale.clone()),
+                _ => (to_f32(&spread), spec.units.to_string(), scales::spread_scale(spread_top(spec.name, spec.units))),
             };
             (
                 values,
-                format!(
-                    "Ensemble spread (1 sigma, ddof=1) {} ({members} members)",
-                    spec.title
-                ),
+                format!("Ensemble spread {}", spec.title),
                 units,
                 scale,
-                coverage_line(coverage, args, members),
+                subtitle_line(coverage, members, valid),
                 Vec::new(),
                 format!("ens_spread_{}", spec.name),
                 true,
@@ -1257,16 +1282,16 @@ fn render_product(
             (
                 to_f32(&probability),
                 if spec.units == "1" && spec.name.starts_with("ptype_") {
-                    format!("Chance of {}{neighborhood} ({members} members)", spec.title)
+                    format!("Chance of {}{neighborhood}", spec.title)
                 } else {
                     format!(
-                        "Chance of {} {} {}{neighborhood} ({members} members)",
+                        "Chance of {} {} {}{neighborhood}",
                         spec.title, if below {"<"} else {">"}, threshold_label(spec, threshold)
                     )
                 },
                 "fraction".to_string(),
                 scales::probability_scale(),
-                coverage_line(coverage, args, members),
+                subtitle_line(coverage, members, valid),
                 Vec::new(),
                 format!(
                     "ens_prob_{}_p{}{}{}{}",
@@ -1290,24 +1315,15 @@ fn render_product(
                 args.tie_rule.as_str()
             );
             let (values, scale, units) = field_panel(&pmm, style, spec, threshold);
-            let note = format!(
-                "PMM tie rule {}; {:.1}% of the mean field is plateau (largest group {})",
-                args.tie_rule.as_str(),
-                100.0 * ties.tied_fraction,
-                ties.largest_tie_group
-            );
             (
                 values,
                 format!(
-                    "Probability-matched mean {} ({members} members)",
+                    "Probability-matched mean {}",
                     spec.title
                 ),
                 units,
                 scale,
-                match coverage.caption() {
-                    Some(caption) => format!("{note} | {caption}"),
-                    None => note,
-                },
+                subtitle_line(coverage, members, valid),
                 Vec::new(),
                 format!("ens_pmm_{}", spec.name),
                 true,
@@ -1345,10 +1361,10 @@ fn render_product(
                 vec![f32::NAN; stack.points()],
                 // A type flag reads plainly (winter products check r3, defect 7: "Paintball snow at the valid time > 0.5").
                 if spec.name.starts_with("ptype_") {
-                    format!("Paintball: {} ({members} members, each where it shows)", spec.title)
+                    format!("Paintball: {} (each member where it shows)", spec.title)
                 } else {
                     format!(
-                        "Paintball {} {} {} ({members} members)",
+                        "Paintball {} {} {}",
                         spec.title, if matches!(spec.name,"visibility"|"fog_prob"){"<"}else{">"}, threshold_label(spec, threshold)
                     )
                 },
@@ -1361,7 +1377,7 @@ fn render_product(
                 // which member drew which.  The roster also stays on stdout
                 // (PAINTBALL_LEGEND) for the Python half.
                 paintball_member_key(stack.numbers()),
-                format!("{members} members | contour at {threshold} {}", spec.units),
+                subtitle_line(coverage, members, valid),
                 contours,
                 format!("ens_paintball_{}", spec.name),
                 // The fill is all-NaN; the bar is the category member key,
@@ -1379,7 +1395,13 @@ fn render_product(
     } else {
         subtitle_left
     };
-    let subtitle_right = format!("source: {} | {EXPERIMENTAL_STAMP}", args.source_label);
+    // The source alone, as on every other map: the header read "source: Init GEFS 2026-12-13 18Z x5 | EXPERIMENTAL --
+    // uncalibrated ensemble", jargon on every map a customer saw (WOOF R6.18 staging, 14 Dec 2026).
+    let subtitle_right = format!("source: {}", args.source_label);
+    // A whole globe on the single run's globe canvas (rw_wrfbatch::ensemble_products::ensemble_canvas).
+    let (width, height) = rw_wrfbatch::ensemble_products::ensemble_canvas(args.width, args.height, lat_deg, lon_deg);
+    let scaled = |pixels: u32| (f64::from(pixels) * args.layout_scale).round() as u32;
+    let (width, height) = (scaled(width), scaled(height));
     let out_path = layout_path(
         &args.out_dir,
         domain_token,
@@ -1404,8 +1426,8 @@ fn render_product(
         subtitle_left,
         subtitle_center: None,
         subtitle_right,
-        width: args.width,
-        height: args.height,
+        width,
+        height,
         contours,
         colorbar,
         overlays: args.overlays.as_ref(),
@@ -1449,17 +1471,48 @@ fn paintball_member_key(numbers: &[u32]) -> ColorScale {
 /// publish its denominator is the thing the propagate-NaN policy was right
 /// to refuse; publishing it is what makes masking accurate, and the panel is
 /// where a reader will see it.
-fn coverage_line(
-    coverage: &rustwx_ensemble::MissingnessReport,
-    args: &Args,
-    members: usize,
-) -> String {
-    coverage.caption().unwrap_or_else(|| {
-        format!(
-            "{members} members, all finite | nan-policy {}",
-            args.nan_policy.as_str()
-        )
+fn subtitle_line(coverage: &rustwx_ensemble::MissingnessReport, members: usize, valid: Option<&str>) -> String {
+    let roster = if coverage.nonfinite_values == 0 {
+        format!("{members} members")
+    } else {
+        format!("{members} members, fewer in places")
+    };
+    match valid {
+        Some(valid) => format!("{roster} | {valid}"),
+        None => roster,
+    }
+}
+
+/// The valid time of the members' frame, from its file name ("wrfout_d01_2026-12-14_00:00:00",
+/// "history.2026-12-14_00.00.00.nc"): "2026-12-14_00:00:00", or None when the name carries none.
+fn frame_valid_stamp(frame: &std::path::Path) -> Option<String> {
+    let name = frame.file_name()?.to_str()?;
+    let bytes = name.as_bytes();
+    (0..bytes.len().saturating_sub(18)).find_map(|i| {
+        let s = &bytes[i..i + 19];
+        let digits = |r: std::ops::Range<usize>| s[r].iter().all(u8::is_ascii_digit);
+        let shaped = digits(0..4) && s[4] == b'-' && digits(5..7) && s[7] == b'-' && digits(8..10)
+            && matches!(s[10], b'_' | b'T') && digits(11..13) && matches!(s[13], b':' | b'_' | b'.')
+            && digits(14..16) && matches!(s[16], b':' | b'_' | b'.') && digits(17..19);
+        shaped.then(|| format!("{}_{}:{}:{}", &name[i..i + 10], &name[i + 11..i + 13], &name[i + 14..i + 16], &name[i + 17..i + 19]))
     })
+}
+
+/// The top of a spread map's ramp in the field's stored units, fixed per field (the ArWen ensemble's spread tops):
+/// 2 m temperature 3 K, 10 m wind and gust 10 m s-1, reflectivity 30 dBZ, updraft helicity 150 (its low layers 75),
+/// a chance or a fraction 1; anything else 50.
+fn spread_top(field: &str, units: &str) -> f64 {
+    if units == "1" {
+        return 1.0;
+    }
+    match field {
+        "t2" => 3.0,
+        "wspd10" | "gust" => 10.0,
+        "refl" => 30.0,
+        "uh" => 150.0,
+        "uh01" | "uh02" | "uh03" => 75.0,
+        _ => 50.0,
+    }
 }
 
 /// A threshold in the units its reader thinks in: snowfall (stored mm of
@@ -1528,18 +1581,6 @@ fn field_panel(
     }
 }
 
-fn finite_max(values: &[f64]) -> Option<f64> {
-    values
-        .iter()
-        .copied()
-        .filter(|value| value.is_finite())
-        .fold(None, |best: Option<f64>, value| {
-            Some(match best {
-                None => value,
-                Some(best) => best.max(value),
-            })
-        })
-}
 
 /// The filename token for a neighbourhood radius: `9` -> `_r9km`.
 ///
@@ -1591,6 +1632,22 @@ fn grid_spacing_km(lat_deg: &[f32], lon_deg: &[f32], ny: usize, nx: usize) -> f6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enprod_maps_read_their_members_and_valid_time_and_keep_fixed_spread_tops() {
+        use std::path::Path;
+        // The valid time comes from the members' frame name, in the words the ensemble's other maps use.
+        assert_eq!(frame_valid_stamp(Path::new("/r/t000/member_001/wrfout_d01_2026-12-14_00:00:00")).as_deref(),
+                   Some("2026-12-14_00:00:00"));
+        assert_eq!(frame_valid_stamp(Path::new("history.2026-12-14_06.00.00.nc")).as_deref(), Some("2026-12-14_06:00:00"));
+        assert_eq!(frame_valid_stamp(Path::new("wrfout_d01_2026-12-14_00_00_00")).as_deref(), Some("2026-12-14_00:00:00"));
+        assert_eq!(frame_valid_stamp(Path::new("member_001")), None);
+        assert_eq!(format!("Valid {}", rw_wrfbatch::ensemble_products::valid_text("2026-12-14_00:00:00")),
+                   "Valid Mon 14 Dec 00Z");
+        // Every spread keeps one top per field, whatever the frame's spread.
+        assert_eq!((spread_top("t2", "K"), spread_top("wspd10", "m s-1"), spread_top("refl", "dBZ")), (3.0, 10.0, 30.0));
+        assert_eq!((spread_top("uh", "m2 s-2"), spread_top("uh01", "m2 s-2"), spread_top("fog_prob", "1")), (150.0, 75.0, 1.0));
+    }
 
     struct Scratch(PathBuf);
 
@@ -1854,6 +1911,7 @@ mod tests {
             tie_rule: PmmTieRule::FlatIndex,
             width: 480,
             height: 360,
+            layout_scale: 1.0,
             source_label: "test".to_string(),
             overlays: None,
             annotations: None,
@@ -1875,6 +1933,7 @@ mod tests {
             Some(style),
             "ens02",
             "ensemble",
+            Some("Valid Mon 14 Dec 00Z"),
             false,
         )
         .expect("render")
@@ -1924,6 +1983,7 @@ mod tests {
             tie_rule: PmmTieRule::FlatIndex,
             width: 480,
             height: 360,
+            layout_scale: 1.0,
             source_label: "test".to_string(),
             overlays: None,
             annotations: None,
@@ -1932,7 +1992,7 @@ mod tests {
         let draw = |product: &str| {
             render_product(
                 product, &args, &spec, &stack, &coverage, spec.default_threshold, 0.0,
-                &lat, &lon, None, None, "ens02", "ensemble", false,
+                &lat, &lon, None, None, "ens02", "ensemble", Some("Valid Mon 14 Dec 00Z"), false,
             )
             .expect("render")
             .expect("panel drawn")

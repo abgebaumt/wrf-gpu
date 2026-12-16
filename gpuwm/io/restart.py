@@ -570,6 +570,10 @@ STATE_INFRA_ATTRS = frozenset({
     # A primed strict transport inventory may precede its first acoustic
     # producer. Persisted by the optional wrf_mass_carriers_cold header.
     "_wrf_mass_carriers_cold",
+    # What a two-way child's moves replaced in this parent's precipitation
+    # totals (gpuwm.core.nest_rain_relocation): a record the products read,
+    # not model state. Persisted by the optional rain_relocation_moves header.
+    "_rain_relocation_steps",
 
     # DFI ends before the first forecast checkpoint. Filtered numerical
     # carriers are the ordinary serialized fields. These are setup owners,
@@ -1202,6 +1206,12 @@ REBUILT_SCRATCH_SLOTS = frozenset({
     # and re-diagnosed from the post-update ice state (:4856-4858) on every
     # call.  Serializing them would be the bug it would look like a fix for.
     "p3_vmi", "p3_di", "p3_rhopo", "p3_vmi2", "p3_di2", "p3_rhopo2",
+    # The experimental physics options' work arrays (gpuwm.core.p3_wet_ice,
+    # pbl3d; cloud_shadow3d's are the cs3d_ prefix below): each call writes
+    # every word of each before it reads one, and what a step keeps goes into
+    # the reflectivity slot or the QKE field.  Unclassified, they ended the
+    # first real run of each at its final state digest.
+    "p3_zwet", "p3_fw", "pbl3d_qke",
     # The CUDA port's device companions (2026-08-29).  Same class and the
     # same argument as the three diagnostics above, and stated as EXACT
     # NAMES rather than a "p3_" prefix for the reason the mp=28 block gives:
@@ -1280,6 +1290,9 @@ REBUILT_SCRATCH_SLOTS |= _registered_column_rebuilt_slots()
 
 REBUILT_SCRATCH_PREFIXES = (
     "irrigation_",
+    # cloud_shadow_3d = 1 (gpuwm.core.cloud_shadow3d): every work plane is
+    # rewritten inside each radiation call before it is read.
+    "cs3d_",
     # GPUWM_REGIONAL_YSU_REUSE (physics.ysu_reused_outputs): YSU writes every one of these output buffers on
     # each call before anything reads it. Unclassified, a fast-mode YSU run stopped at its first checkpoint.
     "ysu_out_",
@@ -1291,6 +1304,9 @@ REBUILT_SCRATCH_PREFIXES = (
     "gfs_rad_",
     # GPUWM_RK3_GRAPH (gpuwm.core.rk3_graph): stabilized physics-tendency scratch overwritten before every RK3 replay.
     "rk3g_",
+    # ARWEN_PLUS (gpuwm.core.arwen_plus.scratch_slots): work planes of the fused steps, written before they are
+    # read in every step.
+    "arwen_plus_",
     # BouLac rewrites every work plane each call; its prognostic TKE
     # is explicitly serialized outside this workspace prefix.
     "boulac_",
@@ -1525,6 +1541,9 @@ DRIVER_REBUILT_ATTRS = frozenset({
     # checkpoint's values.  Unclassified, it ended every slope_rad run's
     # forecast at the final state digest (first real run of the port).
     "topo_shortwave",
+    # cloud_shadow_3d = 1 (gpuwm.core.cloud_shadow3d): latitude, longitude and
+    # the start time, nothing a step writes; the fluxes it moves are fields.
+    "cloud_shadow3d",
     # Rebuilt geometry/kernel; all held undimmed arrays alias fields/*,
     # including the initialized marker used to preserve radiation cadence.
     "eclipse",
@@ -5364,6 +5383,10 @@ def _restart_payload(path, state, cfg, *, run_trackers=None,
     if getattr(state, "_setup_feedback_base", None) is not None:
         header["strict_feedback_base"] = {
             "schema": 1, "children": dict(state._feedback_base_children)}
+    from gpuwm.core.nest_rain_relocation import HEADER_KEY as _RAIN_MOVES, header_rows as _rain_move_rows
+    rain_moves = _rain_move_rows(state)
+    if rain_moves:
+        header[_RAIN_MOVES] = rain_moves
     if getattr(state, "_setup_feedback_geography", None) is not None:
         header["surface_feedback_geography"] = {
             "schema": 1, "names": sorted(state._setup_feedback_geography),
@@ -7065,6 +7088,54 @@ def _identity_matches_under_current_rules(header, model) -> bool:
     return normalise(stored) == normalise(live)
 
 
+#: Said when the live run's step is limited over steep ground and the
+#: checkpoint's was not.
+TERRAIN_LIMIT_RESTART_NOTICE = (
+    "Its step had no terrain limit (no ERA5 run did before 3.0.16): "
+    "start it again")
+
+
+def _changed_run_settings(gid: int, header, model) -> str:
+    """The run settings that differ, off the checkpoint's own record of them.
+
+    The case-data route (ERA5 forcing) publishes no named identity
+    components, so its refusal could not say what differs.  Breakage it
+    prevents: an ERA5 run begun on 3.0.15 over steep ground, whose step
+    3.0.16 limits, was refused at its resume as "a different run" with no
+    word of the step (3 km over the Andes, 15 s there and 7.5 s here).
+    """
+
+    record = header.get("config")
+    try:
+        live = json.loads(json.dumps(
+            configuration_echo(model.nodes_by_grid_id[gid].cfg.run),
+            default=str))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return ""  # this message runs inside a refusal: never a second failure
+    if not isinstance(record, Mapping):
+        return ""
+    adaptive = bool(record.get("use_adaptive_time_step")
+                    and live.get("use_adaptive_time_step"))
+    # Under an adaptive clock the recorded step is the one it had reached.
+    skip = CONFIG_RUN_LENGTH_FIELDS | CONFIG_DIAGNOSTIC_FIELDS | (
+        ADAPTIVE_DERIVED_RUN_FIELDS if adaptive else frozenset())
+    changed = [key for key in sorted(set(record) & set(live) - set(skip))
+               if record[key] != live[key]]
+    if not changed:
+        return ""
+    detail = "Settings that differ from the checkpoint's: " + ", ".join(
+        f"{key} {record[key]!r} -> {live[key]!r}" for key in changed[:12])
+    if len(changed) > 12:
+        detail += f" and {len(changed) - 12} more"
+    limited = ((record.get("max_time_step", -1) in (-1, 0)
+                and (live.get("max_time_step") or 0) > 0) if adaptive else
+               "dt" in changed and live["dt"] < record["dt"])
+    if limited and live.get("terrain_clock") != "pinned":
+        # First and short: the terminal shows a refusal's first 240 characters.
+        detail = TERRAIN_LIMIT_RESTART_NOTICE + ".  " + detail
+    return ".  " + detail
+
+
 def tree_fingerprint_mismatch_reason(gid: int, header, model) -> str:
     """Name what actually differs, and what a restart is allowed to change.
 
@@ -7111,7 +7182,8 @@ def tree_fingerprint_mismatch_reason(gid: int, header, model) -> str:
                 f"{moved.get('posture', '')}")
     if not isinstance(stored, Mapping) or not isinstance(live, Mapping):
         return (f"{prefix} (experiment fingerprint mismatch); a checkpoint "
-                "resumes only into the run that wrote it")
+                "resumes only into the run that wrote it"
+                + _changed_run_settings(gid, header, model))
     _absent = object()
     differing = sorted(
         name for name in set(stored) | set(live)
@@ -8019,9 +8091,26 @@ def write_tree_restart(directory, model, valid_time: datetime, *,
         # Children first, root commit marker last.
         for node in reversed(nodes):
             gid = int(node.cfg.grid_id)
+            started = bool(getattr(node, "_started", True))
+            if (not started and node.cfg.run.diff_opt == 1
+                    and not node.cfg.run.polar
+                    and getattr(node.state, "_streamed_domain", None) is None):
+                # A nest that starts later than its parent, checkpointed
+                # before its start: every member carries the diff_opt=1
+                # thermal reference (the restore requires it), and this
+                # state has never stepped, so its reference is its own
+                # initial theta.  Taken before the tree's elapsed time is
+                # imposed below, which would read as an evolved state.  The
+                # state is replaced at the nest's start, so this reference
+                # never reaches a step.  Breakage it prevents: d02 starting
+                # at 15Z with restart_interval 60 stopped the run at the 13Z
+                # checkpoint, "diff_opt=1 restart is missing its original
+                # thermal reference".
+                from gpuwm.core.dycore import initialize_coordinate_reference
+                initialize_coordinate_reference(node.state, node.cfg.run,
+                                                evolved=False)
             node.state.elapsed_seconds = ticks / tick_den
             bits = int(np.float32(node.clock.dtbc_fp32).view(np.uint32))
-            started = bool(getattr(node, "_started", True))
             lifecycle = "STARTED" if started else "NOT_STARTED"
             domain_start_time = (
                 model.schedule.clock.start_time
@@ -9598,6 +9687,8 @@ def _apply_validated_restart(validated: _ValidatedRestart,
         state._wrf_mass_carriers_cold = False
 
     _restore_feedback_setup(header, stored, state)
+    from gpuwm.core.nest_rain_relocation import HEADER_KEY as _RAIN_MOVES, restore_rows as _restore_rain_moves
+    _restore_rain_moves(state, header.get(_RAIN_MOVES))
 
     stored_state = {key[len("state/"):]: value
                     for key, value in stored.items()

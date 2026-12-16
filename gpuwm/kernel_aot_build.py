@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import concurrent.futures
 import hashlib
+import json
 import lzma
 import multiprocessing
 import time
@@ -110,7 +111,13 @@ def _compile_job(job):
 
 
 def _request_identity(row):
-    return (row["module_key"], tuple(row["options"]), row["arch"], str(row.get("compile_request")))
+    """A request on one architecture, the same whatever order its compile metadata's keys come in.
+
+    A base pack's rows are read back from JSON written with sorted keys, while a fresh recipe's metadata keeps the order it
+    was built in, so str() of the two never matched: a request recompiled because its headers changed (the regional
+    adjoint's ysu, noah and sfclay column units after item 30, 3.0.16) kept its stale base row beside the new one, the
+    loader took the first, refused it on its header tree, and the run compiled the unit."""
+    return (row["module_key"], tuple(row["options"]), row["arch"], json.dumps(row.get("compile_request"), sort_keys=True))
 
 
 def build(output, recipes, *, architectures=ARCHITECTURES, workers=None, base_pack=None):

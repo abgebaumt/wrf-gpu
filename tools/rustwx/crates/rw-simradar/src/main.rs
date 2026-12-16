@@ -719,6 +719,14 @@ fn run() -> Result<(), String> {
         println!("{}", atmosphere::ABI);
         return Ok(());
     }
+    if args.len() == 1 && args[0] == "--awips-abi" {
+        println!("{}", rw_awips::ABI);
+        return Ok(());
+    }
+    if args.len() == 1 && args[0] == "--awips-list" {
+        println!("{}", rw_awips::export::list());
+        return Ok(());
+    }
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
         println!(
             "{}\nrw_simradar --capabilities\nrw_simradar --estimate REQUEST.json schema=simulated-radar.resources/v1\nrw_simradar --canonical-atmosphere SOURCE.nc --out OUTPUT.nc schema=native-atmosphere.columns/v1",
@@ -760,6 +768,32 @@ fn run() -> Result<(), String> {
     );
     Ok(())
 }
+/// `--awips-request REQUEST.json`: gridded dual-polarisation volumes for a
+/// forecast office's display (`rw-awips`), progress as JSON lines. It lives
+/// in this binary because the scattering tables do. Exit 2 is a refusal with
+/// its reason, 1 a failure.
+fn awips(path: &Path) -> std::process::ExitCode {
+    let mut emit = |event: serde_json::Value| println!("{event}");
+    let outcome = std::fs::read(path)
+        .map_err(|e| rw_awips::fail(format!("read {}: {e}", path.display())))
+        .and_then(|bytes| {
+            serde_json::from_slice::<rw_awips::request::Request>(&bytes)
+                .map_err(|e| rw_awips::refuse(format!("request: {e}")))
+        })
+        .and_then(|request| rw_awips::export::run(&request, &mut emit));
+    match outcome {
+        Ok(_) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            println!(
+                "{}",
+                serde_json::json!({"event": "error", "refused": error.is_refusal(), "message": error.message()})
+            );
+            eprintln!("{error}");
+            std::process::ExitCode::from(error.exit_code())
+        }
+    }
+}
+
 /// `GPUWM_BRIDGE_SOURCE_REV=<40-hex commit>`: the source revision this
 /// binary was built from, embedded so the release cut can prove a staged
 /// binary matches the commit being released by reading bytes alone.
@@ -770,6 +804,10 @@ pub static GPUWM_BRIDGE_SOURCE_REV_STAMP: &str =
 
 fn main() -> std::process::ExitCode {
     let _ = std::hint::black_box(GPUWM_BRIDGE_SOURCE_REV_STAMP);
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.len() == 2 && args[0] == "--awips-request" {
+        return awips(Path::new(&args[1]));
+    }
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {

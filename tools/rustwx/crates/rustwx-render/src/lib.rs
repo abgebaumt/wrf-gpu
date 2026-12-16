@@ -14,7 +14,9 @@ pub mod footer;
 pub mod georeference;
 pub mod ladder;
 pub mod layout_plan;
+pub mod line_key;
 pub mod mesh_cells;
+mod neutral_band;
 mod overlay;
 mod panel;
 mod presentation;
@@ -40,7 +42,8 @@ pub use contour_fill::{
 pub use error::RustwxRenderError;
 pub use layout_plan::{
     BarSide, CanvasPlan, LayoutMode, LayoutTable, PlanRect, SectionPlan, SheetPlan, SizeClass,
-    auto_layout_active, canvas_plan_for, layout_mode, register_canvas_plan, set_layout_mode,
+    StripPlan, StripShape,
+    SheetDoesNotFit, auto_layout_active, canvas_plan_for, layout_mode, register_canvas_plan, set_layout_mode,
 };
 pub use rasterize::{cuda_rasterize_stats, print_cuda_rasterize_stats_if_enabled};
 
@@ -79,7 +82,8 @@ pub use request::{
     ChromeScale, Color, ColorScale, ContourFillLayer, ContourLayer, ContourLinePattern,
     ContourStyle,
     DiscreteColorScale, DomainFrame, DomainFrameSource, ExtendMode, Field2D, GeographicClipBounds,
-    GridShape, InverseRasterProjection, LatLonGrid, MapRenderRequest, ProductKey, ProductMaturity,
+    GridShape, InverseRasterProjection, LatLonGrid, LineKeyEntry, MapRenderRequest, ProductKey,
+    ProductMaturity,
     ProductSemanticFlag, ProductSemantics, ProjectedDomain, ProjectedExtent,
     ProjectedLabelPlacement, ProjectedLineOverlay, ProjectedMarkerShape, ProjectedPlaceLabel,
     ProjectedPlaceLabelPriority, ProjectedPlaceLabelStyle, ProjectedPointOverlay,
@@ -127,7 +131,7 @@ pub use crate::radar_tables::{
 };
 pub use crate::colorbar::{legend_color_at_rel, legend_tick_rel};
 use crate::colormap::Extend;
-pub use crate::colormap::{
+pub use crate::colormap::{name_bands,
     ColormapBuildOptions, LegendControls, LegendMode, LevelDensity, LeveledColormap, RenderDensity,
     densify_discrete_scale,
 };
@@ -186,7 +190,7 @@ fn planned_cells_draw_sharp(request: &MapRenderRequest, masked: bool) -> bool {
     if !masked {
         return false;
     }
-    let Some(plan) = layout_plan::canvas_plan_for(request.width, request.height) else {
+    let Some(plan) = request.canvas_plan() else {
         return false;
     };
     let shape = &request.field.grid.shape;
@@ -198,10 +202,8 @@ fn planned_cells_draw_sharp(request: &MapRenderRequest, masked: bool) -> bool {
 
 /// The whole-number factor a planned size class draws place labels at: 1
 /// on a standard or phone frame and on every fixed canvas, 2 on a large one.
-fn planned_label_factor(width: u32, height: u32) -> u32 {
-    layout_plan::canvas_plan_for(width, height)
-        .map(|plan| plan.scale.round().max(1.0) as u32)
-        .unwrap_or(1)
+fn planned_label_factor(plan: Option<CanvasPlan>) -> u32 {
+    plan.map(|plan| plan.scale.round().max(1.0) as u32).unwrap_or(1)
 }
 
 /// The text scale step that draws a label `factor` times its size.  The
@@ -263,13 +265,13 @@ fn contour_fill_overlay(layer: &ContourFillLayer, ny: usize, nx: usize) -> Optio
             over_color: colors.last().copied(),
             mask_below: None,
             categories: false,
-            equal_bands: false,
+            equal_bands: false, band_names: Vec::new(),
         },
     })
 }
 
-fn planned_domain_frame(frame: Option<DomainFrame>, width: u32, height: u32) -> Option<DomainFrame> {
-    let Some(plan) = layout_plan::canvas_plan_for(width, height) else {
+fn planned_domain_frame(frame: Option<DomainFrame>, plan: Option<CanvasPlan>) -> Option<DomainFrame> {
+    let Some(plan) = plan else {
         return frame;
     };
     frame.map(|frame| DomainFrame {
@@ -737,7 +739,7 @@ impl RustRenderer {
                 // A planned canvas was sized for its map: there is no
                 // padding for a pass to find, and the map stays exactly
                 // where the plan put it.
-                let planned = layout_plan::canvas_plan_for(opts.width, opts.height).is_some();
+                let planned = opts.canvas_plan().is_some();
                 let image = match opts.domain_frame {
                     _ if planned => image,
                     Some(frame) if matches!(frame.source, DomainFrameSource::MapViewport) => {
@@ -887,11 +889,13 @@ pub struct SheetHeader<'a> {
     pub subtitle_right: Option<&'a str>,
 }
 
-/// Draw a multi-panel sheet on its plan (`LayoutTable::plan_sheet`): each
+/// Draw a multi-panel sheet on its plan (`LayoutTable::plan_sheet`, or
+/// `LayoutTable::plan_sheet_on` for a canvas of a named size): each
 /// member map at one cell's size, a label strip over each, the map header
 /// across the top, and one colour bar shared by every member (members of
-/// one sheet share a scale).  The members must be sized to
-/// `sheet.member`; their own titles and bars are not drawn.
+/// one sheet share a scale).  The members must be laid out by
+/// `sheet.member` ([`MapRenderRequest::member_plan`]); their own titles and
+/// bars are not drawn.
 pub fn render_planned_sheet(
     sheet: &SheetPlan,
     members: &[MapRenderRequest],
@@ -904,7 +908,6 @@ pub fn render_planned_sheet(
             capacity: sheet.cells.len(),
         });
     }
-    register_canvas_plan(sheet.member);
     struct Chrome {
         canvas: Rgba,
         title: Rgba,
@@ -918,7 +921,9 @@ pub fn render_planned_sheet(
     let mut chrome: Option<Chrome> = None;
     let mut images = Vec::with_capacity(members.len());
     for (index, request) in members.iter().enumerate() {
-        if (request.width, request.height) != (sheet.member.canvas_w, sheet.member.canvas_h) {
+        if (request.width, request.height) != (sheet.member.canvas_w, sheet.member.canvas_h)
+            || request.member_plan != Some(sheet.member)
+        {
             return Err(RustwxRenderError::PanelSizeMismatch {
                 index,
                 expected_width: sheet.member.canvas_w,
@@ -958,9 +963,17 @@ pub fn render_planned_sheet(
         if let Some(label) = labels.get(index).map(|label| label.trim()).filter(|l| !l.is_empty()) {
             let strip = sheet.labels[index];
             let size = sheet.label_px;
-            let baseline = strip.y as f32 + strip.h as f32 * 0.72;
-            let top = (baseline - text::ascent_px(size, true)).round() as i32;
-            text::draw_text_px(&mut canvas, label, strip.x as i32, top, chrome.title, size, true);
+            // A label strip of several lines is filled from its foot, so every label stands on its own map.
+            let lines = match sheet.label_lines {
+                0 | 1 => vec![label.to_string()],
+                _ => chrome_plan::label_lines(label, strip.w, size).unwrap_or_else(|| vec![label.to_string()]),
+            };
+            let line_h = strip.h as f32 / sheet.label_lines.max(1) as f32;
+            for (above, line) in lines.iter().rev().enumerate() {
+                let baseline = strip.bottom() as f32 - line_h * (above as f32 + 1.0) + line_h * 0.72;
+                let top = (baseline - text::ascent_px(size, true)).round() as i32;
+                text::draw_text_px(&mut canvas, line, strip.x as i32, top, chrome.title, size, true);
+            }
         }
     }
     let units = header.units.map(str::to_string).unwrap_or(chrome.units);
@@ -971,7 +984,12 @@ pub fn render_planned_sheet(
         header.subtitle_center,
         header.subtitle_right,
     );
-    chrome_plan::draw_plan_header(&mut canvas, &sheet.frame, &header_text, chrome.title, chrome.meta);
+    if sheet.header_wraps {
+        let wrapped = chrome_plan::wrapped_plan_header(&sheet.frame, &header_text);
+        chrome_plan::draw_wrapped_plan_header(&mut canvas, &sheet.frame, &wrapped, chrome.title, chrome.meta);
+    } else {
+        chrome_plan::draw_plan_header(&mut canvas, &sheet.frame, &header_text, chrome.title, chrome.meta);
+    }
     if let Some(bar) = sheet.bar {
         let levels = render::colorbar_levels_for_ticks(&chrome.cmap);
         if levels.len() >= 2 {
@@ -990,6 +1008,69 @@ pub fn render_planned_sheet(
         }
     }
     Ok(canvas)
+}
+
+/// What stands over one map of a strip: its name, and the facts under it
+/// (start and lead, observation time, source), most important first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StripCaption {
+    pub name: String,
+    pub facts: Vec<String>,
+}
+
+/// One drawn strip.
+pub struct StripImage {
+    pub image: RgbaImage,
+    /// Each map's own transform on the finished strip, in member order;
+    /// `None` for a member with no place on the earth or no published
+    /// projection.
+    pub georeferences: Vec<Option<PanelGeoReference>>,
+}
+
+/// Draw maps of one grid and one colour scale side by side on their plan
+/// ([`LayoutTable::plan_strip_for`]): the header, each map under its name and
+/// its facts, and one bar for all of them.  No text is drawn on a map: a
+/// member's own title, bar and "nothing to draw" note are left out, and its
+/// place labels and contour labels are dropped here.
+///
+/// Facts wider than their map wrap onto the rows the plan holds for them, so
+/// a source or a licence credit is never cut.
+pub fn render_strip(
+    strip: &StripPlan,
+    mut members: Vec<MapRenderRequest>,
+    captions: &[StripCaption],
+    header: SheetHeader<'_>,
+) -> Result<StripImage, RustwxRenderError> {
+    for member in &mut members {
+        member.projected_place_labels.clear();
+        for contour in &mut member.contours {
+            contour.labels = false;
+            contour.show_extrema = false;
+        }
+        member.colorbar = false;
+    }
+    let sheet = &strip.sheet;
+    let mut image = render_planned_sheet(sheet, &members, &[], header)?;
+    let (name_ink, fact_ink) = chrome_plan::header_inks();
+    for (caption, label) in captions.iter().zip(&sheet.labels) {
+        chrome_plan::draw_strip_caption(&mut image, strip, *label, caption, name_ink, fact_ink);
+    }
+    let georeferences = members
+        .iter()
+        .zip(&sheet.cells)
+        .map(|(member, cell)| {
+            let projection = member.resolved_projection.filter(|projection| !projection.is_cartesian())?;
+            Some(PanelGeoReference::new(
+                sheet.canvas_w,
+                sheet.canvas_h,
+                georeference::PlotRect { x: cell.x, y: cell.y, width: cell.w, height: cell.h },
+                projection,
+                member.projected_domain.as_ref()?.extent.clone(),
+                member.geographic_bounds?,
+            ))
+        })
+        .collect();
+    Ok(StripImage { image, georeferences })
 }
 
 pub fn render_image(request: &MapRenderRequest) -> Result<RgbaImage, RustwxRenderError> {
@@ -1150,6 +1231,10 @@ fn with_render_state_profile_with_style<T>(
             },
         )
     };
+    if cmap.equal_bands {
+        cmap.band_names = crate::colormap::band_names(
+            request.field.product.as_named().unwrap_or_default(), cmap.legend_colors_for_display().len());
+    }
     let cropped = request.legend_crop_step.is_some_and(|step| {
         !overlay_only && cmap.crop_legend_to_field(&request.field.values, step)
     });
@@ -1257,7 +1342,7 @@ fn with_render_state_profile_with_style<T>(
         // A size class past standard draws its labels at the class's
         // scale, the way it draws the header and the bar: a large frame
         // kept standard-size place labels, a quarter of the type around them.
-        let label_factor = planned_label_factor(request.width, request.height);
+        let label_factor = planned_label_factor(request.canvas_plan());
         let mut projected_place_labels = Vec::with_capacity(request.projected_place_labels.len());
         for place_label in &request.projected_place_labels {
             projected_place_labels.push(ProjectedPlaceLabelOverlay {
@@ -1417,7 +1502,7 @@ fn with_render_state_profile_with_style<T>(
             } else {
                 request.raster_sample_mode
             },
-            domain_frame: planned_domain_frame(request.domain_frame, request.width, request.height),
+            domain_frame: planned_domain_frame(request.domain_frame, request.canvas_plan()),
             map_extent: projected_domain.map(|domain| MapExtent {
                 x_min: domain.extent.x_min,
                 x_max: domain.extent.x_max,
@@ -1447,6 +1532,12 @@ fn with_render_state_profile_with_style<T>(
             streamlines,
             presentation,
             empty_note: request.empty_note.clone(),
+            member_plan: request.member_plan,
+            line_key: request
+                .line_key
+                .iter()
+                .map(|entry| (entry.label.clone(), entry.color.into()))
+                .collect(),
         };
 
         let state_timing = RenderStateTiming {
@@ -1478,13 +1569,22 @@ pub fn build_colormap(scale: &ColorScale, options: ColormapBuildOptions) -> Leve
     let discrete = scale.resolved_discrete();
 
     let colors: Vec<Rgba> = discrete.colors.into_iter().map(Into::into).collect();
-    LeveledColormap::from_palette_with_options(
+    let mut cmap = LeveledColormap::from_palette_with_options(
         &colors,
         &discrete.levels,
         discrete.extend.into(),
         discrete.mask_below,
         options,
-    )
+    );
+    // A difference, increment, error or anomaly scale reads alike on both sides of zero, on the map and on the bar.
+    if !cmap.categories
+        && !cmap.equal_bands
+        && cmap.mask_below.is_none()
+        && neutral_band::has_neutral_band(&discrete.levels, &colors)
+    {
+        neutral_band::settle(&mut cmap, &colors, options.render_density.palette_multiplier);
+    }
+    cmap
 }
 
 /// The colorbar tick VALUES the PNG renderer would label for `cmap` with the

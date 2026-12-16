@@ -143,16 +143,16 @@ def _geog_hint() -> str:
     """
 
     from gpuwm.geog_assets import (
-        GEOG_CONSUMER_WRF, datasets_required_by, size_phrase)
+        GEOG_CONSUMER_WRF, datasets_staged_for, size_phrase)
 
-    wrf = datasets_required_by(GEOG_CONSUMER_WRF)
+    wrf = datasets_staged_for(GEOG_CONSUMER_WRF)
     return ("gpuwm fetch-geog\n"
             "  # downloads every pinned WPS_GEOG dataset\n"
             f"  # ({size_phrase()}) into\n"
             "  # $GPUWM_CASE_DATA_ROOT/WPS_GEOG, or --root DIR.\n"
             "  # Resumable, SHA-256-verified, re-run safe.\n"
-            f"  # `--datasets wrf` stages the {len(wrf)} pins the WRF static\n"
-            f"  # builder opens ({size_phrase(wrf)}) and\n"
+            f"  # `--datasets wrf` stages the {len(wrf)} pins a regional\n"
+            f"  # forecast reads ({size_phrase(wrf)}) and\n"
             "  # skips the pins only `gpuwm mesh` or a named\n"
             "  # geog_data_res option reads.")
 
@@ -6460,8 +6460,8 @@ def _geog_tree_checks(geog: Path, *,
 
     from gpuwm.geog_assets import (
         GEOG_CONSUMER_MESH, GEOG_CONSUMER_WRF, GEOG_CONSUMERS,
-        datasets_required_by, default_geog_consumers, archive_for,
-        packaged_recipe_datasets)
+        datasets_required_by, default_geog_consumers,
+        archive_for, packaged_recipe_datasets)
 
     wanted = default_geog_consumers() if consumers is None else consumers
 

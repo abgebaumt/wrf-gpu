@@ -91,6 +91,33 @@ def test_mass_only_export_uses_destination_number_policy(tmp_path):
         np.testing.assert_allclose(fields[key].south.value / 13., expected, rtol=2e-6)
 
 
+@pytest.mark.parametrize("mp,volume", [(38, "qvolg"), (900, "volg")])
+def test_thompson_graupel_hail_and_tempo_take_their_numbers_and_graupel_volume(
+        tmp_path, mp, volume):
+    """An export made before 3.0.16 holds these schemes' masses alone."""
+    cfg = _cfg(mp_physics=mp, aer_init_opt=0, wif_input_opt=0)
+    case = _case(tmp_path, cfg, fields="QCLOUD QRAIN QICE QSNOW QGRAUP")
+    derived = set()
+    intervals = wrfinput.read_wrfbdy(
+        **case, use_linear_export=True, derived_numbers=derived).intervals
+    assert derived == {"nc", "nr", "ni", "ng", volume}
+    number, held = handover_numbers.graupel_moments(mp, np.float32(0.0002), 1.)
+    for interval in intervals:
+        for side in ("west", "east", "south", "north"):
+            table = {name: getattr(interval.fields[name], side) for name in derived}
+            for name in ("nc", "nr", "ni"):
+                assert (table[name].value > 0).all(), name
+            for end in (0, 1):
+                for name, expected in (("ng", number), (volume, held)):
+                    np.testing.assert_allclose(
+                        (table[name].value + 60 * end * table[name].tendency) / 13.,
+                        expected, rtol=2e-6)
+    case["cfg"] = _cfg(mp_physics=mp, aer_init_opt=0, wif_input_opt=0,
+                       hydrometeor_handover_numbers=False)
+    fields = wrfinput.read_wrfbdy(**case, use_linear_export=True).intervals[0].fields
+    assert "qg" in fields and derived.isdisjoint(fields)
+
+
 def test_single_moment_snow_in_source_scheme_stays_single_moment(tmp_path):
     case = _case(tmp_path, _cfg())
     fields = wrfinput.read_wrfbdy(**case, use_linear_export=True).intervals[0].fields

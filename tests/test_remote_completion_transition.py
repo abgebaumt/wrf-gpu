@@ -3,7 +3,7 @@
 The runner emits protocol-only bytes, never weather. Queue entries are already
 processed/evicted so this test cannot invoke a renderer or another viewer worker.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -119,7 +119,7 @@ if prepared:
     events[-1]["emitted_unix_ms"] = _steady_unix_ms()
 (root / "events.jsonl").write_text("".join(json.dumps(row)+"\n" for row in events))
 with socket.socket(socket.AF_UNIX) as ready:
-    ready.connect(sys.argv[2])
+    ready.connect("\0" + sys.argv[2])
     ready.sendall(b"R")
     assert ready.recv(1) == b"X"
 raise SystemExit(int(sys.argv[3]))
@@ -207,17 +207,18 @@ def transition(tmp_path, monkeypatch):
     monkeypatch.setattr(rw, "_now", steady_now)
     processes, descriptors, sockets = [], [], []
     directory, output, config, plan = job_inputs(tmp_path, "completion-fixture")
-    # Short socket path: pytest's own tmp_path may exceed AF_UNIX's 108 bytes.
-    import tempfile
-    with tempfile.TemporaryDirectory(prefix="arwen-completion-") as socket_dir:
-        socket_path = str(Path(socket_dir) / "runner.sock")
+    # The runner's barrier socket is named in Linux's abstract namespace (this module runs on
+    # Linux only), so no directory decides its length: a path under tmp_path or TMPDIR passes
+    # AF_UNIX's 108-byte limit whenever the suite's scratch sits deep, and every case here then
+    # failed at setup (OSError: AF_UNIX path too long; 77 errors, 3.0.16 run of 15 Dec 2026).
+    with nullcontext("arwen-completion-" + secrets.token_hex(8)) as socket_name:
         listener = socket.socket(socket.AF_UNIX)
         sockets.append(listener)
-        listener.bind(socket_path)
+        listener.bind("\0" + socket_name)
         listener.listen(1)
         listener.settimeout(WATCHDOG)
         record = job_record(tmp_path, directory, output, config, plan,
-            [sys.executable, "-c", RUNNER, str(directory), socket_path, "0", "experiment"])
+            [sys.executable, "-c", RUNNER, str(directory), socket_name, "0", "experiment"])
         c = SimpleNamespace(workspace=tmp_path, directory=directory, record=record,
                             output=output, config=config, plan=plan, processes=processes)
 

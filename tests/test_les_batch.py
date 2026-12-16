@@ -198,3 +198,76 @@ start = 2026-12-04T18:00:00
             assert np.array_equal(np.asarray(words).reshape(first[name].shape), first[name]), name
     row = lb.compare_member_dirs(member, tmp_path / "alone" / "member0000")
     assert row["identical"], row
+
+
+@pytest.mark.skipif(not _card(), reason="needs a CUDA card")
+def test_a_plan_larger_than_any_card_is_refused_before_it_is_built(tmp_path, capsys):
+    """Priced on the real card: before, 500 members were all started and ran out of memory."""
+    path = _plan(tmp_path, "[les]\nminutes = 0.6\n[les_batch]\nmembers = 500\n")
+    out = tmp_path / "out"
+    assert lb.main(["run", str(path), "--out", str(out)]) == 2
+    assert "500 members of 117 x 117 x 118" in capsys.readouterr().err
+    assert not out.exists()
+
+
+@pytest.mark.skipif(not _card(), reason="needs a CUDA card")
+@pytest.mark.parametrize("scheduler", lb.SCHEDULERS)
+def test_members_complete_in_the_memory_their_price_asks(tmp_path, monkeypatch, scheduler):
+    """The count a refusal names has to run in the room it was counted for.
+
+    Both members' pools draw on one budget of two priced pools and the shared
+    tables. Before, the pools kept their freed blocks from one another: one
+    member found no room for its radiation and was written off.
+    """
+    import threading
+    import cupy as cp
+    from cupy.cuda import memory
+
+    plan = lb.load_plan(_plan(tmp_path, '''
+[les]
+nx = 64
+nz = 60
+dx = 120.0
+ztop = 4000.0
+dt = 0.6
+minutes = 0.2
+km_opt = 2
+lateral = "periodic"
+physics = "full"
+radt_minutes = 0.05
+history_interval_s = 6.0
+warm_steps = 2
+check_interval_steps = 10
+write_history = true
+write_restart = false
+[les_batch]
+members = 2
+'''))
+    price = lb.admit_members(plan.shape, plan.members)
+    pool_share = price["member_bytes"] - lb.MEMBER_OUTSIDE_POOL_BYTES["full"]
+    tables = 384 * 2**20
+    lock, held = threading.Lock(), {"now": 0, "refused": 0}
+
+    class Budgeted(memory.BaseMemory):
+        def __init__(self, size):
+            self.size, self.device_id, self.ptr = size, cp.cuda.get_device_id(), 0
+            with lock:
+                if held["now"] + size > 2 * pool_share + tables:
+                    held["refused"] += 1
+                    raise cp.cuda.runtime.CUDARuntimeError(2)
+                held["now"] += size
+            self.ptr = cp.cuda.runtime.malloc(size)
+
+        def __del__(self):
+            if self.ptr:
+                cp.cuda.runtime.free(self.ptr)
+                self.ptr = 0
+                with lock:
+                    held["now"] -= self.size
+
+    pool = cp.cuda.MemoryPool
+    monkeypatch.setattr(cp.cuda, "MemoryPool",
+                        lambda *a, **k: pool(lambda size: memory.MemoryPointer(Budgeted(size), 0)))
+    summary = lb.run_batch(plan, tmp_path / "out", log=lambda _text: None, scheduler=scheduler)["summary"]
+    assert held["refused"], "the budget never bound, so nothing was tested"
+    assert summary["completed"] == 2, summary

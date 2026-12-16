@@ -1939,7 +1939,7 @@ mod tests {
         assert_eq!(total.convert, UnitConvert::MmToInches);
         assert_eq!(total.display_units, "in");
         // The run total draws on the total scale (to 30 in); the 1-h window
-        // keeps the shorter-window scale, whose bands the total scale opens with.
+        // on its window's one scale (to 3 in), whose bands the total scale opens with.
         assert_eq!(
             total.scale.resolved_discrete(),
             crate::qpf::qpf_total_inches_scale(),
@@ -1947,8 +1947,8 @@ mod tests {
         );
         assert_eq!(
             hourly.scale.resolved_discrete(),
-            crate::qpf::qpf_inches_scale(),
-            "the 1-h window keeps the shorter-window QPF scale"
+            crate::qpf::qpf_window_inches_scale(1),
+            "the 1-h window draws on its window's one scale"
         );
         assert_eq!(total.title, "Total QPF");
         assert_eq!(hourly.title, "1-h QPF", "titles pin the window identity");

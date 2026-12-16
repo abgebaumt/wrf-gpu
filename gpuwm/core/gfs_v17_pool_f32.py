@@ -22,6 +22,7 @@ and ``sm_100`` cards, as well as 24 km 8-GPU GEFS (~128k cols/rank) and 60 km L1
 """
 from __future__ import annotations
 
+import calendar
 import math
 import os
 from datetime import datetime, timedelta
@@ -2123,6 +2124,8 @@ class GfsV17HostF32:
         f["forecast_utc_hour"] = valid.hour + valid.minute / 60.0 + valid.second / 3600.0
         doy = valid.timetuple().tm_yday
         f["forecast_julian_day"] = (doy - 1) + f["forecast_utc_hour"] / 24.0
+        # the pool template is of 2024: a run in another year kept its 366 days
+        f["number_of_days_in_current_year"] = 366 if calendar.isleap(valid.year) else 365
         date_us = (valid.year, valid.month, valid.day, 0, valid.hour, valid.minute, valid.second, 0)
         self._last_date_us = date_us
         if self._fast_fwd and self._date_us_dev is not None:

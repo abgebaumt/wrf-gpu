@@ -168,6 +168,7 @@ def _posted_source(tmp_path, *, expected, markers):
         (posting / posted_lead_marker_name(lead)).write_text(json.dumps(
             {"schema": POSTED_LEAD_SCHEMA, "source": "hrrr-native",
              "cycle": "2025-03-14T12", "lead": lead, "objects": []}))
+    (tmp_path / "c.json").write_text("{}")  # a composition with no companion source
     return _PostedMappedSource(
         posting=posting, input_manifest=tmp_path / "input-manifest.json",
         composition=tmp_path / "c.json", mapping=tmp_path / "m.json",

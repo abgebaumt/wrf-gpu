@@ -244,3 +244,69 @@ def test_thompson_trace_rain_below_the_activity_floor_is_left_unseeded():
     assert nr[0] == 0 and nr[2] == 0 and nr[3] == 0
     assert receipt["species"]["nr"] == 1
     assert receipt["rain_number_seed"] == {"seeded_cells": 1, "trace_cells_left": 2}
+
+
+def _correct_cfg(mp):
+    from dataclasses import replace
+    return replace(_exact_cfg(mp), hydrometeor_handover_numbers=True)
+
+
+@pytest.mark.parametrize("mp, numbers", [
+    (50, ("nr", "ni")), (51, ("nc", "nr", "ni")), (52, ("nc", "nr", "ni")),
+    (53, ("nc", "nr", "ni")), (55, ("nr", "ni"))])
+def test_a_p3_or_ishmael_start_and_ring_bring_the_number_with_the_mass(mp, numbers):
+    """THE BREAKAGE: an HRRR start of P3 with no numbers (6 May 2024 21Z) held
+    89,424 rain and 13,977 ice cells at number zero: 34,772 cells above 50 dBZ
+    and a 71 dBZ maximum at its first frame."""
+    from gpuwm.boundary_fields import boundary_hydrometeor_fields
+    from gpuwm.ingest.microphysics_cold_start import (
+        cold_start_contract, cold_start_seeded_numbers)
+    cfg, exact = _correct_cfg(mp), _exact_cfg(mp)
+    three = ("qc", "qr", "qi")
+    assert boundary_hydrometeor_fields(cfg, three) == (*three, *numbers)
+    assert boundary_hydrometeor_fields(exact, three) == three
+    assert set(cold_start_seeded_numbers(cfg)) == set(numbers)
+    assert cold_start_seeded_numbers(exact) == {}
+    if mp in (50, 52, 53):  # the packages a native HRRR start prepares
+        assert set(numbers) <= set(cold_start_contract(cfg)[1])
+    # Every cell with a mass the scheme holds leaves with a finite number, and
+    # a number the source published is kept to the bit.
+    shape = (2, 3, 4)
+    pairs = hn.handover_number_pairs(mp, cfg)
+    masses = {m: np.full(shape, 1.0e-4, np.float32) for m, _ in pairs}
+    carried = {n: np.zeros(shape, np.float32) for _, n in pairs}
+    for mass in masses.values():
+        mass[0, 0, 0] = 0.0
+    for number in carried.values():
+        number[1] = 4321.0
+    receipt = hn.close_numbers(mp, masses, carried, rho=np.ones(shape),
+                               temperature=np.full(shape, 255.0))
+    for mass, number in pairs:
+        got = carried[number]
+        assert got[0, 0, 0] == 0.0 and (got[masses[mass] > 0] > 0).all()
+        assert np.isfinite(got).all() and (got[1] == 4321.0).all()
+        size = masses[mass][0, 1] / got[0, 1]
+        assert (size < 1.0e-7).all(), (number, size)
+        kind = {"qc": "cloud", "qr": "rain", "qi": "ice"}[mass]
+        assert receipt[f"{kind}_number_seed"]["seeded_cells"] == 11
+
+
+@pytest.mark.parametrize("enabled", (True, False))
+def test_a_p3_wrfinput_with_mass_alone_is_numbered_as_it_is_read(enabled):
+    from types import SimpleNamespace
+    from gpuwm.ingest.wrfinput import active_moisture_map, _restore_active_moisture
+
+    cfg = SimpleNamespace(mp_physics=50, moist=True, morr_rimed_ice=1,
+                          hydrometeor_handover_numbers=enabled)
+    shape = (3, 2, 2)
+    names = active_moisture_map(cfg)
+    raw = {key: np.zeros(shape, np.float32) for key in names}
+    raw["QRAIN"][0] = raw["QICE"][2] = 1.0e-5
+    theta = np.full(shape, 300.0, np.float32)
+    state = SimpleNamespace(
+        **{name: np.zeros(shape, np.float32) for name in names.values()},
+        p=np.full(shape, 7.0e4, np.float32), total_theta=lambda: theta)
+    _restore_active_moisture(state, raw, cfg, np)
+    assert bool((state.nr[0] > 0).all()) is enabled
+    assert bool((state.ni[2] > 0).all()) is enabled
+    assert not state.nr[1:].any() and not state.ni[:2].any()

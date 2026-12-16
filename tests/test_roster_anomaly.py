@@ -18,6 +18,7 @@ class Met:
     valid_time: datetime
     levels_hpa: np.ndarray
     fields: dict = field(default_factory=dict)
+    source_levels: str | None = None
 
 
 NY, NX = 12, 15
@@ -115,6 +116,26 @@ def test_the_pair_mean_is_the_centre_and_untouched_fields_stay_byte_equal(tmp_pa
     assert np.allclose(tapered.fields["TT"][-1] - isobaric.fields["TT"][-1], 1.0 * taper, atol=1e-3)
     # a terrain-following column follows its surface pressure
     assert np.allclose(plus.fields["PRES"][0] / met.fields["PRES"][0], (100500.0 + 150.0) / 100500.0, rtol=1e-6)
+
+
+def test_a_pressure_level_source_stays_isobaric_through_the_anomaly(tmp_path):
+    """RRFS and HRRR pressure levels carry a flat PRES.  Scaled with a surface
+    that varies it is flat no longer, so the member's snapshot says it is
+    isobaric and the initializer keeps real.exe's column assembly
+    (gpuwm.ingest.real.source_column_assembly; read off the scaled PRES, a
+    real RRFS member's start was refused).  The member's fields are as before."""
+    met = _met(hybrid=True)
+    psfc = (100500.0 - 400.0 * np.arange(NX)[None, :] + np.zeros((NY, 1))).astype(np.float32)
+    met = Met(met.valid_time, met.levels_hpa, {**met.fields, "PSFC": psfc})
+    plus = _anomaly(tmp_path, 1, name="iso").apply(met, LAT, LON, start_time=START)
+    assert plus.source_levels == "isobaric"
+    assert max(float(plane.max() - plane.min()) for plane in plus.fields["PRES"]) > 1.0
+    assert np.allclose(plus.fields["PRES"] / met.fields["PRES"], (psfc + 150.0) / psfc, rtol=1e-6)
+    # A terrain-following PRES is left for the initializer to read.
+    sigma = np.linspace(1.0, 0.2, met.levels_hpa.size)[:, None, None]
+    terrain = Met(met.valid_time, met.levels_hpa,
+                  {**met.fields, "PRES": (sigma * psfc[None]).astype(np.float32)})
+    assert _anomaly(tmp_path, 1, name="tf").apply(terrain, LAT, LON, start_time=START).source_levels is None
 
 
 def test_the_increment_is_linear_in_time_between_donor_knots(tmp_path):
@@ -219,3 +240,31 @@ def test_an_edge_time_takes_the_wider_cap_share_and_the_start_the_strict_one(tmp
         start.apply(_met(), LAT, LON, start_time=START)
     document = json.loads(start.path.read_text())
     assert document["refuse_share"] == 0.005 and document["boundary_refuse_share"] == 0.05
+
+
+def test_each_time_judges_its_moisture_on_its_own_levels_when_times_interleave(tmp_path):
+    # Forcing times are built on several threads (mapped_direct forcing_time_workers). A time whose
+    # build is interleaved with another's must judge its moisture refusal on its own levels only:
+    # 2026-12-10's card run filed one time with 3 humidity details and the next with 1.
+    anomaly = _anomaly(tmp_path, 1, name="interleave")
+    original = MemberAnomaly._humidity
+    nested = {"done": False}
+
+    def interleaved(self, *args, **kwargs):
+        result = original(self, *args, **kwargs)
+        if not nested["done"]:
+            nested["done"] = True
+            self.apply(_met(15), LAT, LON, start_time=START)   # another time's build, mid-way
+        return result
+
+    MemberAnomaly._humidity = interleaved
+    try:
+        anomaly.apply(_met(12), LAT, LON, start_time=START)
+    finally:
+        MemberAnomaly._humidity = original
+    rows = [row for row in anomaly.receipt["times"] if row["applied"]]
+    assert len(rows) == 2
+    for row in rows:
+        assert [entry["field"] for entry in row["moisture_detail"]] == ["SPFH", "Q2"], row["valid_time"]
+    written = json.loads(anomaly.write_receipt().read_text(encoding="utf-8"))
+    assert [row["valid_time"] for row in written["times"]] == sorted(row["valid_time"] for row in written["times"])

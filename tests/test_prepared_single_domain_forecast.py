@@ -402,7 +402,9 @@ def test_prepared_runner_capability_query_is_side_effect_free_without_run_args(
         # HRRR Alaska and the public RRFS v1 retrospectives.
         "nam", "nam218", "narr", "hrrr-ak", "rrfs-public",
         # 3.0.13: the RRFS ensemble members on the Alaska, Hawaii and Puerto Rico domains.
-        "rrfs-ens-ak", "rrfs-ens-hi", "rrfs-ens-pr"} | model_table_rows)
+        "rrfs-ens-ak", "rrfs-ens-hi", "rrfs-ens-pr",
+        # 3.0.16: RAP on its own 13 km rotated grid, pressure and hybrid levels.
+        "rap13", "rap-native-na"} | model_table_rows)
     assert payload["physics_profile_ids"] == list(runner.PHYSICS_PROFILES)
     assert payload["report_schema"] == runner.REPORT_SCHEMA
     assert payload["window"]["limit_policy"] \
@@ -429,6 +431,8 @@ def test_prepared_runner_capability_query_is_side_effect_free_without_run_args(
         "icon-d2": "uniform-positive-whole-hour",
         "rap": "uniform-positive-whole-hour",
         "rap-native": "uniform-positive-whole-hour",
+        "rap13": "uniform-positive-whole-hour",
+        "rap-native-na": "uniform-positive-whole-hour",
         "rrfs": "uniform-positive-whole-hour",
     }
     twentycr = payload["source_profiles"]["20crv3"]

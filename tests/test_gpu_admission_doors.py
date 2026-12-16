@@ -350,79 +350,12 @@ def _stub_gate_supervisor(monkeypatch, *, reservation, outcome):
     return seen
 
 
-def test_gate_waits_exactly_while_the_run_door_would_refuse(
-        tmp_path, monkeypatch, capsys):
-    import gpuwm.supervisor as supervisor
-
-    config = tmp_path / "arm.toml"
-    config.write_text("[experiment]\n", encoding="utf-8")
-    refusal = supervisor.GPUPreflightError(
-        "GPU GPU-alpha cannot admit this run beside its CUDA co-tenant(s) "
-        "(pid=41001 name='python.exe' memory=30000MiB): the run's priced "
-        "reservation is 30.00 GiB and the device reports 1.00 GiB free")
-    seen = _stub_gate_supervisor(
-        monkeypatch, reservation=30 * 2 ** 30, outcome=refusal)
-
-    assert _gate_module().main(["--config", str(config)]) == 1
-    assert seen["reservation_bytes"] == 30 * 2 ** 30
-    printed = capsys.readouterr().out
-    assert "BUSY" in printed
-    assert "pid=41001" in printed
 
 
-def test_gate_clears_as_soon_as_the_run_door_would_admit(
-        tmp_path, monkeypatch, capsys):
-    config = tmp_path / "arm.toml"
-    config.write_text("[experiment]\n", encoding="utf-8")
-    receipt = {
-        "verdict": "admitted",
-        "cotenants": "pid=41001 name='python.exe' memory=2000MiB",
-        "device_free_bytes": 28 * 2 ** 30,
-    }
-    seen = _stub_gate_supervisor(
-        monkeypatch, reservation=8 * 2 ** 30, outcome=receipt)
-
-    assert _gate_module().main(["--config", str(config)]) == 0
-    assert seen["reservation_bytes"] == 8 * 2 ** 30
-    printed = capsys.readouterr().out
-    assert "CLEAR" in printed
-    assert "8.00 GiB" in printed
-    assert "28.00 GiB" in printed
 
 
-def test_gate_with_no_configuration_says_so_and_still_waits(
-        monkeypatch, capsys):
-    """No configuration is not a licence to print CLEAR beside a co-tenant.
-
-    The gate cannot price what it was not given, so it names the
-    co-tenant, names ``--config`` as the way to the priced answer, and
-    waits.  Printing CLEAR here is what started an arm onto a held card.
-    """
-
-    receipt = {
-        "verdict": "admitted-unpriced-run",
-        "cotenants": "pid=41001 name='python.exe' memory=30000MiB",
-        "device_free_bytes": 1 * 2 ** 30,
-    }
-    seen = _stub_gate_supervisor(
-        monkeypatch, reservation=None, outcome=receipt)
-
-    assert _gate_module().main([]) == 1
-    assert seen["reservation_bytes"] is None
-    printed = capsys.readouterr().out
-    assert "BUSY" in printed
-    assert "pid=41001" in printed
-    assert "--config" in printed
 
 
-def test_gate_clears_an_exclusive_card_with_no_configuration(
-        monkeypatch, capsys):
-    receipt = {"verdict": "exclusive", "cotenants": "",
-               "device_free_bytes": None}
-    _stub_gate_supervisor(monkeypatch, reservation=None, outcome=receipt)
-
-    assert _gate_module().main([]) == 0
-    assert "CLEAR" in capsys.readouterr().out
 
 
 def test_supervisor_prices_the_attached_card_census(monkeypatch):

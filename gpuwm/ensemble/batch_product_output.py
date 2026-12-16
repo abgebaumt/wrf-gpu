@@ -269,6 +269,38 @@ def read_ensemble_output_manifest(path):
     return document
 
 
+def _percentile_unavailable_rows(reason, requests):
+    """product_availability rows for percentiles asked for and not made (an older rw_ensbatch, fewer than
+    PERCENTILE_MIN_MEMBERS members, or a failed reduction or drawing); none otherwise."""
+    if reason is None:
+        return []
+    from gpuwm.ensemble.batch_products import PERCENTILE_FIELDS
+    return [dict(field=r.field, product="percentile", status="unavailable", reason=str(reason))
+            for r in requests if r.field in PERCENTILE_FIELDS]
+
+
+def _gust_unavailable_rows(reason, asked, made):
+    """A product_availability row for the members' in-run gust that failed this run (HeadlineDiagnosticCollector
+    gust), when the hour has no gust; none otherwise."""
+    if reason is None or not any(r.field == "gust" for r in asked) or any(r.field == "gust" for r in made):
+        return []
+    return [dict(field="gust", product="all", status="unavailable", reason=str(reason))]
+
+
+def _without_percentiles(requests):
+    """The same requests with no percentile levels (the switch-off requests); requests without levels are kept."""
+    from dataclasses import replace
+    return tuple(replace(r, percentiles=()) if r.percentiles else r for r in requests)
+
+
+def _note_once(owner, key, line):
+    """Print ``line`` to stderr the first time ``key`` is seen on ``owner``."""
+    seen = owner.__dict__.setdefault("_notes_said", set())
+    if key not in seen:
+        seen.add(key)
+        print(line, file=sys.stderr, flush=True)
+
+
 class NativeDiagnosticSpool:
     """Bounded 2-D member replay across cards, packs and ordinary fallback.
 
@@ -286,9 +318,15 @@ class NativeDiagnosticSpool:
                  renderer, domain="d01", keep_member_files=False,
                  unavailable_products=(), tile_rows=32, events=None,
                  member_order=None, member_metadata=(), export_coordinates=False,
-                 gpu_replay=False, resume=False, source_label=None, member_pool=None, totals_since=None):
+                 gpu_replay=False, resume=False, source_label=None, member_pool=None, totals_since=None,
+                 percentile_unavailable=None, gust_unavailable=None):
         from gpuwm.ensemble.batch_products import _positive_int
         self.root = Path(root)
+        # Why the members' in-run gust stopped (HeadlineDiagnosticCollector._contain_gust_failure), or None.
+        self.gust_unavailable = None if gust_unavailable is None else str(gust_unavailable)
+        # Why the ensemble percentiles asked for (the `percentile` products keyword) are not made, or None: each
+        # complete hour then lists them unavailable with this reason (product_availability) instead of failing.
+        self.percentile_unavailable = None if percentile_unavailable is None else str(percentile_unavailable)
         # Where the totals since the run's start begin (rain_total and the winter totals): written into every
         # aggregate as `totals_since`, so the renderer titles them with their period ("24 h total precipitation
         # (since 12/12 00Z)"). None writes no start, and the titles keep their plain words.
@@ -800,6 +838,7 @@ class NativeDiagnosticSpool:
                 product_availability=[dict(field=r.field, product=kind, status=status, reason=str(reason))
                     for r in self.requests for kind in ("mean", "spread", "min", "max", "finite_count",
                         *(("probability",) if r.thresholds else ()),
+                        *(("percentile",) if r.percentiles else ()),
                         *(("pmm",) if r.field in ("refl", "rain_total") else ()),
                         *(("paintball",) if r.paintball else ()),
                         *(("spaghetti",) if r.spaghetti else ()),
@@ -858,30 +897,34 @@ class NativeDiagnosticSpool:
                 self.deleted.append({"path": self._relative(path), "bytes": size})
             self._manifest()
             return {k: v for k, v in frame.items() if k != "packs"}
+        # Percentiles (experimental) never cost the hour its other products. Fewer than PERCENTILE_MIN_MEMBERS members, a
+        # failed percentile reduction or a failed percentile drawing leaves every other product file of the hour as the
+        # switch-off hour writes it and lists percentile unavailable with the reason. THE BREAKAGE THIS PREVENTS (fold
+        # check of 13 Dec 2026, L4 and L9): a percentile failure inside the in-run product step failed the hour's
+        # whole product set; a two-member "10th percentile" was 0.9 min + 0.1 max under a percentile's name.
+        from gpuwm.ensemble.batch_products import PERCENTILE_MIN_MEMBERS
+        percentile_reason = getattr(self, "percentile_unavailable", None)
+        if any(r.percentiles for r in requests) and len(frame["members_received"]) < PERCENTILE_MIN_MEMBERS:
+            percentile_reason = f"fewer than {PERCENTILE_MIN_MEMBERS} members ({len(frame['members_received'])})"
+            requests = _without_percentiles(requests)
         started = time.perf_counter()
-        plan = product_memory_plan(requests, {r.field: self.shape for r in requests},
-                                   members=self.members, include_pmm=True)
+        try:
+            outputs, requests, plan = self._reduce_frame(frame, requests, valid, available_bytes=available_bytes,
+                                                         array_module=xp)
+        except Exception as error:  # noqa: BLE001 - only the percentile part is retired; the rest is reduced again
+            if not any(r.percentiles for r in requests):
+                raise
+            percentile_reason = f"the percentile reduction failed: {type(error).__name__}: {error}"
+            _note_once(self, ("percentile-reduction", valid), f"ensemble percentiles at {valid}: {percentile_reason}")
+            outputs, requests, plan = self._reduce_frame(frame, _without_percentiles(requests), valid,
+                                                         available_bytes=available_bytes, array_module=xp)
         # NMEP/LPMM (opt-in per request) are GPU reductions over the whole
         # grid; the row tiles and the Rust CPU reduction carry the rest.
-        plain = tuple(without_neighbourhood(r) for r in requests)
         neighbourhood = tuple(r for r in requests if r.nmep_km or r.lpmm_km is not None)
         render_products = tuple(render_products) + tuple(kind for kind, asked in (
             ("nmep", any(r.nmep_km for r in neighbourhood)),
             ("lpmm", any(r.lpmm_km is not None for r in neighbourhood))) if asked and kind not in render_products
             and render_products)  # none asked (GPUWM_ENSEMBLE_MAPS=none) stays none
-        if self.gpu_replay:
-            outputs = self._gpu_reference_replay(frame, requests, plan,
-                available_bytes=available_bytes, array_module=xp)
-        else:
-            outputs, retired = rustwx.reduce_ensemble_diagnostics(self.renderer,
-                packs=frame["packs"], member_order=self.member_order, shape=self.shape,
-                valid_time=valid, requests=plain, inventory=(plan if plain == requests else product_memory_plan(
-                    plain, {r.field: self.shape for r in plain}, members=self.members,
-                    include_pmm=True)).inventory(self.members),
-                scratch_directory=frame["packs"][0]["path"].parent,
-                **({"member_weights": self.member_weights} if self.member_weights is not None else {}))
-            self.deleted.extend({"path": self._relative(row["path"]), "bytes": row["bytes"]}
-                                for row in retired)
         if neighbourhood:
             self._neighbourhood_replay(frame, neighbourhood, outputs, available_bytes=available_bytes)
         reduction_seconds = time.perf_counter() - started
@@ -930,9 +973,29 @@ class NativeDiagnosticSpool:
         write_seconds = time.perf_counter() - started
         started = time.perf_counter()
         # No product kind asked (GPUWM_ENSEMBLE_MAPS=none, production.py): the aggregate frame is written, no map drawn.
-        maps, transcript = rustwx.run_ensemble_product_renderer(self.renderer, render_source or path,
+        # The percentile maps are a second drawing of the same file, so the first is the switch-off drawing exactly and a
+        # percentile failure takes nothing else with it.
+        main_products = tuple(kind for kind in render_products if kind != "percentile")
+        # (The lambda's own render_products is the kinds of one drawing.)
+        draw = lambda render_products: rustwx.run_ensemble_product_renderer(self.renderer, render_source or path,
             out_dir=self.root / "maps", fields=tuple(r.field for r in requests),
-            domain=self.domain, products=render_products, source_label=self.source_label) if render_products else ([], "")
+            domain=self.domain, products=render_products, source_label=self.source_label)
+        maps, transcript = draw(main_products) if main_products else ([], "")
+        if "percentile" in render_products and any(f"{r.field}:percentile" in outputs for r in requests):
+            try:
+                drawn, text = draw(("percentile",))
+                maps, transcript = list(maps) + list(drawn), transcript + text
+            except Exception as error:  # noqa: BLE001 - the hour keeps every other product as the switch off has it
+                percentile_reason = f"the percentile maps failed: {type(error).__name__}: {error}"
+                _note_once(self, ("percentile-drawing", valid), f"ensemble percentiles at {valid}: {percentile_reason}")
+                self._remove_percentile_maps(valid)
+                for key in [key for key in outputs if key.endswith((":percentile", ":percentiles"))]:
+                    del outputs[key]
+                requests = _without_percentiles(requests)
+                public.requests, public.outputs = tuple(replace(r, postage_stamp=False) for r in requests), outputs
+                write_product_frame(pending, public, valid_time=valid, latitude=self.latitude,
+                                    longitude=self.longitude, global_attrs=event_attrs or None)
+                pending.replace(path)
         frame.update(status="complete", products=[self._relative(path)], maps=[self._relative(p) for p in maps],
             reduction_seconds=reduction_seconds, write_seconds=write_seconds,
             render_seconds=time.perf_counter() - started, renderer_transcript=transcript,
@@ -940,8 +1003,9 @@ class NativeDiagnosticSpool:
             product_availability=[dict(field=r.field, product=kind, status="complete",
                 **weight_receipt(self.member_order, self.member_weights, frame["members_received"]))
                 for r in requests for kind in ("mean", "spread", "min", "max", "probability", "pmm", "paintball", "spaghetti",
-                                               "nmep", "lpmm")
-                if f"{r.field}:{kind}" in outputs],
+                                               "nmep", "lpmm", "percentile")
+                if f"{r.field}:{kind}" in outputs] + _percentile_unavailable_rows(percentile_reason, requests)
+                + _gust_unavailable_rows(getattr(self, "gust_unavailable", None), self.requests, requests),
             replay_backend="cuda_reference" if self.gpu_replay else "rust_cpu",
             gpu_replay_required_bytes=self.replay_memory_plan().required_bytes(self.members) if self.gpu_replay else 0,
             host_product_payload_bytes=sum(a.nbytes for a in outputs.values()),
@@ -958,6 +1022,38 @@ class NativeDiagnosticSpool:
             self.deleted.append({"path": self._relative(path), "bytes": size})
         self._manifest()
         return {k: v for k, v in frame.items() if k != "packs"}
+
+    def _reduce_frame(self, frame, requests, valid, *, available_bytes, array_module):
+        """(outputs, requests, plan) of one complete hour: the CUDA reference replay or the Rust CPU reducer."""
+        from gpuwm import rustwx
+        plan = product_memory_plan(requests, {r.field: self.shape for r in requests},
+                                   members=self.members, include_pmm=True)
+        if self.gpu_replay:
+            return self._gpu_reference_replay(frame, requests, plan, available_bytes=available_bytes,
+                                              array_module=array_module), requests, plan
+        plain = tuple(without_neighbourhood(r) for r in requests)
+        outputs, retired = rustwx.reduce_ensemble_diagnostics(self.renderer,
+            packs=frame["packs"], member_order=self.member_order, shape=self.shape,
+            valid_time=valid, requests=plain, inventory=(plan if plain == requests else product_memory_plan(
+                plain, {r.field: self.shape for r in plain}, members=self.members,
+                include_pmm=True)).inventory(self.members),
+            scratch_directory=frame["packs"][0]["path"].parent,
+            **({"member_weights": self.member_weights} if self.member_weights is not None else {}))
+        self.deleted.extend({"path": self._relative(row["path"]), "bytes": row["bytes"]} for row in retired)
+        return outputs, requests, plan
+
+    def _remove_percentile_maps(self, valid):
+        """Delete the ens_pct maps of this hour a failed percentile drawing left behind (its own output only)."""
+        stamp = str(valid).replace(":", "_").replace("/", "_")
+        folder = self.root / "maps" / self.domain
+        for path in sorted(folder.glob("ens_pct*/*/*.png")) if folder.is_dir() else ():
+            if path.name.endswith(f"_{stamp}.png"):
+                path.unlink()
+                for parent in (path.parent, path.parent.parent):
+                    try:
+                        parent.rmdir()
+                    except OSError:
+                        break
 
     def finish_in_subprocess(self, valid_time, *, available_bytes, consumer,
                 render_products=("mean", "spread", "min", "max", "prob", "paintball", "postage", "pmm", "spaghetti")):
@@ -995,6 +1091,10 @@ class NativeDiagnosticSpool:
             if getattr(self, "totals_since", None) is not None:
                 # The isolated worker titles the totals with their period as the parent would.
                 request["totals_since"] = self.totals_since
+            if getattr(self, "percentile_unavailable", None) is not None:
+                request["percentile_unavailable"] = self.percentile_unavailable
+            if getattr(self, "gust_unavailable", None) is not None:
+                request["gust_unavailable"] = self.gust_unavailable
             request_path.write_text(json.dumps(request, sort_keys=True) + "\n", encoding="utf-8")
             environment = dict(os.environ, CUDA_VISIBLE_DEVICES="", GPUWM_NO_LOCAL_GPU="1")
             consumer.run_owned([sys.executable, "-m", "gpuwm.ensemble.product_worker",
@@ -1098,6 +1198,8 @@ class NativeDiagnosticSpool:
         for request in requests:
             if request.thresholds:
                 outputs[f"{request.field}:thresholds"][:] = request.thresholds
+            if request.percentiles:
+                outputs[f"{request.field}:percentiles"][:] = request.percentiles
             rows = min(self.tile_rows, ny)
             values = xp.empty((self.members, rows, nx), dtype=np.float32)
             tile_request = without_neighbourhood(replace(request, postage_stamp=False))
@@ -1133,7 +1235,7 @@ class NativeDiagnosticSpool:
                 for member in range(self.members):
                     values[member, :count].set(member_cache[member, start:start + count])
                 tile()
-                for kind in ("mean", "spread", "min", "max", "finite_count", "probability", "paintball"):
+                for kind in ("mean", "spread", "min", "max", "finite_count", "probability", "paintball", "percentile"):
                     name = f"{request.field}:{kind}"
                     if name in tile.outputs:
                         outputs[name][..., start:start + count, :] = xp.asnumpy(tile.outputs[name])[..., :count, :]
@@ -1236,7 +1338,8 @@ class HeadlineDiagnosticCollector:
                  events=None, array_module=None, member_order=None, member_metadata=(),
                  retain_member_diagnostics=False, defer_replay=False, gpu_replay=False, resume=False,
                  member_pool=None,
-                 columns_end_time=None, masked_rain_counters=False, source_label=None, experimental=False):
+                 columns_end_time=None, masked_rain_counters=False, source_label=None, experimental=False,
+                 percentile=None, gust=None):
         if array_module is None:
             import cupy as array_module
         self.xp, self.root, self.members = array_module, Path(root), index(members)
@@ -1275,6 +1378,31 @@ class HeadlineDiagnosticCollector:
         self.available_bytes = available_bytes
         self.tile_rows = tile_rows
         self.render_products = tuple(render_products)
+        # percentile (experimental, opt-in; the `percentile` products keyword, production.products_percentile, or the
+        # `percentile` map kind in render_products): the 10th, 25th, 50th, 75th and 90th percentiles across members of
+        # the rain windows, the rain total, 10 m wind and gust (batch_products.PERCENTILE_LEVELS), drawn as
+        # ens_pct<NN>_<field>. Made only when this build's rw_ensbatch says it reduces and draws them (the `percentile`
+        # token of --ensemble-products-abi); an older one leaves every other product as it was and lists the
+        # percentiles unavailable with the reason. `self.percentile` says the switch is on (the in-run gust reads it).
+        if percentile is None:
+            # Unsaid: the host switch GPUWM_ENSEMBLE_PERCENTILES (production.products_percentile), off when unset.
+            from gpuwm.ensemble.production import products_percentile
+            percentile = products_percentile(self.render_products) if self.render_products else False
+        self.percentile = bool(percentile) or "percentile" in self.render_products
+        self.percentile_unavailable = None
+        if self.percentile:
+            if array_module is not np:
+                from gpuwm import rustwx
+                self.percentile_unavailable = rustwx.ensemble_percentile_unavailable(self.renderer)
+            if self.percentile_unavailable is None:
+                from gpuwm.ensemble.batch_products import PERCENTILE_LEVELS, with_percentile_products
+                from gpuwm.ensemble.production import percentile_levels
+                # The host's level list (GPUWM_ENSEMBLE_PERCENTILES=10,50,90) when it names one, else every level.
+                self.requests = with_percentile_products(self.requests, levels=percentile_levels() or PERCENTILE_LEVELS)
+                if self.render_products and "percentile" not in self.render_products:
+                    self.render_products += ("percentile",)  # no maps asked (none) stays none
+            else:
+                self.render_products = tuple(kind for kind in self.render_products if kind != "percentile")
         self.spools, self.workspaces, self.rain_history, self.cohorts = {}, {}, {}, {}
         from gpuwm.ensemble.ice_accretion import SavedFrameIce
         self.ice = SavedFrameIce(self.xp)
@@ -1304,6 +1432,14 @@ class HeadlineDiagnosticCollector:
         #: (:class:`gpuwm.live_columns.MemberColumns`); armed on the first member frame, off with GPUWM_COLUMNS=off.
         self.member_columns = None
         self._columns_end_time = columns_end_time
+        # gust (EXPERIMENTAL, opt-in): each member's 10 m gust made on the GPU from its own frame (gpuwm.ensemble.gust,
+        # the single-run map's formula), so the table's gust rows are drawn. Off: nothing is compiled, allocated or
+        # run for it, and a member writing no GUST or WIND_GUST leaves the gust maps unavailable as before.
+        # Unsaid (None), it follows the percentile switch: the percentiles of gust need the members' gust, and with
+        # it the ensemble's gust mean, spread, extremes and chance maps are drawn too.
+        self.gust = self.percentile if gust is None else bool(gust)
+        # Why the members' gust stopped for this run, or None (_contain_gust_failure).
+        self.gust_unavailable = None
 
     def _member_column_frame(self, *, state, streamed, fields, metadata, valid_time, domain, member_id, totals=None):
         """Queue this member frame for its column store when it is due. Never raises into the member.
@@ -1426,6 +1562,42 @@ class HeadlineDiagnosticCollector:
                           options=("--std=c++17",), module=module)
         return self._kernels[device]
 
+    def _member_gust(self, *, state, fields, streamed, shape, device):
+        """This member frame's 10 m gust plane on the device (gpuwm.ensemble.gust), or None without its rows."""
+        from gpuwm.ensemble.gust import diagnose, member_inputs, memory_plan as gust_memory_plan
+        found = member_inputs(state=state, fields=fields, streamed=streamed)
+        if found is None:
+            return None
+        workspaces = self.__dict__.setdefault("_gust_workspaces", {})
+        key = (device, tuple(shape))
+        if key not in workspaces:
+            from gpuwm.ensemble.batch_storage import BatchStorage
+            workspaces[key] = BatchStorage(gust_memory_plan(shape), 1, array_module=self.xp,
+                                           available_bytes=self._budget())
+        inputs, shift = found
+        return diagnose(inputs, workspace=workspaces[key].arrays, array_module=self.xp, shift=shift)
+
+    def _contain_gust_failure(self, error):
+        """The members' in-run gust failed (a frame of another shape, no room on the card): it is off for the rest of
+        this run, its buffers are freed, and each hour from here lists gust unavailable with the reason.
+
+        The hour in progress drops gust for every member (a spool draws a field only when every member of the hour
+        supplied it), so no hour ends with gust from some members only; hours already complete keep theirs. THE
+        BREAKAGE THIS PREVENTS (fold check of 13 Dec 2026, L4): the gust ran inside each member's history callback, so
+        one raise failed every member and the whole ensemble where only the gust maps should have gone missing.
+        """
+        self.gust = False
+        self.gust_unavailable = f"the members' gust failed: {type(error).__name__}: {error}"
+        self.__dict__.pop("_gust_workspaces", None)
+        if hasattr(self.xp, "get_default_memory_pool"):
+            try:
+                self.xp.get_default_memory_pool().free_all_blocks()
+            except Exception:  # noqa: BLE001 - freeing cached blocks is best effort
+                pass
+        for spool in self.spools.values():
+            spool.gust_unavailable = self.gust_unavailable
+        _note_once(self, "gust", f"ensemble gust: off for the rest of this run: {self.gust_unavailable}")
+
     def _budget(self):
         if self.available_bytes is None:
             return int(self.xp.cuda.runtime.memGetInfo()[0])
@@ -1466,9 +1638,50 @@ class HeadlineDiagnosticCollector:
         key = (grid, episode, member, geometry)
         return key if sequence == 0 else key + (sequence,)
 
-    def _record_rain(self, key, tick, cumulative):
-        """Record exact member words; repeated observation of a tick is allowed."""
+    def _fresh_rain_moves(self, key, relocations, shape):
+        """The parent-side moves on this member grid's state that this collector has not yet applied."""
+        if not relocations:
+            return []
+        seen = {row.get("serial") for row in self.rain_relocations
+                if row.get("kind") == TWO_WAY_MOVE and tuple(row.get("member_grid", ())) == tuple(key[:3])}
+        fresh = []
+        for entry in relocations:
+            if entry["serial"] in seen:
+                continue
+            j, i = np.asarray(entry["j"]), np.asarray(entry["i"])
+            if j.shape != i.shape or (j.size and (j.min() < 0 or i.min() < 0
+                                                  or j.max() >= shape[0] or i.max() >= shape[1])):
+                raise ValueError("a two-way nest move's feedback window lies off this member grid; "
+                                 f"member/grid={key[:3]}, move {entry['serial']}")
+            fresh.append(entry)
+        return fresh
+
+    def _record_rain(self, key, tick, cumulative, relocations=None):
+        """Record exact member words; repeated observation of a tick is allowed.
+
+        ``relocations``: the moves of a two-way nest recorded on this grid's
+        own state (gpuwm.core.nest_rain_relocation.ledger). At a move's first
+        feedback the parent's totals on the cells newly inside the child's
+        feedback window are replaced by the nest's (WRF's "avg" rule), so
+        they may fall there, by at most the parent-minus-nest amount the
+        engine recorded. That amount is carried (``relocation_carry``) and
+        added to the counters before they are checked, stored and
+        differenced, so the run total and every window across a move are
+        the rain that fell. A decrease anywhere else, at any other time, or
+        larger than what was replaced is still a reset.
+        """
         history = self.rain_history.setdefault(key, {})
+        fresh = self._fresh_rain_moves(key, relocations, cumulative.shape)
+        carry_before = history.get("relocation_carry")
+        carry = carry_before
+        if fresh:
+            carry = np.zeros(cumulative.shape, np.float32) if carry is None else carry.copy()
+            for entry in fresh:
+                np.add.at(carry, (np.asarray(entry["j"], np.intp), np.asarray(entry["i"], np.intp)),
+                          np.asarray(entry["replaced_mm"], np.float32))
+        raw = cumulative
+        if carry is not None:
+            cumulative = (cumulative + carry).astype(raw.dtype, copy=False)
         if tick <= self._resume_rain_ticks.get(key, -1):
             if tick in history and cumulative.tobytes() != history[tick].tobytes():
                 raise ValueError("resumed member precipitation differs at a retained clock")
@@ -1500,11 +1713,43 @@ class HeadlineDiagnosticCollector:
             floor = 1e-6 + 4 * np.spacing(np.maximum(np.abs(cumulative), np.abs(history[latest])))
             if np.any(delta < -floor):
                 point = np.unravel_index(int(np.argmin(delta)), delta.shape)
+                moved = ("" if carry is None else
+                    f", after adding back what two-way nest moves replaced ({len(fresh)} new move(s) here; "
+                    f"{float(carry[point])} mm at this cell)")
                 raise ValueError("member cumulative precipitation reset; QPF would be invalid: "
                     f"member/grid={key[:3]}, ticks={latest}->{tick}, "
                     f"cells={int(np.count_nonzero(delta < -floor))}, min_change_mm={float(delta[point])}, "
                     f"at={point}, previous_mm={float(history[latest][point])}, "
-                    f"current_mm={float(cumulative[point])}")
+                    f"current_mm={float(cumulative[point])}{moved}")
+        if fresh:
+            history["relocation_carry"] = carry
+            earlier_counter = history[max(numeric_ticks)] if numeric_ticks else None
+            for entry in fresh:
+                j, i = np.asarray(entry["j"], np.intp), np.asarray(entry["i"], np.intp)
+                replaced = np.asarray(entry["replaced_mm"], np.float32)
+                row = {"kind": TWO_WAY_MOVE, "serial": entry["serial"], "member_grid": list(key[:3]),
+                    "grid_id": key[0], "episode": key[1], "member_id": key[2], "ticks_us": tick,
+                    "engine_elapsed_us": entry.get("elapsed_us"), "child_grid_id": entry["child_grid_id"],
+                    "child_i_parent_start": entry["i_parent_start"], "child_j_parent_start": entry["j_parent_start"],
+                    "feedback_window": list(entry["feedback_window"]),
+                    "previous_feedback_window": list(entry["previous_feedback_window"]),
+                    "fields": list(entry["fields"]), "cells": int(j.size),
+                    "replaced_mm_sum": float(replaced.sum(dtype=np.float64)) if j.size else 0.0,
+                    "replaced_mm_max": float(replaced.max()) if j.size else 0.0,
+                    "replaced_mm_min": float(replaced.min()) if j.size else 0.0,
+                    "reason": "the child's first two-way feedback after a move replaced the parent's own "
+                              "precipitation totals inside its new feedback window with the nest's (WRF Registry "
+                              "\"avg\"); the counters stay as WRF leaves them",
+                    "rain_total": "the replaced amount is added back: totals and windows across the move are the "
+                                  "rain that fell",
+                    "rolling_qpf": "available across the move"}
+                if earlier_counter is not None:
+                    raw_change = (raw[j, i] + (0 if carry_before is None else carry_before[j, i])
+                                  - earlier_counter[j, i]).astype(np.float64)
+                    small = 1e-6 + 4 * np.spacing(np.maximum(np.abs(raw[j, i]), np.abs(earlier_counter[j, i])))
+                    row.update(cells_decreased=int(np.count_nonzero(raw_change < -small)),
+                               largest_decrease_mm=float(-raw_change.min()) if j.size and raw_change.min() < 0 else 0.0)
+                self.rain_relocations.append(row)
         if "initial" not in history:
             history["initial"] = cumulative.copy()
             self.rain_initial_ticks[key] = tick
@@ -1539,11 +1784,12 @@ class HeadlineDiagnosticCollector:
         return history
 
     def capture_rain_counters(self, fields, *, valid_time, grid_id, episode,
-                              member_id, latitude, longitude, absent_zero_fields=()):
+                              member_id, latitude, longitude, absent_zero_fields=(), relocations=None):
         """Capture baseline or exact QPF endpoints without publishing a frame.
 
         This observer never clips a timestep or interpolates a counter.
         Initial capture occurs before stepping, independently of history_begin.
+        ``relocations``: this grid's two-way nest moves (see _record_rain).
         """
         with self._lock:
             xp = self.xp
@@ -1581,7 +1827,7 @@ class HeadlineDiagnosticCollector:
                  np.int32("RAINSH" in resident), np.int32(0)))
             geometry = hashlib.sha256(latitude.tobytes() + longitude.tobytes()).hexdigest()
             key = self._placement_key(index(grid_id), index(episode), index(member_id), geometry, advance=True)
-            self._record_rain(key, self._tick(valid_time), xp.asnumpy(get("cumulative")))
+            self._record_rain(key, self._tick(valid_time), xp.asnumpy(get("cumulative")), relocations=relocations)
             return True
 
     def has_rain_counter(self, valid_time, grid_id, episode, member_id, latitude, longitude):
@@ -1617,6 +1863,10 @@ class HeadlineDiagnosticCollector:
         if any(request.field in PTYPE_FIELDS for request in self.requests):
             # The experimental winter types' buffers, only when one is asked (EXPERIMENTAL_THRESHOLDS).
             specs.extend(ptype_memory_plan(shape).arrays)
+        if getattr(self, "gust", False):
+            # The opt-in member gust's level planes (gpuwm.ensemble.gust), only when it is on.
+            from gpuwm.ensemble.gust import memory_plan as gust_memory_plan
+            specs.extend(gust_memory_plan(shape).arrays)
         for name, conditions in self.events.items():
             event_plan = compound_memory_plan(shape, conditions)
             for spec in event_plan.arrays:
@@ -1901,6 +2151,10 @@ class HeadlineDiagnosticCollector:
                 export_coordinates=self.defer_replay,
                 **({"member_pool": self.member_pool / domain} if getattr(self, "member_pool", None) is not None else {}),
                 gpu_replay=self.gpu_replay, source_label=self.source_label, totals_since=self.start_time,
+                **({"percentile_unavailable": self.percentile_unavailable}
+                   if getattr(self, "percentile_unavailable", None) is not None else {}),
+                **({"gust_unavailable": self.gust_unavailable}
+                   if getattr(self, "gust_unavailable", None) is not None else {}),
                 tile_rows=self.tile_rows, events={name: [{"field": c.field, "units": c.units,
                     "threshold": c.threshold, "comparison": c.comparison} for c in conditions]
                     for name, conditions in self.events.items()})
@@ -1959,7 +2213,12 @@ class HeadlineDiagnosticCollector:
             diagnosed.update(dewpoint2=get("dewpoint2"), humidity2=get("humidity2"))
         if has_rain:
             cumulative = xp.asnumpy(get("cumulative"))
-            history = self._record_rain(rain_key, tick, cumulative)
+            from gpuwm.core.nest_rain_relocation import ledger as rain_moves
+            history = self._record_rain(rain_key, tick, cumulative, relocations=rain_moves(state))
+            if "relocation_carry" in history and tick in history:
+                # The counters with what two-way nest moves replaced added
+                # back: the run total, the windows, ice and types below.
+                get("cumulative").set(history[tick])
             get("initial").set(history["initial"])
             difference(((cells + 255) // 256,), (256,),
                        (get("cumulative"), get("initial"), get("rain_total"), np.uint64(cells)))
@@ -2041,9 +2300,13 @@ class HeadlineDiagnosticCollector:
                 archive_fields["RAIN_TOTAL"] = diagnosed["rain_total"]
             self.member_archive.submit(archive_fields, member_id=member_id, valid_time=valid_time,
                 grid_id=grid_id, episode=episode, latitude=latitude, longitude=longitude, array_module=xp)
-        if "REFD_MAX" in resident:
-            diagnosed["refl"] = resident["REFD_MAX"]
-        elif "REFL_10CM" in fields:
+        # Composite reflectivity at the frame's time: the column maximum of the frame's own volume. REFD_MAX, the lowest
+        # level's maximum since the last frame, stands in only for a frame that carries no volume.
+        # THE BREAKAGE THIS PREVENTS: REFD_MAX came first. With nwp_diagnostics = 0 it is zero at every frame, so no
+        # member's map or pool held an echo at any hour (a 3 km HRRR start of 15 Jul 2024 20Z: 0 cells of 35 dBZ, 1,382
+        # in the start). A member stepped in tiles hands it over where the same member on the card does not: no echo at
+        # the start, and 682 cells of 35 dBZ after an hour where its composite has 1,513, under the same title.
+        if "REFL_10CM" in fields:
             volume = xp.asarray(fields["REFL_10CM"], dtype=np.float32)
             if volume.ndim == 2 and volume.shape == latitude.shape:
                 diagnosed["refl"] = volume
@@ -2056,10 +2319,21 @@ class HeadlineDiagnosticCollector:
                 diagnosed["refl"] = get("refl")
             else:
                 raise ValueError("reflectivity has a different grid than ordinary output metadata")
+        elif "REFD_MAX" in resident:
+            diagnosed["refl"] = resident["REFD_MAX"]
         for name in ("GUST", "WIND_GUST"):
             if name in resident:
                 diagnosed["gust"] = resident[name]
                 break
+        if self.gust and "gust" not in diagnosed and any(request.field == "gust" for request in self.requests):
+            try:
+                plane = self._member_gust(state=state, fields=fields, streamed=streamed is not None,
+                                          shape=latitude.shape, device=device)
+            except Exception as error:  # noqa: BLE001 - the member and every other product go on without gust
+                self._contain_gust_failure(error)
+                plane = None
+            if plane is not None:
+                diagnosed["gust"] = plane
         if "UH" in resident:
             diagnosed["uh"] = resident["UH"]
         for suffix in ("01", "02", "03"):
@@ -2097,3 +2371,8 @@ class HeadlineDiagnosticCollector:
         if complete and not self.defer_replay:
             self._schedule_product(spool, valid, device=device)
         return None
+
+
+#: rain_relocations rows for a parent whose totals a two-way nest move replaced (gpuwm.core.nest_rain_relocation).
+#: Defined last so the CUDA compile sites above keep the lines the rounding audit names.
+TWO_WAY_MOVE = "two-way feedback window after a nest move"

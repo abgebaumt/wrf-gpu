@@ -62,10 +62,14 @@ CAMPAIGN_IMPLICIT_RUN_KEYS = {
     # earlier checkpoint and public document ran, so it is absent there;
     # option 2 (published-description C_bd(T_air, p_sfc)) binds by name.
     "opt_snow_compact": 1,
+    "rain_mix6_off": False,
     # The lateral-boundary hydrometeor envelope (fix/door-10): 25 km is the
     # constant every earlier run served with, so it is absent there; any
     # other value (0 serves the linear table) binds.
     "lbc_hydrometeor_envelope_km": 25.0,
+    # The RUC snow energy closure (experimental): off in every earlier run.
+    "ruc_snow_closure": False,
+    "qv_relaxation_mass": "standard",
     "cu_rad_feedback": False,
     "rrtmg_aer3_source": "operational_fork",
     # Disabled moving frames preserve all earlier document/restart identities.
@@ -175,6 +179,12 @@ def drop_capability_campaign_keys(values: dict) -> None:
     # configurations; off, keep every identity unchanged.
     if not values.get("noahmp_wetland", 0):
         values.pop("noahmp_wetland", None)
+    # The experimental physics options (gpuwm.core.pbl3d, cloud_shadow3d,
+    # p3_wet_ice) did not exist in earlier configurations; off, keep every
+    # identity unchanged.
+    for key in ("pbl3d_opt", "cloud_shadow_3d", "p3_wet_ice_refl"):
+        if not values.get(key, 0):
+            values.pop(key, None)
     # Only NTU reads its aerosol population selector. Earlier non-NTU
     # checkpoint and experiment identities contain no such key.
     if int(values.get("mp_physics", 0) or 0) != 56:

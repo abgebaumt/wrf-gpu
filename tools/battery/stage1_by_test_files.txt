@@ -10,3 +10,4 @@ tests/test_companion_physics.py # 969 s in 18 tests
 tests/test_companion_domains_route_companions.py # 900 s in 65 tests
 tests/test_domain_wizard.py # 733 s in 428 tests
 tests/test_wizard_sources.py # 431 s in 455 tests
+tests/test_physics_combination_matrix.py # 937 to 1,048 s in 162 tests (one worker, no natives, 15 Dec 2026)

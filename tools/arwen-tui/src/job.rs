@@ -3,7 +3,14 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// How long a stopped command has to exit after its interrupt before the launcher
+/// force-stops its process tree; `stop_message` names it to the user.
+pub const STOP_GRACE: Duration = Duration::from_secs(5);
+/// How long a launched worker has to report ready before the launcher force-stops it
+/// without releasing the command.
+pub const READY_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct Job {
     pub dir: PathBuf,
@@ -22,6 +29,11 @@ pub struct Job {
     force_stopped: bool,
     startup_released: bool,
     pub completion_notice: Option<String>,
+    /// `STOP_GRACE` for every product job. A test lengthens it on a loaded host, where a
+    /// slow interpreter is otherwise force-stopped as if it had ignored the interrupt.
+    pub stop_grace: Duration,
+    /// `READY_TIMEOUT` for every product job; lengthened by a test the same way.
+    pub ready_timeout: Duration,
     #[cfg(windows)]
     owner: windows::Owner,
 }
@@ -142,6 +154,8 @@ impl Job {
             force_stopped: false,
             startup_released: false,
             completion_notice: None,
+            stop_grace: STOP_GRACE,
+            ready_timeout: READY_TIMEOUT,
             #[cfg(windows)]
             owner,
         })
@@ -156,8 +170,8 @@ impl Job {
             return Ok(self.outcome);
         }
         if !self.startup_released && !self.stopping {
-            if self.started.elapsed() >= std::time::Duration::from_secs(30) {
-                self.completion_notice = Some("Python did not become ready within 30 seconds. The command was not released; check the configured Python executable and open its log.".into());
+            if self.started.elapsed() >= self.ready_timeout {
+                self.completion_notice = Some(format!("Python did not become ready within {} seconds. The command was not released; check the configured Python executable and open its log.", self.ready_timeout.as_secs()));
                 self.force_stop()?;
                 self.startup_released = true;
             } else if allow_start && self.dir.join("ready").is_file() {
@@ -170,8 +184,7 @@ impl Job {
                 self.startup_released = true;
             }
         }
-        if !self.force_stopped && self.stop_started.is_some_and(|at|
-            at.elapsed() >= std::time::Duration::from_secs(5)) {
+        if !self.force_stopped && self.stop_started.is_some_and(|at| at.elapsed() >= self.stop_grace) {
             self.force_stop()?;
         }
         let Some(status) = self.child.try_wait()? else {

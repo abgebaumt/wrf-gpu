@@ -134,6 +134,9 @@ def default_tag_text(argv: Iterable[str] | None = None) -> str:
     for name in ("GPUWM_HEX_NUMERICS", "GPUWM_WRF_EXACT", "CUPY_CUDA_COMPILE_WITH_DEBUG"):
         if os.environ.get(name):
             kept.append(f"{name}={os.environ[name]}")
+    # A plan holds one kernel set: ArWen+'s is kept apart, so neither run compiles the other's ahead.
+    from gpuwm.core import arwen_plus
+    kept.extend(arwen_plus.plan_words())
     return " ".join(kept)
 
 

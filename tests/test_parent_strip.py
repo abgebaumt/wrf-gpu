@@ -174,6 +174,18 @@ def test_strip_overrides_both_frame_controls(tmp_path, capsys, flag):
     assert edge.seconds < 900.
 
 
+def test_auto_transport_only_reconstructs_frame_fallback(tmp_path):
+    cfg, placement, contract = _archive(tmp_path)
+    strip = ps.select_strip("auto", contract, placement, cfg)
+    selected, edge, summary = ps.plan_boundary_source(
+        strip, cfg, 900., "auto", announce=False)
+    assert edge.policy == summary["child_transport"] == "linear"
+    assert edge.seconds == float(strip.interval)
+    _, edge, summary = ps.plan_boundary_source(
+        None, selected, 900., "auto", source_mp=contract.source_mp_physics, announce=False)
+    assert edge.policy == summary["child_transport"] == "auto" and edge.seconds <= 60.
+
+
 def test_auto_only_matches_declared_box_and_rejects_corruption(tmp_path):
     cfg, placement, contract = _archive(tmp_path)
     strip = ps.select_strip("auto", contract, placement, cfg)
@@ -513,6 +525,17 @@ def test_live_resume_refuses_before_capture(tmp_path, mismatch, reason):
     assert writer.path.read_bytes() == before
 
 
+def test_a_resume_in_a_new_folder_names_the_run_folder(tmp_path):
+    """A nested run restarted after its strip began, into a fresh --outdir,
+    stopped on 'missing matching child box' with no way out named (a late
+    met_em nest restarted after its birth, 1000x800 at 3 km, 15 Dec 2026)."""
+    cfg, placement, contract = _archive(tmp_path)
+    with pytest.raises(ValueError, match="missing matching child box.*own --outdir"):
+        ps._Writer(tmp_path / "fresh", cfg, placement, 5, contract.start_time, 0, 60,
+                   resume_step=120)
+    assert not (tmp_path / "fresh").exists() or not any((tmp_path / "fresh").iterdir())
+
+
 def _flip(path, entry):
     _, pos, length, _ = entry
     with path.open("r+b") as stream:
@@ -655,7 +678,7 @@ def test_exact_parent_step_survives_checkpoint_and_strip(
     dt = ps.point_child_step(writer.path, ps.restart_step(header), 3)
     assert dt == step / 3
     assert ps.point_child_step(None, ps.restart_step(header), 3) == dt
-    with pytest.raises(oc.OfflineChildContractError, match="exact parent step"):
+    with pytest.raises(oc.OfflineChildContractError, match="parent step differs: strip"):
         ps.point_child_step(writer.path, step + Fraction(1, 10000), 3)
     interval = stride * step
     assert interval % dt == 0

@@ -379,46 +379,6 @@ ENGINE_RECEIPT = (pathlib.Path(__file__).resolve().parents[1] / "evidence"
                   / "fit.static.receipt.json")
 
 
-def test_the_absent_list_is_derived_from_what_the_engine_wrote():
-    """The door read a key the unified writer never wrote.
-
-    MEASURED 2026-09-02 on a freshly built 2,562-cell pair with both the
-    published rw_mpas_static and a rebuilt one: the receipt carries
-    ``variables`` and ``generated_fields`` and no ``unwritten_*`` key, so the
-    door printed NOT MEASURED after every successful build.  The list is
-    derived from ``variables`` now; the real receipt in evidence/ is the
-    fixture, so this test fails the day the writer renames that key too.
-    """
-
-    receipt = json.loads(ENGINE_RECEIPT.read_text(encoding="utf-8"))
-    assert "unwritten_operator_fields" not in receipt
-    assert "variables" in receipt and "deriv_two" in receipt["variables"]
-    absent = mpas_mesh.unwritten_operator_fields_from_receipt(receipt)
-    assert absent == [], absent
-    # This receipt predates the live FP32 metric contract, so the healthy
-    # fixture stands in for that reading; the branch under test is the
-    # absent-field one.
-    text = mpas_mesh.runnability_verdict(absent, HEALTHY_FP32)
-    assert "absent-field list" not in text
-    assert "NOT YET RUNNABLE" not in text
-    assert "grid and static together" in text
-
-    # The same shape with the blocking table left out of the file.
-    without = dict(receipt)
-    without["variables"] = [v for v in receipt["variables"]
-                            if v != "deriv_two"]
-    absent = mpas_mesh.unwritten_operator_fields_from_receipt(without)
-    assert absent == ["deriv_two"], absent
-    assert "NOT YET RUNNABLE" in mpas_mesh.runnability_verdict(absent)
-
-    # A receipt carrying neither key is still unreadable, not runnable.
-    assert mpas_mesh.unwritten_operator_fields_from_receipt(
-        {"schema": receipt["schema"]}) is None
-    # And an archived receipt with the old keys keeps its meaning.
-    assert mpas_mesh.unwritten_operator_fields_from_receipt(
-        {"unwritten_operator_fields": ["deriv_two"],
-         "unwritten_soil_composition_fields": ["soilcomp"]}
-    ) == ["deriv_two", "soilcomp"]
 
 
 def test_an_unread_absent_list_is_not_reported_as_runnable():

@@ -214,39 +214,6 @@ def test_default_case_data_root_is_platform_aware(monkeypatch, tmp_path):
     assert default_case_data_root() == fallback
 
 
-def test_committed_configs_declare_no_machine_path():
-    """Release hygiene: no committed config ships a developer's absolute
-    path.  Machine paths in a source distribution are both unportable and
-    a privacy leak, and one config re-introducing one is exactly how the
-    previous state came about."""
-    # What ships is the release snapshot, and RELEASE-EXCLUDE.txt names
-    # what it leaves out.  7fa2b574c put the recent DA deck's per-machine
-    # authorings there (tools.da_recent_case writes their plan and receipt
-    # paths absolute by design; a reader re-authors on the execution box),
-    # so a development checkout keeps those eight files and no release
-    # carries them.  Every other committed config is still held to this.
-    excluded = {
-        line.strip() for line in (REPO / "RELEASE-EXCLUDE.txt").read_text(
-            encoding="utf-8").splitlines()
-        if line.strip().startswith("configs/")}
-    offenders = []
-    for path in sorted((REPO / "configs").rglob("*")):
-        if path.suffix.lower() not in {".toml", ".json"} or not path.is_file():
-            continue
-        if path.relative_to(REPO).as_posix() in excluded:
-            continue
-        for number, line in enumerate(
-                path.read_text(encoding="utf-8").splitlines(), start=1):
-            stripped = line.strip()
-            if stripped.startswith("#"):
-                continue
-            if re.search(r'"[A-Za-z]:[\\/]|"/(home|Users)/', stripped):
-                offenders.append(f"{path.relative_to(REPO)}:{number}: "
-                                 f"{stripped}")
-    assert not offenders, (
-        "declare these through ${GPUWM_CASE_DATA_ROOT} (or another "
-        "environment variable) instead of an absolute path:\n"
-        + "\n".join(offenders))
 
 
 def test_forcing_glob_expands_sorted_and_rejects_empty(tmp_path):

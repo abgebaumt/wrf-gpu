@@ -58,8 +58,11 @@ def test_hail_initial_history_preserves_native_zero(monkeypatch):
     monkeypatch.setattr(wrf_exact, "ENABLED", False)
     # Real WRF mp=38 does not seed the source-absent moments. Initial
     # history precedes its first microphysics diagnostic, even with mass.
+    # Exact mode keeps that; correct mode seeds them and draws the frame
+    # (tests/test_graupel_hail_start_numbers.py).
     state = SimpleNamespace(qv=cp.full((4, 2, 2), .01, cp.float32))
-    result = analysis_refl_10cm(state, SimpleNamespace(mp_physics=38))
+    result = analysis_refl_10cm(state, SimpleNamespace(
+        mp_physics=38, hydrometeor_handover_numbers=False))
     np.testing.assert_array_equal(cp.asnumpy(result), np.zeros((4, 2, 2), np.float32))
 def test_hail_default_leaves_native_inactive_radii_untouched():
     import cupy as cp

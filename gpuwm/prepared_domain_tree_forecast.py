@@ -988,7 +988,7 @@ def _plan_restart_identity(plan) -> dict[str, object]:
 cold_tree_streaming_decision = streaming.cold_tree_streaming_decision
 
 
-def _external_door_streams(exp, initialization, refusal):
+def _external_door_streams(exp, initialization, refusal, *, store_direct=False):
     """``exp`` with [tiles] mode = 'auto', when only the card refused it resident.
 
     Breakage this closes (X12): the WRF-input door (``gpuwm run --wrfinput``,
@@ -1012,18 +1012,34 @@ def _external_door_streams(exp, initialization, refusal):
     the card's whole free figure would plan buffers that only fit an empty
     card.
 
+    ``store_direct``: the door restores a streamed domain straight into the
+    host store, so no restored state stays on the card and the tiles are
+    planned in all of its free memory.  A tree with a nest that starts later
+    than d01 streams that way: the nest's birth replaces its state, and the
+    stepper attached to a resident startup build refuses the new one.
+
     ``None`` (keep the refusal) for the prepared door, which runs a config
     that can name its mode (``gpuwm go`` re-states it there), when any
     [tiles] is configured, on the tree or on a domain, and when the refusal
     carries no card reading.
     """
     if (initialization is None or refusal.free_bytes is None
-            or exp.root.run.dfi_opt):
+            or exp.root.run.dfi_opt
+            or any(dc.run.sst_update for dc in exp.domains)):
+        # sst_update: a tile binds the domain's SST planes at its own shape
+        # and stops there ("surface analysis grid shape differs"), after the
+        # preparation; the card's refusal is the true answer.
         return None
     options = getattr(exp, "tiles", None) or streaming.OFF
     if options.enabled or any(getattr(dc, "tiles", None) is not None
                               for dc in exp.domains):
         return None
+    if store_direct:
+        print(f"prepared tree: the resident forecast does not fit this card "
+              f"({int(refusal.need_bytes) / 2**30:.2f} GiB envelope against "
+              f"{int(refusal.free_bytes) / 2**30:.2f} GiB free), so it streams "
+              "through host memory: [tiles] mode = 'auto' (identical output)", flush=True)
+        return replace(exp, tiles=streaming.StreamingOptions(mode="auto"))
     held = sum(int(refusal.terms.get(name, 0)) for name in (
         "model state", "physics", "lateral boundary tables"))
     # WHAT THE DOOR ITSELF PUTS ON THE CARD beside that state once the tree
@@ -1407,6 +1423,23 @@ def _validate_delayed_prepared_time(exp, domain, reader, receipt) -> None:
                 "from the analysis at its activation time")
 
 
+def _capture_birth_coordinate_reference(state, cfg) -> None:
+    """WRF's diff_opt=1 t_init for a nest born mid-run: its theta at birth.
+
+    A domain that starts with the run captures the reference on its first
+    step (or at restore under GPUWM_WRF_EXACT, a no-op here then).  A nest
+    born later steps for the first time with the tree's elapsed time already
+    on its state, where that lazy capture refuses as an evolved state; the
+    born state has not stepped, so the reference is taken now, before its
+    physics start, as WRF's start_domain does for a nest.  A nest that
+    streams took it slab by slab (gpuwm.core.streaming.prime_lazy_carriers).
+    """
+    if int(getattr(cfg, "diff_opt", 2)) != 1 or getattr(cfg, "polar", False):
+        return
+    from gpuwm.core.dycore import initialize_coordinate_reference
+    initialize_coordinate_reference(state, cfg, evolved=False)
+
+
 class StreamedClockGuard:
     """Keeps a head-bound run on the clock a sealed run of its tree chooses.
 
@@ -1523,6 +1556,112 @@ def _head_needs_seal(exp, *, relocation_follow: bool,
                 "statics corridor for a moving nest to re-ground over, "
                 "which the preparation's seal writes")
     return None
+
+
+#: The strongest crest-level wind the start and boundary data of a run are
+#: taken to bring, by the height of the crest the band runs up to (metres,
+#: m/s): the strongest ERA5 holds at that band top and every lower one, plus
+#: 10 m/s.  Measured 15 Dec 2026 with the engine's own reader (rw_zarr) and
+#: band rule over four of the strongest tropical cyclones (Katrina, Haiyan,
+#: Patricia, Dorian: 70 m/s at most to 3 km) and winter jets and storms over
+#: the Himalaya, Rockies, Alps, Andes, Greenland and the Antarctic Peninsula
+#: (to 90 m/s at 8-9 km); the same table the site's quote reads (web
+#: apps/web/src/lib/terrain-clock/quote.ts CREST_WIND_SEEN_MS).  A crest over
+#: the last top reads past the measured map's strongest wind.
+HEAD_CLOCK_WIND_BOUND_M_S: tuple[tuple[float, float], ...] = (
+    (1000.0, 80.0), (1500.0, 80.0), (2000.0, 80.0), (2500.0, 80.0),
+    (3000.0, 80.0), (4000.0, 80.0), (5000.0, 80.0), (6000.0, 84.0),
+    (7000.0, 94.0), (8000.0, 100.0), (9000.0, 100.0))
+
+
+def head_clock_wind_bound(crest_height: float) -> float:
+    """The strongest crest-level wind a run over this crest is taken to meet
+    (:data:`HEAD_CLOCK_WIND_BOUND_M_S`)."""
+
+    for top, wind in HEAD_CLOCK_WIND_BOUND_M_S:
+        if top >= float(crest_height):
+            return wind
+    return 1.0e3
+
+
+class _BoundWinds:
+    """A wind source carrying :func:`head_clock_wind_bound` everywhere, read
+    as the start and boundary sources are (``strongest``, ``column_band``)."""
+
+    kind = "wind bound"
+
+    def __init__(self, source: str, cap: float | None = None):
+        self.source = source
+        #: Read every crest's bound no higher than this wind (``None``: the bound itself).
+        self.cap = cap
+
+    def _wind(self, crest_height):
+        bound = head_clock_wind_bound(crest_height)
+        return bound if self.cap is None else min(bound, float(self.cap))
+
+    def strongest(self, crest_height):
+        return (self._wind(crest_height), float(crest_height), "bound")
+
+    def column_band(self, tops):
+        tops = np.asarray(tops, dtype=np.float64)
+        return np.vectorize(self._wind, otypes=[np.float64])(tops)
+
+
+def head_clock_could_move(basis, run_clock) -> str | None:
+    """Why a run bound to a head must start on its seal's clock instead, or
+    ``None`` when no boundary interval can move the clock it starts on.
+
+    THE BREAKAGE THIS PREVENTS (live 3.0.14, 10-15 Dec 2026): a head-bound
+    run derives its long step from the start state and the boundary
+    intervals in hand; :class:`StreamedClockGuard` folds each later
+    interval into that reading, and one whose crest-level wind moves the
+    clock ends the attempt, which runs again from its start time on the
+    seal.  Five of 25 ECMWF open-data regional runs over steep ground were
+    run twice that way, taking 1.48 and 1.82 times their told time.
+
+    The test: the clock this ground would run under the strongest wind a
+    run meets at its crest (:func:`head_clock_wind_bound`, on every input,
+    read face by face as the start's is) against the clock the head
+    derived.  The map only shortens a step as the wind grows, so where the
+    two are the same no interval can move the clock and the run starts at
+    its head as before: flat ground, which the map caps at no wind that
+    strong, and ground already on its shortest step.  Where they differ a
+    later interval might move it, and the run starts on the seal, losing
+    only the head start (the preparation of the remaining intervals).
+    """
+
+    if basis is None or run_clock is None:
+        return None
+    from gpuwm.ingest.boundary_stream import derived_clock
+    from gpuwm.terrain_clock import clock_for_domains
+
+    from gpuwm.terrain_clock import measured_map
+
+    grids = [int(gid) for gid in getattr(basis, "readers", {})]
+    if not grids:
+        return None
+    head = derived_clock(run_clock)
+    moving: set[int] = set()
+    # The map is not monotone in wind: a 12 km domain under a 5,630 m crest of slope 0.147 holds 36 s at 30 m/s and
+    # less, 30 s at 31-40, 36 s at 41-50 and 30 s at 51-60.  A head equal to the clock at the bound can still move for
+    # an interval at a wind between, so every wind row of the map up to the bound is read, and the bound itself.
+    for cap in (*sorted({float(w) for w in measured_map().winds}), None):
+        starts = {gid: _BoundWinds(f"d{gid:02d}", cap=cap) for gid in grids}
+        _, bound = clock_for_domains(
+            basis.experiment, basis.acoustic, statics=basis.statics,
+            starts=starts, corridors=basis.reach, announce=False)
+        could = derived_clock(clock_receipt(bound))
+        moving.update(gid for gid in set(could) | set(head)
+                      if could.get(gid) != head.get(gid))
+    moving = sorted(moving)
+    if not moving:
+        return None
+    return ("the terrain-derived clock of "
+            + ", ".join(f"d{gid:02d}" for gid in moving)
+            + " could still be moved by a crest-level wind a later "
+            "boundary interval brings over its ground, so the forecast "
+            "starts on the seal's clock rather than stepping on the head's "
+            "and starting again")
 
 
 def _head_hierarchy(prepared_root: Path, head, exp):
@@ -2516,7 +2655,7 @@ def preflight_prepared_tree(
         exp = replace(exp, domains=(root.root, *exp.domains[1:]))
     # THE ACOUSTIC SUBSTEPS EACH DOMAIN'S OWN GROUND NEEDS, on the inputs
     # every later reader takes its experiment from.
-    return _with_terrain_acoustics(PreparedTreeInputs(
+    derived = _with_terrain_acoustics(PreparedTreeInputs(
         prepared_root=prepared_root,
         hierarchy_root=hierarchy_root,
         preparation_receipt_path=receipt_path,
@@ -2545,6 +2684,21 @@ def preflight_prepared_tree(
         head_child_content_sha256=head_children,
         preflight_arguments=preflight_arguments,
     ))
+    if head is not None:
+        _require_head_clock_holds(derived)
+    return derived
+
+
+def _require_head_clock_holds(inputs) -> None:
+    """A head-bound tree whose clock a later boundary interval could move
+    starts on the seal instead (:func:`head_clock_could_move`): raised as
+    :class:`TreeHeadNeedsSeal`, whose caller waits for the seal and binds
+    it, as for :func:`_head_needs_seal`."""
+
+    moving = head_clock_could_move(getattr(inputs, "clock_basis", None),
+                                   getattr(inputs, "terrain_clock", None))
+    if moving is not None:
+        raise TreeHeadNeedsSeal(moving)
 
 
 def _resident_domain_reader(bundle, boundary_source=None):
@@ -3347,6 +3501,8 @@ def run_prepared_tree(
             **({} if stop_at_restart_seconds is None else {"stop_at_restart_seconds": stop_at_restart_seconds}),
             **({} if schedule_dispatch is None else {"schedule_dispatch": schedule_dispatch}))
 
+    if restart is None:
+        prepared_single.refuse_start_without_ring_numbers(inputs)
     if stop_at_restart_seconds is not None:
         if schedule_dispatch is not None or sealed_forcing_extension:
             raise ValueError("cycle stops require the ordinary exact-setup scheduler")
@@ -3377,9 +3533,13 @@ def run_prepared_tree(
     if initialization is not None:
         initialization.verify_inputs(inputs)
         # External adapters have their own time authorities. This prepared
-        # cache activation hook cannot establish an external child's date.
-        from gpuwm.experiment import refuse_delayed_activation
-        refuse_delayed_activation(inputs.experiment, "external initialization")
+        # cache activation hook cannot establish an external child's date,
+        # so a delayed child is started by the adapter itself, at its start
+        # tick (initialize_delayed_child below); an adapter with no
+        # restore_delayed_domain refuses a delayed start here, by route.
+        if not callable(getattr(initialization, "restore_delayed_domain", None)):
+            from gpuwm.experiment import refuse_delayed_activation
+            refuse_delayed_activation(inputs.experiment, "external initialization")
         if sealed_forcing_extension:
             raise ValueError("this initialization does not supply the sealed forcing-prefix identity required for horizon extension")
 
@@ -3573,6 +3733,23 @@ def run_prepared_tree(
         forcing_intervals=retained_intervals, lateral_boundaries=external_boundaries,
         urban_columns=urban_columns,
     )
+    # STORE-DIRECT FOR AN INPUT ADAPTER THAT OFFERS IT.  A domain the cold
+    # plan streams is restored straight into the pinned host store, slab by
+    # slab, as the native route restores it, when the adapter says how its
+    # physics is built from a prepared cache (store_physics) AND the run
+    # configured [tiles] itself (the met_em door's --tiles) or holds a nest
+    # that starts later than d01.  Without either, an external domain is
+    # restored resident and streams beside that state
+    # (_external_door_streams), as before.  Breakage it prevents: a met_em
+    # domain bigger than the card asked to stream held its whole state,
+    # physics and boundary tables on the card anyway (10.6 GiB of the 29.4
+    # GiB envelope at 3 km 1000x800x45), so --tiles could not run a domain
+    # whose state alone outgrows the card.
+    from gpuwm.experiment import delayed_domain_ids
+    store_direct = initialization is None or bool(
+        callable(getattr(initialization, "store_physics", None))
+        and (getattr(getattr(exp, "tiles", None), "enabled", False)
+             or delayed_domain_ids(exp)))
     cold_decisions = {}
     cold_nodes = _prepared_planning_nodes(inputs)
     # THE RUN'S ONE ADMISSION.  Kept, not discarded: the build pass below
@@ -3654,7 +3831,8 @@ def run_prepared_tree(
                 what=resident_what,
                 log=lambda text: print(f"prepared tree: {text}", flush=True))
         except ResidentMemoryRefused as refusal:
-            streamed_exp = _external_door_streams(exp, initialization, refusal)
+            streamed_exp = _external_door_streams(exp, initialization, refusal,
+                                                  store_direct=store_direct)
             if streamed_exp is None:
                 raise
             # LOUD, ONCE, BEFORE THE FIRST STEP, AND IN THE RECEIPT.  The
@@ -3679,7 +3857,7 @@ def run_prepared_tree(
                 decisions=cold_decisions, source=priced_boundary,
                 urban_columns=urban_columns)
     store_ids = ({gid for gid, decision in cold_decisions.items() if decision.stream}
-                 if initialization is None else set()) | set(split_ids)
+                 if store_direct else set()) | set(split_ids)
     resident_domains = tuple(dc for dc in exp.domains if dc.grid_id not in store_ids)
     started = time.perf_counter()
     # The estimator and core.model allocate shared arenas only for a tree.
@@ -3736,6 +3914,10 @@ def run_prepared_tree(
     startup_exp = pre_spawn_experiment(exp) if dormant_ids else exp
     clock = resolve_clock(
         startup_exp, lbc_interval_s=float(inputs.boundary_interval_seconds),
+        # Children an input adapter starts from their LIVE parent read no
+        # forcing snapshot at their start, so the forcing-seam rule does
+        # not bind them (the parent-step rule still does).
+        live_born_children=tuple(getattr(initialization, "live_born_children", ()) or ()),
         # The declared tree's tick (dormant nests included), so a spawn
         # never re-means a tick the live clocks already count in.
         tick_den_floor=(resolve_clock(
@@ -3865,7 +4047,7 @@ def run_prepared_tree(
             "interval_count": len(boundary_source.intervals),
         }
 
-    def restore_store_domain(domain, grid, source):
+    def restore_store_domain(domain, grid, source, state_initializer=None):
         from gpuwm.ingest.prepared_store import store_from_prepared_cache
         from gpuwm.ingest.reconstruction_store import ReconstructionReservation
         from gpuwm.core.streamed_relocation import StreamedChildReconstruction
@@ -3906,6 +4088,11 @@ def run_prepared_tree(
                     for p in perturbation._placed)
                 perturbation_rows.append(window_perturbation.apply_to_state(
                     result.state, allow_empty=True))
+            if initialization is not None:
+                # The adapter's own physics arguments (the met_em door's
+                # sea-ice and soil-water identity), the ones its resident
+                # restore passes.
+                kwargs = {**kwargs, **initialization.store_physics(cfg, domain, source)}
             driver = initialize_prepared_physics(result, cfg, met, surface, static,
                 landuse, slab_grid, valid_time, **kwargs,
                 simulation_start_time=exp.start_time, p_top=exp.vertical.p_top,
@@ -3922,10 +4109,14 @@ def run_prepared_tree(
             bundle = store_from_prepared_cache(source.cache,
                 expected_identity=dict(source.cache_identity), cfg=domain.run,
                 static=source.static_fields,
-                landuse_attrs=native_landuse_identity(source.static_fields),
+                landuse_attrs=(native_landuse_identity(source.static_fields)
+                               if initialization is None
+                               else initialization.store_landuse_attrs(source)),
                 grid=grid, valid_time=exp.domain_start_time(domain.grid_id),
                 rows_per_slab=rows, budget_bytes=decision.detail.get('host_claim_bytes'),
                 constant_glw_wm2=declared_constant_glw(exp), physics_initializer=physics,
+                **({} if state_initializer is None else
+                   {"state_initializer": state_initializer}),
                 **({"reader": source.cache_reader,
                     "boundary_source": boundary_source}
                    if boundary_source is not None and domain.parent_id == 0
@@ -3962,9 +4153,14 @@ def run_prepared_tree(
         # work can become this child's initial condition.
         domain = node.cfg
         bundle = bundles_by_id[int(domain.grid_id)]
-        _validate_delayed_prepared_time(
-            exp, domain, bundle.cache_reader,
-            _json_object(bundle.domain_receipt_path, "delayed child receipt"))
+        # An input adapter's late child (the met_em door's WRF delayed nest)
+        # is dated and built by the adapter, which says what it is born from;
+        # the tree wires it as it wires a native one, resident or streamed.
+        start_time = exp.domain_start_time(domain.grid_id)
+        if initialization is None:
+            _validate_delayed_prepared_time(
+                exp, domain, bundle.cache_reader,
+                _json_object(bundle.domain_receipt_path, "delayed child receipt"))
         if clock.ticks != clock.spec.start_ticks:
             raise RuntimeError("prepared child activation is off its start tick")
         if int(domain.grid_id) in early_steppers:
@@ -3975,7 +4171,13 @@ def run_prepared_tree(
             drivers.pop(domain.grid_id, None)
             store_bundle, restored = _restore_streamed_child_at_start(
                 owner, node,
-                lambda: restore_store_domain(domain, node.grid, bundle),
+                lambda: (restore_store_domain(domain, node.grid, bundle)
+                         if initialization is None else
+                         initialization.restore_delayed_store(
+                             node, bundle,
+                             lambda state_initializer: restore_store_domain(
+                                 domain, node.grid, bundle, state_initializer),
+                             start_time=start_time)),
                 lambda store_bundle, temporary: streaming.store_domain_builder(
                     store_bundle, node=temporary, clock=clock)(
                         None, domain.run, cold_decisions[domain.grid_id]))
@@ -3994,15 +4196,32 @@ def run_prepared_tree(
         # release (gpuwm.core.model._release_startup_build) cannot see, and
         # it kept a second child's physics on the card through activation.
         drivers.pop(domain.grid_id, None)
-        restored = restore_prepared_cache(
-            bundle.cache, expected_identity=dict(bundle.cache_identity),
-            cfg=domain.run, static=bundle.static_fields,
-            allow_nested_without_lbc=True,
-            reader=_resident_domain_reader(bundle))
-        _rebind_rebuilt_state(restored.initial_result.state, rebuilt)
-        restored.initial_result.state._scratch_arena = arena
-        drivers[domain.grid_id] = initialize_cache_physics(
-            restored, domain, node.grid, bundle)
+        if initialization is None:
+            restored = restore_prepared_cache(
+                bundle.cache, expected_identity=dict(bundle.cache_identity),
+                cfg=domain.run, static=bundle.static_fields,
+                allow_nested_without_lbc=True,
+                reader=_resident_domain_reader(bundle))
+        else:
+            restored = initialization.restore_delayed_domain(
+                node, bundle, start_time=start_time, experiment=exp,
+                scratch_arena=arena, dycore_state_workspace=rebuilt)
+        state = restored.initial_result.state
+        _rebind_rebuilt_state(state, rebuilt)
+        state._scratch_arena = arena
+        _capture_birth_coordinate_reference(state, domain.run)
+        if initialization is None:
+            drivers[domain.grid_id] = initialize_cache_physics(
+                restored, domain, node.grid, bundle)
+        else:
+            from gpuwm.core.cam_ozone import configure_cam_ozone
+            from gpuwm.core.radiation_composition import attach_modern_workspace
+            restored.initialize_physics()
+            driver = configure_cam_ozone(state, domain.run, exp=exp, dc=domain,
+                                         grid=node.grid)
+            attach_modern_workspace(getattr(driver, "radiation_callable", None),
+                                    radiation_workspace)
+            drivers[domain.grid_id] = driver
         case = SimpleNamespace(
             static_fields=bundle.static_fields,
             geog_selection=getattr(bundle, "geog_selection", None),
@@ -4017,7 +4236,7 @@ def run_prepared_tree(
             continue
         initialized = None
         store_bundle = None
-        if domain.grid_id in store_ids and initialization is None:
+        if domain.grid_id in store_ids and store_direct:
             store_bundle, restored = restore_store_domain(domain, grid, bundle)
         elif initialization is None:
             streamed = boundary_source is not None and domain.parent_id == 0
@@ -4804,7 +5023,7 @@ def run_prepared_tree(
     # road and given another after the download was already paid for.
     streaming_decisions = cold_decisions
     steppers = early_steppers
-    if initialization is not None:
+    if initialization is not None and not store_direct:
         steppers = streaming.steppers_for_tree(
             model, exp.tiles, builders=streaming.builders_for_tree(model, exp.tiles),
             decisions=streaming_decisions, machine=planning_machine,
@@ -4939,7 +5158,7 @@ def run_prepared_tree(
         hydrometeor_ring_checkpoint, reset_hydrometeor_ring_ledger)
     reset_hydrometeor_ring_ledger(
         None if restart_info is None else
-        restart_info.headers_by_grid_id[int(model.root.cfg.grid_id)].get("hydrometeor_ring"))
+        restart_info.headers_by_grid_id.get(int(model.root.cfg.grid_id), {}).get("hydrometeor_ring"))
     try:
         memory_watch.start()
         if already_complete:

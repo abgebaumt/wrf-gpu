@@ -432,13 +432,15 @@ SCHEME_SCOPED_RUN_FIELDS: dict[int, tuple[str, ...]] = {
     # experiment fingerprint whether or not it changes a number.  It is
     # scoped here, and gpuwm/config.py refuses a non-default value under
     # any other scheme, which is what makes the scoping lossless.
-    50: ("p3_backend",),
+    # p3_wet_ice_refl raises the reflectivity of melting and wet-growing ice
+    # (output only); gpuwm/config.py refuses it under 52 and every other scheme.
+    50: ("p3_backend", "p3_wet_ice_refl"),
     # mp=51 runs the same three P3 arms (gpuwm.config.P3_VARIANTS).
-    51: ("p3_backend",),
+    51: ("p3_backend", "p3_wet_ice_refl"),
     52: ("p3_backend",),
     # P3 three-moment ice reads the same selector ('cuda' or 'fused';
     # 'reference' is refused for it by name in gpuwm/config.py).
-    53: ("p3_backend",),
+    53: ("p3_backend", "p3_wet_ice_refl"),
 }
 # Table-admitted column schemes: each row's switches are its scheme-scoped
 # fields, read from the row (gpuwm.core.mp_column_schemes) rather than
@@ -732,10 +734,18 @@ def restart_identity_payload(exp) -> dict:
             run.pop("relax_timescale_s", None)
         if not run.get("relax_w"):
             run.pop("relax_w", None)
+        if not run.get("rain_mix6_off"):
+            run.pop("rain_mix6_off", None)
         # The boundary hydrometeor envelope: 25 km is the constant every
         # earlier fingerprint served with; another value is another run.
         if run.get("lbc_hydrometeor_envelope_km", 25.0) == 25.0:
             run.pop("lbc_hydrometeor_envelope_km", None)
+        # The RUC snow energy closure (experimental, opt-in): off is every
+        # earlier fingerprint; on is another run.
+        if not run.get("ruc_snow_closure", False):
+            run.pop("ruc_snow_closure", None)
+        if run.get("qv_relaxation_mass") == "standard":
+            run.pop("qv_relaxation_mass")
         # New canopy controls bind selected nondefault physics while their
         # defaults preserve the older numerical-generation fingerprint.
         if run.get("urban_ucm_generation", "wrf_471") == "wrf_471":
@@ -2419,7 +2429,9 @@ def execute_experiment(
             if streamed_here is not None:
                 if node.cfg.run.nwp_diagnostics and not node.cfg.run.gsd_diagnostics:
                     streamed_here.scalars["_nwp_itimestep"] = clock.step_count + 1
-                streamed_here.impose_clock(node.state.elapsed_seconds)
+                streamed_here.impose_clock(
+                    node.state.elapsed_seconds,
+                    start_offset=node.state.domain_start_offset)
             from gpuwm.core import health_ledger as _health_ledger
             step_ledger = ledger_for(grid_id)
             with _health_ledger.deferring(step_ledger):

@@ -110,6 +110,14 @@ These checks do not establish observation skill. Source and licence pins,
 replay instrumentation and commands live in
 [`tools/sst_surface_wrf461_oracle`](../../tools/sst_surface_wrf461_oracle/README.md).
 See [surface analysis details](../surface-analysis.md) for the input contract.
+## Experimental options that cut across schemes
+
+Three opt-in keys, off by default, each described with its scope, refusals,
+derivative and measured cost in [Physics options](../physics-options.md):
+`pbl3d_opt = 1` (horizontal terms of MYNN's turbulence budget and anisotropic
+surface similarity), `cloud_shadow_3d = 1` (cloud shadows along the slanted path
+to the sun) and `p3_wet_ice_refl = 1` (P3 reflectivity with wet ice).
+
 ## Regional coefficient controls
 
 The opt-in family in `gpuwm/knobs/families/physics.toml` exposes 33
@@ -1827,8 +1835,11 @@ domain admits it (MYNN with the legacy RRTMG pair, no SPP, no scalar plume
 mixing); a written value, including `"wrf_461"`, is kept. Both generations
 are graded word for word against their own Fortran: WRF v4.6.1's driver,
 and the fork's driver with `bl_mynn_cloud_tendency_form = "gsd_41"`. By
-default `gsd_41` keeps two declared departures from the fork, each a fix
-of a fork defect rather than a parity miss: the cloud tendency form
+default `gsd_41` keeps three declared departures from the fork, each a fix
+of a fork defect rather than a parity miss: its vertical fluxes carry the
+air density (`mynn_column_mass`, 3.0.16: the fork's leave it out, which
+loses the water they lift, 30% of the surface evaporation in a 2 h
+May afternoon forecast at 3 km), the cloud tendency form
 `"wrf_461"` (the fork heats with the pre-mixing condensate and clips
 negative condensate in the tendency, which creates water) and the squared
 `0.5*qkw**2` at the fork's `:995`, which every other generation writes.
@@ -2644,9 +2655,9 @@ fields `tr17_1` through `tr17_8` through the existing CUDA scalar transport.
 `tracer_adv_opt=0` uses ordinary advection and `1` uses positive-definite
 advection. The independent `tracer_mix2_off`, `tracer_mix6_off` and
 `tracer_pblmix` controls import per domain. Unsupported native packages and
-advection operators refuse by name. Positive-definite radiative-open
-boundaries refuse because the required native open-boundary flux blocks
-are missing. No PBL is WRF's tracer-mixing no-op; a selected PBL must
+advection operators refuse by name. Positive-definite advection runs on
+radiative-open boundaries with WRF's own open-edge terms. No PBL is WRF's
+tracer-mixing no-op; a selected PBL must
 declare its native heat-exchange coefficient producer.
 
 The fields participate in native wrfinput and wrfrst import, direct WRF
@@ -3023,8 +3034,8 @@ with Grell-Freitas, SASE on the revised MM5 surface layer, and the three
 large-eddy closures (1.5-order TKE, 3D Smagorinsky, constant K). None of
 them reads anything source-specific, so none of them is a source's
 choice to make, and every source that names any suite at all names all
-six. On the prepared single-domain route that is sixty-eight of its
-sixty-nine sources; the other one is the caller-supplied composition row,
+six. On the prepared single-domain route that is seventy of its
+seventy-one sources; the other one is the caller-supplied composition row,
 which names no suite because the caller states the physics. A source
 with no measured suite of its own is not emptied: it reports the suites
 that route names for every source it HAS measured, with the limitation
@@ -3859,11 +3870,23 @@ are in the lane report and diagnostic oracle directory.
 
 ## Digital-filter initialization
 
-Stock `dfi_opt=1/2/3` selects WRF DFL, DDFI or TDFI before the forecast.
+Only `dfi_opt=1` (WRF's DFL, a forward filter) is supported. `dfi_opt=2`
+(DDFI) and `dfi_opt=3` (TDFI) are refused by name when the configuration or
+namelist is read, before anything is fetched: both begin with a backward
+integration, and that pass went to not-a-number on the two real 3 km cases
+TDFI was tried on. A DFL forecast starts at the midpoint of its window and the
+history clock starts there too, so a 450 s window with hourly history writes
+frames at +3 min 45 s, +1 h 3 min 45 s and so on, and none at the requested end.
 Filters `dfi_nfilter=0..8`, the native stop dates, cutoff, saved hydrometeors,
 constant boundaries, DFI timestep, history and filtered-input controls reach
-the resident CUDA model. The Rust runtime submits a complete signed pass;
-backward integration stays on the GPU. Forecast restart restores the filtered
+the resident CUDA model, on every forecast route: `gpuwm go` on one domain or a
+tree, and `gpuwm run`. Each pass runs on the GPU as it goes, with the
+forecast's own model step.
+`GPUWM_DFI_CAPTURE=1` (experimental) captures each pass whole as one graph
+that the Rust runtime submits; it needs every scheme of the suite to be
+capturable, and the HRRR and RRFS suites' radiation and RUC land surface are
+not. `[devices]` and `--stream-init store` refuse `dfi_opt` by name: the
+passes hold the whole domain on one card. Forecast restart restores the filtered
 state and does not repeat DFI. Nest feedback is suppressed during DFI and
 restored to the requested forecast mode; ensemble members filter their own
 initial conditions. Fast numerics remains the default.
@@ -3877,6 +3900,8 @@ cover stock single-domain and two-domain inputs; temperature and reflectivity
 were inspected with Rust maps, and temperature, dewpoint and wind compared
 with hourly ASOS observations. These records establish that case and the
 module contracts, rather than whole-model bitwise parity for every composition.
+The DDFI and TDFI records are of the filter modules and that one suite; they do
+not make those options supported.
 
 `dfi_nfilter=8` is opt-in: **native WRF 4.7.1 fails here; this fixes it,
 not bitwise to WRF**. RHOFIL clears and copies beyond `FROW(0:NOSIZE)` and

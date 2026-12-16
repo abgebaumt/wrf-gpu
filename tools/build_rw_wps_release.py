@@ -264,6 +264,9 @@ _TOP_LEVEL_EXCLUDES = {
     # Own-geography preparation belongs to the offline forecast child;
     # its parent-history readers are excluded with that route.
     "offline_child_geography.py",
+    # The child's restart (gpuwm downscale --restart, 3.0.16) reads gpuwm.offline_child at import; its importers are
+    # offline_child_run.py and downscale.py, both excluded.  Staged, it refused the whole standalone wheel.
+    "offline_child_resume.py",
     "offline_child_run.py",
     "offline_child_smoke.py",
     # The offline child's edge planning and its perimeter strips (3.0.15):
@@ -273,6 +276,9 @@ _TOP_LEVEL_EXCLUDES = {
     # carries a declared card from the run and go doors (gpuwm.cli, excluded)
     # and reads gpuwm.domain_wizard.  A preprocessing wheel runs none of them.
     "offline_edge.py",
+    # Parent-frame transport by storm motion (3.0.16, opt-in) reads gpuwm.offline_child at import; its importers are
+    # offline_child.py and offline_edge.py, both excluded.
+    "offline_transport.py",
     "parent_strip.py",
     "tile_budget_scope.py",
     # Moving nest-downs (`gpuwm downscale --follow`, `--warm-from`): the

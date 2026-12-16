@@ -1302,3 +1302,31 @@ def test_sim_binds_the_head_of_a_preparation_still_running(tmp_path):
     # A preparation that failed is never started on.
     writer.fail(ValueError("decode failed"))
     assert stage_cli.unsealed_head_bundle(output) is None
+
+
+def test_a_stopped_heartbeat_is_joined_not_dropped(tmp_path):
+    """The heartbeat thread is joined when the writer stops it.
+
+    Dropped instead, its last reference goes on the stopping thread while it
+    exits, CPython detaches it there, and glibc before 2.40 (BZ #19951, the
+    live image's 2.39) can read freed memory in that pthread_detach: the
+    6 Dec 2026 member preparations that ended on SIGSEGV.
+    """
+
+    writer = SimpleNamespace(_state="producing", times_built=0, _segments_written=0,
+                             slowest_build_seconds=0.0, _waiting_for=None, _arrived=None)
+    beat = boundary_stream._Heartbeat(tmp_path, writer)
+    joined = []
+    real_join = beat.join
+
+    def join(*args, **kwargs):
+        joined.append(threading.current_thread().name)
+        return real_join(*args, **kwargs)
+
+    beat.join = join
+    beat.start()
+    owner = SimpleNamespace(_heartbeat=beat)
+    boundary_stream.PreparedTreeWriter._stop_heartbeat(owner, final="sealed")
+    assert joined == [threading.current_thread().name]
+    assert not beat.is_alive()
+    assert owner._heartbeat is None

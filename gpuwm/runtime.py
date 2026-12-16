@@ -3551,6 +3551,9 @@ def _spawn_leg_seconds(exp: ExperimentConfig) -> float:
     instant the tracker is already consulted, and already validated as a
     whole number of root steps), else the root's history interval, which
     is also where the reflectivity signal is stashed.
+
+    This is the lattice FIELD signals are read on.  A ``time`` trigger is
+    not read off it: :func:`spawn_leg_boundary` ends a leg on its instant.
     """
     cadence = getattr(getattr(exp, "relocation", None),
                       "cadence_seconds", None)
@@ -3593,12 +3596,12 @@ def _retarget_tree_schedule(model, active_exp: ExperimentConfig,
                             end_seconds: float, lbc_interval_s) -> None:
     """Re-aim the live tree at ``end_seconds`` over ``active_exp``.
 
-    The leg-boundary schedule surgery.  Clocks are minted fresh from the
-    new domain set and then carried to the tick the tree is actually at,
-    exactly as ``restore_tree_restart`` does across a checkpoint -- the
-    executor derives its resume period from the root clock, so a tree
-    whose clocks read the boundary resumes there rather than replaying.
-    A node with no clock is a newborn: it joins at the boundary.
+    The leg-boundary schedule surgery.  Each domain's calendar is resolved
+    over the new domain set and put into the clock the domain has, which
+    stays at the tick it is at -- the executor derives its resume period
+    from the root clock, so a tree whose clocks read the boundary resumes
+    there rather than replaying.  A node with no clock is a newborn: it
+    joins at the boundary.
     """
     from dataclasses import replace as _replace
 
@@ -3632,13 +3635,32 @@ def _retarget_tree_schedule(model, active_exp: ExperimentConfig,
         gid = int(node.cfg.grid_id)
         old = node.clock
         new = fresh[gid]
-        ticks = boundary_ticks if old is None else int(old.ticks)  # noqa: E501
-        new.ticks = ticks
-        new.step_count = max(
-            0, (ticks - new.spec.start_ticks) // new.spec.step_ticks)
-        if old is not None and getattr(old, "dtbc_fp32", None) is not None:
-            new.dtbc_fp32 = old.dtbc_fp32
-        node.clock = new
+        if old is None:
+            new.ticks = boundary_ticks
+            new.step_count = max(
+                0, (boundary_ticks - new.spec.start_ticks) // new.spec.step_ticks)
+            node.clock = new
+        else:
+            # THE DOMAIN KEEPS ITS CLOCK OBJECT.  Others hold it and read the
+            # model time off it: the root's lateral boundary
+            # (lateral_bc.bind_lateral_boundary_clock) and the tile and slab
+            # hooks of a tiled or split domain.  THE BREAKAGE THIS PREVENTS:
+            # the walk gave the node a new clock and left them the old one,
+            # which nothing advanced, so a run with a dormant nest kept the
+            # outermost domain's boundary at its first value for the whole
+            # forecast (3 km HRRR case: dry mass off by 71 Pa after 465 s and
+            # 213 Pa after 1395 s, 2 m temperature by 1.5 K), and one resumed
+            # from a checkpoint held the boundary of that instant instead.
+            if getattr(old, "adaptive_state", None) is None:
+                old.step_count = max(
+                    0, (int(old.ticks) - new.spec.start_ticks) // new.spec.step_ticks)
+                old.step_ticks, old.dt_fp32 = new.step_ticks, new.dt_fp32
+            # An adaptive clock's step and count and its controller's memory
+            # stay as they are, as restore_tree_restart carries them through
+            # a checkpoint.  Without them every leg took its first step at
+            # the configured time_step and climbed back at 5 % a step: on a
+            # 3 km HRRR parent a 24 s step fell to 15 s at each one.
+            old.spec, old.tick_den, old.run_ticks = new.spec, new.tick_den, new.run_ticks
         if old is None:
             refresh_model_time(node.state, new)
         from gpuwm.ensemble.runtime_context import bind_reconstructed_member_node
@@ -4163,14 +4185,20 @@ def _leg_boundary_pass(model, spawn_runner, *, elapsed, writers,
     # its state stopped changing at attach.  Publishing here -- once per
     # leg boundary, only the planes a consumer reads -- is what makes the
     # watch see the running domain instead of the attach-time zeros.
-    planes = _spawn_consumer_planes()
-    _publish_consumer_planes(model, execute_kwargs.get("steppers"), planes)
-    record = spawn_runner.on_leg_boundary(model, t=elapsed)
+    # A boundary between two lattice ticks exists for a ``time`` trigger and
+    # reads no plane, so none is published and none is zeroed.
+    timed_only = not _on_leg_lattice(elapsed, leg)
+    planes = () if timed_only else _spawn_consumer_planes()
+    if planes:
+        _publish_consumer_planes(model, execute_kwargs.get("steppers"), planes)
+    record = spawn_runner.on_leg_boundary(
+        model, t=elapsed, **({"timed_only": True} if timed_only else {}))
     # The runner zeroed each parent's window on the STATE (its
     # "max since I last looked" reset).  The domain is the store, so the
     # zeroing has to reach it or the next fold accumulates on top of a
     # window the consumer already believes it spent.
-    _adopt_consumer_planes(model, execute_kwargs.get("steppers"), planes)
+    if planes:
+        _adopt_consumer_planes(model, execute_kwargs.get("steppers"), planes)
     if record is not None:
         retired_ids = record.get("retired_grid_ids", ())
         if retired_ids:
@@ -4226,12 +4254,21 @@ def _leg_boundary_pass(model, spawn_runner, *, elapsed, writers,
     return relocation_runner
 
 
+def _on_leg_lattice(elapsed: float, leg: float, *, tol: float = 1.0e-9) -> bool:
+    """Is ``elapsed`` a whole number of legs?"""
+    elapsed, leg = float(elapsed), float(leg)
+    if not math.isfinite(leg) or leg <= 0.0:
+        return False
+    return abs(elapsed - round(elapsed / leg) * leg) <= tol * max(1.0, abs(elapsed))
+
+
 def resume_boundary_due(model, spawn_runner, *, leg: float, total: float,
                         tol: float = 1.0e-9) -> bool:
     """Does this resume land ON a leg boundary the run has yet to evaluate?
 
     Checkpoints are written at PERIOD_BEGIN, always BEFORE the boundary
-    evaluation.  A checkpoint taken exactly on the leg lattice therefore
+    evaluation.  A checkpoint taken exactly on the leg lattice, or on the
+    instant of a ``time`` trigger that has not acted yet, therefore
     captures the state the straight run held when it reached
     :func:`_leg_boundary_pass` -- and a resume that skips straight into
     the next leg skips that evaluation FOREVER: the nest that would have
@@ -4240,10 +4277,10 @@ def resume_boundary_due(model, spawn_runner, *, leg: float, total: float,
 
     Four conditions, each of which makes the replay wrong if dropped:
     this must be a resume (a fresh run at t = 0 sits on the lattice too,
-    and the straight run does not evaluate there); the lattice must
-    actually be hit; there must be run left, because the last boundary of
-    a completed run was already taken; and the runner must still have
-    boundaries that can change the tree.
+    and the straight run does not evaluate there); the lattice or an
+    owed ``time`` trigger must actually be hit; there must be run left,
+    because the last boundary of a completed run was already taken; and the
+    runner must still have boundaries that can change the tree.
     """
     if not bool(getattr(model, "_resumed", False)):
         return False
@@ -4252,11 +4289,8 @@ def resume_boundary_due(model, spawn_runner, *, leg: float, total: float,
     elapsed = float(model.root.clock.elapsed_seconds)
     if elapsed <= tol or elapsed + tol >= float(total):
         return False
-    leg = float(leg)
-    if not math.isfinite(leg) or leg <= 0.0:
-        return False
-    offset = elapsed - round(elapsed / leg) * leg
-    return abs(offset) <= tol * max(1.0, abs(elapsed))
+    return (_on_leg_lattice(elapsed, leg, tol=tol)
+            or spawn_runner.timed_action_owed(elapsed, tol=tol))
 
 
 def spawn_leg_boundary(spawn_runner, elapsed, *, leg, total,
@@ -4282,9 +4316,13 @@ def spawn_leg_boundary(spawn_runner, elapsed, *, leg, total,
       .next_decision_time`) -- take the next tick of the leg lattice,
       unchanged.
 
-    The returned boundary always lands ON the leg lattice: a leg length
-    is validated as a whole number of root steps and the schedule builder
-    needs one, so a horizon between two ticks rounds UP to the next.
+    A boundary a FIELD is read at always lands on the leg lattice: a leg
+    length is validated as a whole number of root steps and the schedule
+    builder needs one, so a horizon between two ticks rounds UP to the next.
+    A ``time`` trigger reads no field, so its instant is taken where it was
+    declared, on its own root step (:meth:`~gpuwm.core.spawn_runner
+    .SpawnRunner.next_timed_instant`), and the walk then returns to the
+    lattice.
 
     ``relocation_cadence_s`` pins the boundary to a live follower's own
     cadence.  The leg length already IS that cadence when the config sets
@@ -4297,8 +4335,11 @@ def spawn_leg_boundary(spawn_runner, elapsed, *, leg, total,
         return total
     if not spawn_runner.needs_boundaries:
         return total
+    timed = spawn_runner.next_timed_instant(elapsed)
+    if timed is None or timed + tol >= total:
+        timed = total
     if not math.isfinite(leg) or leg <= 0.0:
-        return total
+        return timed
     lattice = min(total, (math.floor(elapsed / leg) + 1) * leg)
     horizon = spawn_runner.next_decision_time(elapsed)
     if horizon is None:
@@ -4313,7 +4354,7 @@ def spawn_leg_boundary(spawn_runner, elapsed, *, leg, total,
             boundary = min(
                 boundary,
                 min(total, (math.floor(elapsed / cadence) + 1) * cadence))
-    return boundary
+    return min(boundary, timed)
 
 
 def _accumulate_leg_report(total, leg):
@@ -4342,7 +4383,8 @@ def walk_spawn_legs(model, exp: ExperimentConfig, data: CaseDataConfig, *,
     The production consumer of
     :meth:`gpuwm.core.spawn_runner.SpawnRunner.on_leg_boundary`.  While
     a watch is still pending the walk stops every
-    :func:`_spawn_leg_seconds`, asks, and either continues or activates;
+    :func:`_spawn_leg_seconds`, and on every ``time`` trigger's own
+    instant, asks, and either continues or activates;
     once nothing is pending it runs straight to the end in one leg, so
     the common shape is "a few cheap root-only legs, then the whole rest
     of the forecast".
@@ -6262,6 +6304,9 @@ def _run_experiment(exp: ExperimentConfig, data: CaseDataConfig, outdir, *,
     """
     from gpuwm.core.storm_scale_fast import validate_experiment_door
     validate_experiment_door(exp)
+    from gpuwm.core import arwen_plus
+    arwen_plus.activate()
+    arwen_plus.validate_experiment(exp)
     from gpuwm.experiment import _bind_physics_params
     exp = _bind_physics_params(exp, "gpuwm.runtime.run_experiment")
     if restart is not None:

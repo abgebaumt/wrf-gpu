@@ -404,7 +404,7 @@ mod tests {
             over_color: None,
             mask_below: None,
             categories: false,
-            equal_bands: false,
+            equal_bands: false, band_names: Vec::new(),
         };
         let mut img = RgbaImage::new(200, 8);
 
@@ -438,7 +438,7 @@ mod tests {
             over_color: None,
             mask_below: None,
             categories: false,
-            equal_bands: false,
+            equal_bands: false, band_names: Vec::new(),
         };
         let mut img = RgbaImage::new(12, 120);
 

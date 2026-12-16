@@ -1423,6 +1423,56 @@ fn parse_args_from(raw: impl IntoIterator<Item = String>) -> Result<Invocation, 
     })))
 }
 
+/// Whether a `--bounds` box is the run's own domain written as degrees: it holds the grid of the first and of the last
+/// input, and no side lies further past the grid than a tenth of the grid's span.
+///
+/// THE BREAKAGE THIS CLOSES (15 Dec 2026): a projected grid is not a box of degrees, so the degree box that holds it
+/// is wider than it is. Passed as `--bounds`, that box drew the CONUS 12 km domain on 45 % of its map, with empty
+/// basemap all round it, where the same domain without `--bounds` fills it.
+fn box_is_the_whole_domain(bounds: (f64, f64, f64, f64), inputs: &[PathBuf]) -> bool {
+    let ends = [inputs.first(), inputs.last()];
+    ends.iter().all(|input| {
+        input.and_then(|path| grid_degree_box(path)).is_some_and(|grid| box_names_grid(bounds, grid))
+    })
+}
+
+/// One history file's grid as `(west, east, south, north)`; `None` for a file that carries no readable grid.
+fn grid_degree_box(path: &PathBuf) -> Option<(f64, f64, f64, f64)> {
+    let file = netcrust::open(path).ok()?;
+    let plane = |name: &str| -> Option<Vec<f32>> {
+        let array = file.read_array_f64(name).ok()?;
+        let shape = array.shape();
+        let cells = shape.iter().rev().take(2).product::<usize>();
+        (shape.len() >= 2).then(|| array.values()[..cells].iter().map(|value| *value as f32).collect())
+    };
+    rusty_weather::batch_render::native_grid_domain_from_coordinates(&plane("XLAT")?, &plane("XLONG")?)
+        .ok()
+        .map(|domain| domain.bounds)
+}
+
+/// [`box_is_the_whole_domain`] for one grid. A side may lie a hundredth of the span inside the grid, so a box typed
+/// with rounded degrees still counts.
+fn box_names_grid(asked: (f64, f64, f64, f64), grid: (f64, f64, f64, f64)) -> bool {
+    let (width, height) = (grid.1 - grid.0, grid.3 - grid.2);
+    // The asked longitudes on the grid's own turn of the globe.
+    let turn = (((grid.0 + grid.1) - (asked.0 + asked.1)) / 720.0).round() * 360.0;
+    let names = |past: f64, span: f64| (-0.01 * span..=0.1 * span).contains(&past);
+    asked.0 < asked.1
+        && names(grid.0 - (asked.0 + turn), width)
+        && names(asked.1 + turn - grid.1, width)
+        && names(grid.2 - asked.2, height)
+        && names(asked.3 - grid.3, height)
+}
+
+/// The canvas of a map lane that draws its own panels (fire, unstructured meshes): the asked pixels under a fixed
+/// layout, and planned from each map (`panel::PLANNED`) under the automatic one.
+fn door_canvas(layout: rustwx_render::LayoutMode, width: u32, height: u32) -> (u32, u32) {
+    match layout {
+        rustwx_render::LayoutMode::Auto { .. } => (rw_wrfbatch::panel::PLANNED, rw_wrfbatch::panel::PLANNED),
+        rustwx_render::LayoutMode::Fixed => (width, height),
+    }
+}
+
 /// How this invocation's canvases are chosen.
 ///
 /// No flag: auto, the canvas sized from each domain's own shape.  A pixel
@@ -1862,6 +1912,16 @@ fn run(mut args: Args) -> Result<(), String> {
             frame.west_deg, frame.east_deg, frame.south_deg, frame.north_deg, frame.width, frame.height
         );
     }
+    if matches!(args.layout, rustwx_render::LayoutMode::Auto { .. }) {
+        if let Some(bounds) = args.render_bounds.filter(|bounds| box_is_the_whole_domain(*bounds, &args.inputs)) {
+            eprintln!(
+                "warning: --bounds {},{},{},{} is the whole domain, so each map is drawn on the domain's own frame; \
+                 a wider box, or a pixel size, keeps the box",
+                bounds.0, bounds.1, bounds.2, bounds.3
+            );
+            args.render_bounds = None;
+        }
+    }
     // A zoom: every map of this run is framed on the requested box, and an
     // auto canvas is planned from that box (rustwx-products projection.rs).
     rustwx_products::shared_context::set_zoom_frame_request(args.render_bounds.is_some());
@@ -1969,14 +2029,15 @@ fn run(mut args: Args) -> Result<(), String> {
             geometry.description(),
             read_started.elapsed().as_millis()
         );
+        let (mesh_width, mesh_height) = door_canvas(args.layout, args.width, args.height);
         let config = mesh::MeshRenderConfig {
             inputs: &args.inputs,
             out_dir: &args.out_dir,
             grid: &geometry,
             reference: args.mesh_reference.as_deref(),
             labels: args.mesh_labels.clone(),
-            width: args.width,
-            height: args.height,
+            width: mesh_width,
+            height: mesh_height,
             source_label: args.source_label.clone(),
             theme: rustwx_render::active_theme(),
             frame: args.frames,
@@ -2027,6 +2088,8 @@ fn run(mut args: Args) -> Result<(), String> {
         }
         _ => section_dimensions(args.section_size, args.width, args.height),
     };
+    // The fire maps follow the same canvas rule as the run's other maps.
+    let (fire_width, fire_height) = door_canvas(args.layout, args.width, args.height);
     let section_args = SectionArgs {
         line: args.section.clone(),
         across_km: args.section_across_km,
@@ -2041,7 +2104,7 @@ fn run(mut args: Args) -> Result<(), String> {
     let fire_rows=sfire::catalog(&args.inputs);
     let (fire_rendered,fire_skipped,fire_failed,fire_georefs)=if args.list_products || fire_products.is_empty() {(0,0,0,Vec::new())} else {
         sfire::render(&fire_products,&sfire::RenderConfig {inputs:&args.inputs,out_dir:&args.out_dir,
-            frame:args.frames,width:args.width,height:args.height,source_label:&args.source_label,
+            frame:args.frames,width:fire_width,height:fire_height,source_label:&args.source_label,
             overlays:args.overlays.as_ref(),annotations:args.annotations.as_ref()})?
     };
     if store_products.is_empty() && section_products.is_empty() && !fire_products.is_empty() {
@@ -3452,6 +3515,27 @@ fn list_products(
         .join(" ");
     println!("CATALOG total={} {summary}", rows.len());
     Ok(())
+}
+
+#[cfg(test)]
+mod whole_domain_box_tests {
+    use super::box_names_grid;
+
+    /// The CONUS 12 km grid's degree box, as it is, rounded, and on 0-360 longitudes, is the domain; a zoom inside
+    /// it, a box shifted off it and a deliberate wide view around it are not.
+    #[test]
+    fn a_box_round_the_whole_domain_is_the_domain_and_a_zoom_is_not() {
+        let grid = (-139.06, -56.94, 19.02, 57.39);
+        for asked in [grid, (-139.1, -56.9, 19.0, 57.4), (-139.0, -57.0, 19.3, 57.2), (220.94, 303.06, 19.02, 57.39),
+                      (-145.0, -52.0, 17.0, 60.0)] {
+            assert!(box_names_grid(asked, grid), "{asked:?} is the whole domain");
+        }
+        for asked in [(-105.0, -85.0, 30.0, 45.0), (-139.06, -56.94, 25.0, 57.39), (-120.0, -40.0, 19.02, 57.39),
+                      (-139.06, -45.0, 19.02, 57.39), (-139.06, -56.94, 19.02, 64.0),
+                      (-180.0, -20.0, 5.0, 75.0)] {
+            assert!(!box_names_grid(asked, grid), "{asked:?} is a box of its own");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -396,6 +396,21 @@ def _variant_jobs(experiment, modules):
                     # Neither of them is a shaped function (kernel_shape.FUNCTIONS).
                     from gpuwm.core.mynn_pbl_gpu import MYNN_BOULAC_DOWN_SIGN_DEFINE
                     tiers.append(defines + MYNN_BOULAC_DOWN_SIGN_DEFINE)
+                if (name == "mynn_pbl"
+                        and int(getattr(run, "bl_pbl_physics", 0) or 0) == 5
+                        and getattr(run, "mynn_column_mass", False) is True
+                        and getattr(run, "bl_mynn_version", "wrf_461") == "gsd_41"):
+                    # Correct-mode MY2 compiles the three gsd_41 transport
+                    # kernels with its define, under the launcher's own
+                    # defines (gpuwm/core/mynn_pbl_gpu.py mynn_pbl_kernel);
+                    # two of them are shaped functions.
+                    from gpuwm.core import regional_speed
+                    from gpuwm.core.mynn_pbl_gpu import MYNN_COLUMN_MASS_DEFINE
+                    mass = (defines
+                            + ((("MYNN_FAST_MATH", 1),) if regional_speed.fast_libm_enabled() else ())
+                            + MYNN_COLUMN_MASS_DEFINE)
+                    tiers.extend([mass, *(mass + shape_defines(name, FUNCTIONS[name][0], shape)
+                                          for shape in shapes)])
             for tier in tiers:
                 if (name, tier) in seen:
                     continue

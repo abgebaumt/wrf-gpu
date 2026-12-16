@@ -81,7 +81,17 @@ def _run(tmp_path, monkeypatch, *, fetch, prep, forecast=None):
         return ["python", "-m", "runner", "--source", bundle["source"],
                 "--outdir", str(kw["outdir"])]
 
-    monkeypatch.setattr(runplan, "_run_fetch", fetch)
+    def naming_its_folder(arguments, run_dir, **options):
+        # The fetch names the folder it chose before it schedules anything.
+        from gpuwm import fetch_folder
+
+        out = Path(arguments[arguments.index("--out") + 1])
+        asked = fetch_folder.CHOSEN.get()
+        fetch_folder.write_note(asked.note, fetch_folder.Settled(
+            folder=out, key="r", asked=out))
+        return fetch(arguments, run_dir, **options)
+
+    monkeypatch.setattr(runplan, "_run_fetch", naming_its_folder)
     monkeypatch.setattr(runplan, "_run_prep", prep)
     monkeypatch.setattr(runplan, "_staged_forecast", forecast or (
         lambda argv, *, layout, observer: staged.append(("forecast", argv))))

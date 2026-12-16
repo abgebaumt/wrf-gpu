@@ -212,3 +212,23 @@ def test_humidity_conversions_round_trip_and_saturation_uses_ice_below_freezing(
     liquid = R.specific_humidity(np.array([100.0, 100.0]), t, p)
     ice = R.saturation_q(t, p)
     assert ice[0] == pytest.approx(liquid[0]) and ice[1] < liquid[1]
+
+
+def test_a_row_that_repeats_another_member_is_refused_and_one_that_differs_by_seed_is_kept():
+    document = _document()
+    twin = copy.deepcopy(next(row for row in document["rows"] if row["id"] == "m5"))
+    twin.update(id="m5b", label="another name for the same member", keepForLag=True)
+    document["rows"].append(twin)
+    with pytest.raises(R.RosterError) as refused:
+        R.validate(document)
+    assert refused.value.field == f"rows[{len(document['rows']) - 1}]"
+    assert "'m5'" in str(refused.value)
+    twin["stochastic"] = dict(twin["stochastic"], seed=55)
+    R.validate(document)
+    # "centre" and the centre's own table written out are the same start
+    document = _document()
+    spelled = copy.deepcopy(next(row for row in document["rows"] if row["id"] == "m5"))
+    spelled.update(id="m5c", start=dict(document["centre"]["regional"]))
+    document["rows"].append(spelled)
+    with pytest.raises(R.RosterError):
+        R.validate(document)

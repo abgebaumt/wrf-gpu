@@ -582,6 +582,15 @@ def _cumulus_optional_tendency_components(
         components.extend(("rqi", "rqs"))
     elif phase_mode == KFPhaseMode.SEPARATE_SNOW:
         components.append("rqs")
+    if (cfg.cu_physics == 3 and "rqi" not in components
+            and cfg.mp_physics in PBL_RQI_MICROPHYSICS):
+        # Grell-Freitas hands its ice rate to every package that carries QI;
+        # KF's phase rule names it only where snow is separate too.  THE
+        # BREAKAGE: under P3, ISHMAEL, Ferrier-Aligo and mp 15 the held rate
+        # was in the checkpoint and in no fresh driver, so a resume stopped
+        # with "restart payload arrays do not cover this seam (... extra
+        # ['driver/cumulus_tendencies/rqi'])".
+        components.append("rqi")
     return tuple(components)
 
 
@@ -2401,6 +2410,9 @@ class PhysicsDriver:
     #: runs WRF's slope_rad (initialize_physics attaches it); ``None``
     #: keeps every other domain's radiation and land calls untouched.
     topo_shortwave: object | None = None
+    #: :class:`gpuwm.core.cloud_shadow3d.CloudShadow3D` under
+    #: ``cloud_shadow_3d = 1``; ``None`` leaves every radiation call as is.
+    cloud_shadow3d: object | None = None
     #: :class:`gpuwm.core.terrain_drag.TerrainDrag` when this domain runs
     #: WRF's topo_wind or gwd_opt (initialize_physics attaches it); ``None``
     #: keeps every other domain's PBL call untouched.
@@ -2476,6 +2488,9 @@ class PhysicsDriver:
         # WRF's slope_rad carrier; initialize_physics attaches it where
         # WRF would adjust the surface shortwave (restart: rebuilt).
         self.topo_shortwave = None
+        # The slanted-sun shadow stage (cloud_shadow_3d = 1); holds geography
+        # only, attached by initialize_physics (restart: rebuilt).
+        self.cloud_shadow3d = None
         # WRF's topo_wind / gwd_opt; initialize_physics attaches it where
         # either is on (restart: rebuilt from the prepared statics).
         self.terrain_drag = None
@@ -3338,6 +3353,13 @@ class PhysicsDriver:
             raise TypeError("radiation callable must return RadiationResult")
         if cloud_view is not None and int(cfg.icloud) == 3:
             result.cldfra = cloud_view.fraction
+        if self.cloud_shadow3d is not None:
+            # Before anything below stores a surface flux, so the swint fit,
+            # the slope stage and the land read the moved shadow.
+            result = self.cloud_shadow3d.after_radiation(
+                result, atmosphere=atmosphere, fields=radiation_fields,
+                state=state, cfg=cfg, itimestep=int(np.floor(
+                    float(state.elapsed_seconds) / cfg.dt + 0.5)) + 1)
         nz, ny, nx = state.p.shape
         shape = (nz, ny, nx)
         self.rthratenlw = _checked_array(
@@ -4406,6 +4428,7 @@ class PhysicsDriver:
                                  if cfg.spp_pbl else None),
                 variant=cfg.mynn_sfclay_variant,
                 ocean_z0=(self.ocean.feedback_z0 if getattr(self, "ocean", None) is not None else None),
+                anisotropic=bool(getattr(cfg, "pbl3d_opt", 0)),
             )
             if fractional_ruc:
                 # module_surface_driver.F:5441-5506.  Force the second call
@@ -4445,6 +4468,7 @@ class PhysicsDriver:
                                      if cfg.spp_pbl else None),
                     variant=cfg.mynn_sfclay_variant,
                     ocean_z0=(self.ocean.feedback_z0 if getattr(self, "ocean", None) is not None else None),
+                    anisotropic=bool(getattr(cfg, "pbl3d_opt", 0)),
                 )
 
                 # :5508-5554.  These diagnostics become grid-cell values
@@ -5497,6 +5521,7 @@ class PhysicsDriver:
             ruc_qvg_cold_start=cfg.ruc_qvg_cold_start,
             ruc_2m_diagnostic=cfg.ruc_2m_diagnostic,
             ruc_snow=cfg.ruc_snow,
+            ruc_snow_closure=cfg.ruc_snow_closure,
             flag_sm_adj=cfg.flag_sm_adj, spp_lsm=cfg.spp_lsm,
             alb_sol=int(getattr(cfg, "alb_sol", 0)),
             pattern_spp_lsm=(self.spp_patterns.get("lsm")
@@ -5920,6 +5945,13 @@ class PhysicsDriver:
         rates couple through calculate_phy_tend exactly as MYNN's do.
         """
         from gpuwm.config import scalar_pblmix_species
+        from gpuwm.core import arwen_plus
+        if species is None and arwen_plus.on("ARWEN_PLUS_MYNN") and scalar_pblmix_species(cfg):
+            # ARWEN_PLUS (experimental, opt-in): every species from one factored solve.
+            from gpuwm.core.arwen_plus_mynn import scalar_pblmix_rates
+            return scalar_pblmix_rates(self.state, scalar_pblmix_species(cfg), atmosphere["dz"],
+                                       atmosphere["rho"], exch_h, float(self.bldt_seconds),
+                                       cfg.specified or cfg.nested)
         from gpuwm.core.mynn_scalar_mix_gpu import scalar_pblmix_columns_cuda
 
         nz, ny, nx = exch_h.shape
@@ -6002,6 +6034,9 @@ class PhysicsDriver:
             qn_scalars = {name: getattr(self.state, name)
                           for name in ("nc", "ni", "nwfa", "nifa")
                           if hasattr(self.state, name)}
+        if getattr(cfg, "pbl3d_opt", 0):
+            from gpuwm.core.pbl3d import before_pbl
+            before_pbl(self, atmosphere, cfg, itimestep)
         column_chunk = getattr(self.state, "_mynn_rank_column_chunk", None)
         if column_chunk is None and getattr(self.state, "_tile_buffer", False):
             column_chunk = resolve_mynn_tile_column_chunk(int(cfg.nz), walking=True)
@@ -6050,6 +6085,12 @@ class PhysicsDriver:
             **({"mynn_boulac_down_sign": True}
                if (cfg.mynn_boulac_down_sign
                    and cfg.bl_mynn_version in ("wrf_461", "gsd_41")) else {}),
+            # Correct-mode MY2 (gpuwm/correct_mode.py), passed only when on
+            # and read: the gsd_41 transport kernels and the wrf_471/wrf_480
+            # mixing-ratio conversion.  wrf_461 closes its column as it is.
+            **({"mynn_column_mass": True}
+               if (cfg.mynn_column_mass
+                   and cfg.bl_mynn_version in ("gsd_41", "wrf_471", "wrf_480")) else {}),
             # Passed only off their defaults, so a wrf_461 run hands the
             # driver exactly the options it was handed before the selector.
             **({"bl_mynn_version": cfg.bl_mynn_version,
@@ -9368,6 +9409,10 @@ def initialize_physics(
                 f[name] = cp.zeros(shape, dtype=DTYPE)
         for name in RUC_STATE_3D:
             f[name] = cp.zeros((n_soil, *shape), dtype=DTYPE)
+        if cfg.ruc_snow_closure:
+            # What binary32 SNOW cannot hold of the snow closure's SWE
+            # (experimental).  Two binary32 words hold 48 bits of the mass.
+            f["ruc_swe_lo"] = cp.zeros(shape, dtype=DTYPE)
     if int(cfg.sf_surface_physics) == 4:
         from gpuwm.core.noahmp_runtime import state_fields_2d,diagnostic_fields_2d,state_int_fields_2d
         from gpuwm.core.noahmp_runoff_split import carrier_of as _runoff_carrier_of
@@ -9840,6 +9885,19 @@ def initialize_physics(
         # module_physics_init.F runs it.  Without it SH2O is whatever the
         # caller supplied for SMOIS and SMFR3D is zero everywhere, which
         # asserts a frozen-soil content of exactly none on a frozen column.
+        if cfg.ruc_snow_closure:
+            # Snow energy closure (experimental): one consistent pack at the
+            # start.  A source cell with SWE but no depth takes depth at
+            # 200 kg m-3; depth or cover with no SWE is cleared.  No mass is
+            # added or removed.
+            ruc_land = (f["xland"] < 1.5) & (f["xice"] < 0.5)
+            missing_depth = ruc_land & (f["snow"] > 0) & (f["snowh"] <= 0)
+            f["snowh"] = cp.where(missing_depth, f["snow"] * DTYPE(0.005),
+                                  f["snowh"])
+            ghost_snow = ruc_land & (f["snow"] <= 0) & (
+                (f["snowh"] > 0) | (f["snowc"] > 0))
+            f["snowh"] = cp.where(ghost_snow, DTYPE(0.0), f["snowh"])
+            f["snowc"] = cp.where(ghost_snow, DTYPE(0.0), f["snowc"])
         ruc_cold_start(f, params=ruc_params)
     if int(cfg.sf_surface_physics) == 4 and lsm_cold_start:
         # NOAHMP_INIT/SNOW_INIT run once, before the first step, exactly
@@ -9964,6 +10022,11 @@ def initialize_physics(
         # SWNORM is a core history row even with slope_rad=0. Its initialized
         # value persists because no slope producer runs in this branch.
         f["swnorm"] = cp.zeros(shape, dtype=DTYPE)
+    if getattr(cfg, "cloud_shadow_3d", 0):
+        from gpuwm.core.cloud_shadow3d import attach as attach_cloud_shadow3d
+        attach_cloud_shadow3d(
+            driver, cfg, shape=shape, latitude=radiation_latitude,
+            longitude=radiation_longitude, start_time=radiation_start_time)
     if int(getattr(cfg, "grav_settling", 0) or 0):
         from gpuwm.core.fog_settling import build_fog_settling
         driver.fog_settling = build_fog_settling(cfg, landuse_dataset)

@@ -109,9 +109,15 @@ __device__ __forceinline__ DualN<N> operator/(const DualN<N>& a, const DualN<N>&
   DualN<N> r;
   const double inv = 1.0 / b.v;
   r.v = a.v * inv;
+#ifdef AD_SINGLE
+  // a thin layer's optical depth squared has no single-precision value: no inv * inv
+  #pragma unroll
+  for (int i = 0; i < N; ++i) r.d[i] = (a.d[i] - r.v * b.d[i]) * inv;
+#else
   const double inv2 = inv * inv;
   #pragma unroll
   for (int i = 0; i < N; ++i) r.d[i] = (a.d[i] * b.v - a.v * b.d[i]) * inv2;
+#endif
   return r;
 }
 template <int N>
@@ -141,6 +147,18 @@ __device__ __forceinline__ DualN<N> dn_exp(const DualN<N>& a) {
   for (int i = 0; i < N; ++i) r.d[i] = r.v * a.d[i];
   return r;
 }
+#ifdef AD_SINGLE
+// 1 - exp(-a), to the last digit for a thin layer
+template <int N>
+__device__ __forceinline__ DualN<N> dn_one_minus_exp(const DualN<N>& a) {
+  DualN<N> r;
+  r.v = -expm1(-a.v);
+  const double w = 1.0 - r.v;
+  #pragma unroll
+  for (int i = 0; i < N; ++i) r.d[i] = w * a.d[i];
+  return r;
+}
+#endif
 template <int N>
 __device__ __forceinline__ DualN<N> dn_fmax(const DualN<N>& a, double b) {
   return (a.v >= b) ? a : DualN<N>(b);
@@ -948,12 +966,71 @@ extern "C" __global__ void rrtmgp_lw_noscat_pair_jvp(
 // ============================================================================
 // PART B: rrtmgp_sw_2stream_pair (Deterministic 2-Stage BWD + exact JVP)
 // ============================================================================
+// In single precision the single-scattering co-albedo 1 - ws travels beside ws (see sw_pair_combine_dn); in double
+// these are nothing and the text is what it was.
+#ifdef AD_SINGLE
+#define SW_CO_OUT(N) , DualN<N>& co
+#define SW_CO_IN(N) , const DualN<N>& co
+#define SW_CO(N) DualN<N> co;
+#define SW_CO_ARG , co
+template <int N>
+__device__ __forceinline__ DualN<4> sw_co_var(const DualN<N>& co) {
+  DualN<4> r(co.v);
+  r.d[1] = -1.0;                       // co = 1 - ws, ws the layer function's second variable
+  return r;
+}
+#define SW_CO_VAR , sw_co_var(co)
+#else
+#define SW_CO_OUT(N)
+#define SW_CO_IN(N)
+#define SW_CO(N)
+#define SW_CO_ARG
+#define SW_CO_VAR
+#endif
+
 template <int N>
 __device__ __forceinline__ void sw_pair_combine_dn(
     const DualN<N>& tau_g, const DualN<N>& ssa_g,
     const DualN<N>& fz_tc, const DualN<N>& fz_wc, const DualN<N>& fz_gc,
-    DualN<N>& ts, DualN<N>& ws, DualN<N>& gs) {
+    DualN<N>& ts, DualN<N>& ws, DualN<N>& gs SW_CO_OUT(N)) {
   const double flr = 3.0 * RRTMGP_TINY_D;
+#ifdef AD_SINGLE
+  // The same combination and delta scaling for single precision.  In cloud the single-scattering albedo is 1 to
+  // three or four digits, and how it changes when gas or cloud is added is a difference of numbers that near 1:
+  // the co-albedo (absorbed over total) and the gas's share of the scattering are carried instead, and the albedo's
+  // and the asymmetry's derivatives are theirs with the sign turned.
+  {
+    const DualN<N> tot = tau_g + fz_tc;
+    const DualN<N> gsc = tau_g * ssa_g;
+    const DualN<N> sc = gsc + fz_tc * fz_wc;
+    const DualN<N> tot_f = dn_fmax(tot, flr);
+    const DualN<N> sc_f = dn_fmax(sc, flr);
+    DualN<N> ca = (tau_g * (1.0 - ssa_g) + fz_tc * (1.0 - fz_wc)) / tot_f;
+    DualN<N> s = sc / tot_f;
+    if (tot.v >= flr) {
+      #pragma unroll
+      for (int i = 0; i < N; ++i) s.d[i] = -ca.d[i];
+    } else {
+      ca = 1.0 - s;
+    }
+    const DualN<N> gas = gsc / sc_f;
+    DualN<N> cld = (fz_tc * fz_wc) / sc_f;
+    if (sc.v >= flr) {
+      #pragma unroll
+      for (int i = 0; i < N; ++i) cld.d[i] = -gas.d[i];
+    }
+    const DualN<N> g = cld * fz_gc;
+    const DualN<N> sf = s * (g * g);
+    const DualN<N> rest = 1.0 - sf;
+    ts = rest * tot;
+    co = ca / rest;
+    ws = DualN<N>((s.v - sf.v) / rest.v);
+    #pragma unroll
+    for (int i = 0; i < N; ++i) ws.d[i] = -co.d[i];
+    gs = g / (1.0 + g);
+    return;
+  }
+#endif
   const DualN<N> total_tau = tau_g + fz_tc;
   const DualN<N> gas_scat = tau_g * ssa_g;
   const DualN<N> cld_scat = fz_tc * fz_wc;
@@ -968,15 +1045,92 @@ __device__ __forceinline__ void sw_pair_combine_dn(
   gs = (total_g - f) / dn_fmax(1.0 - f, flr);
 }
 
+#ifdef AD_SINGLE
+// The beam's reflected and transmitted parts away from k mu = 1.  Their terms of order one cancel exactly; what is
+// left is written with 1 - exp(-x), because in a thin layer the answer is of the layer's own depth and the double
+// form below keeps none of single precision's digits of it.
+// A call, not inlined: it has five call sites in each of the six places a layer is solved, and inlined there the
+// unit took more than 20 GB of host memory to compile.
+template <int N>
+__device__ __noinline__ void sw_beam_single(
+    const DualN<N>& ts, const DualN<N>& gs, const DualN<N>& g1, const DualN<N>& g2, const DualN<N>& k,
+    const DualN<N>& tk, const DualN<N>& e1, const DualN<N>& a2, const DualN<N>& mu, const DualN<N>& r0,
+    DualN<N>& rdir, DualN<N>& tdir) {
+  const DualN<N> km = k * mu;
+  const DualN<N> r = r0 / ((1.0 - km) * (1.0 + km));
+  const DualN<N> g3 = (2.0 - 3.0 * mu * gs) * 0.25;
+  const DualN<N> g4 = 1.0 - g3;
+  const DualN<N> al1 = g1 * g4 + g2 * g3;
+  const DualN<N> al2 = g1 * g3 + g2 * g4;
+  const DualN<N> k3 = k * g3;
+  const DualN<N> k4 = k * g4;
+  const DualN<N> tm = ts / mu;
+  rdir = r * ((1.0 + km) * (al2 - k3) * a2 + 2.0 * (k3 - al2 * km) * dn_one_minus_exp(tk + tm));
+  if (tk.v + tm.v < 1.0) {
+    tdir = r * ((1.0 + km) * (al1 + k4) * dn_one_minus_exp(tm)
+              - (1.0 - km) * (al1 - k4) * dn_one_minus_exp(2.0 * tk + tm)
+              - 2.0 * (k4 + al1 * km) * dn_one_minus_exp(tk));
+  } else {
+    const DualN<N> tn = dn_exp(-tm);
+    tdir = (-r) * ((1.0 + km) * (al1 + k4) * tn
+                 - (1.0 - km) * (al1 - k4) * (e1 * e1) * tn
+                 - 2.0 * (k4 + al1 * km) * e1);
+  }
+}
+#endif
+
 template <int N>
 __device__ __forceinline__ void sw_pair_layer_dn(
     const DualN<N>& ts, const DualN<N>& ws, const DualN<N>& gs,
     const DualN<N>& mu0_lay,
     DualN<N>& rdif, DualN<N>& tdif, DualN<N>& rdir, DualN<N>& tdir,
-    DualN<N>& tnoscat) {
+    DualN<N>& tnoscat SW_CO_IN(N)) {
   const double eps = 1.1920928955078125e-7;
   const double min_k = 1.0e4 * eps;
   const double min_mu = 3.4526698300124393e-4;
+#ifdef AD_SINGLE
+  // The same two-stream solution for single precision: gamma1 - gamma2 is 2 (1 - ws), and 1 - exp(-x) is taken whole.
+  {
+    const DualN<N> g1 = (8.0 - ws * (5.0 + 3.0 * gs)) * 0.25;
+    const DualN<N> g2 = 3.0 * ws * (1.0 - gs) * 0.25;
+    const DualN<N> k = dn_sqrt(dn_fmax(2.0 * co * (2.0 - ws * (0.5 + 1.5 * gs)), min_k));
+    const DualN<N> tk = ts * k;
+    const DualN<N> e1 = dn_exp(-tk);
+    const DualN<N> a2 = dn_one_minus_exp(2.0 * tk);
+    DualN<N> r = 1.0 / (k * (2.0 - a2) + g1 * a2);
+    rdif = r * g2 * a2;
+    tdif = r * (2.0 * k * e1);
+    if (tdif.v > 0.5) {
+      // a thin layer transmits 1 less what it takes out, and only what it takes out has a derivative
+      const DualN<N> a1 = dn_one_minus_exp(tk);
+      tdif = 1.0 - r * (k * (a1 * a1) + g1 * a2);
+    }
+    const DualN<N> mu = dn_fmax(mu0_lay, min_mu);
+    const DualN<N> beam = dn_one_minus_exp(ts / mu);
+    tnoscat = dn_exp(-(ts / mu));
+    r = ws * r;
+    const double off = k.v * mu.v - 1.0;
+    if (fabs(off) > 0.02) {
+      sw_beam_single<N>(ts, gs, g1, g2, k, tk, e1, a2, mu, r, rdir, tdir);
+    } else {
+      // k mu = 1: numerator and denominator both pass through zero and the answer is smooth.  Four angles around
+      // it, clear of it, give it to the fourth order of their spacing.
+      DualN<N> rn, tn, rf, tf, rm, tm, rg, tg;
+      sw_beam_single<N>(ts, gs, g1, g2, k, tk, e1, a2, mu * 0.95, r, rn, tn);
+      sw_beam_single<N>(ts, gs, g1, g2, k, tk, e1, a2, mu * 1.05, r, rm, tm);
+      sw_beam_single<N>(ts, gs, g1, g2, k, tk, e1, a2, mu * 0.9, r, rf, tf);
+      sw_beam_single<N>(ts, gs, g1, g2, k, tk, e1, a2, mu * 1.1, r, rg, tg);
+      rdir = (4.0 * (rn + rm) - (rf + rg)) * (1.0 / 6.0);
+      tdir = (4.0 * (tn + tm) - (tf + tg)) * (1.0 / 6.0);
+    }
+    rdir = dn_fmax(dn_fmin(rdir, beam), 0.0);
+    // The upper limit beam - rdir never binds: what the layer absorbs is positive (40-digit check over 20,000
+    // layers, conservative and k at its floor included).  But in a conservative layer it is closer to tdir than
+    // single precision resolves, and taking it there would take its derivative: so it is not applied.
+    tdir = dn_fmax(tdir, 0.0);
+    return;
+  }
+#endif
 
   const DualN<N> gamma1 = (8.0 - ws * (5.0 + 3.0 * gs)) * 0.25;
   const DualN<N> gamma2 = 3.0 * ws * (1.0 - gs) * 0.25;
@@ -1180,11 +1334,12 @@ extern "C" __global__ void rrtmgp_sw_2stream_pair_bwd_gpt(
     // All-sky primal
     {
       DualN<1> ts, ws, gs;
+      SW_CO(1)
       sw_pair_combine_dn<1>(DualN<1>((double)tau[idx]), DualN<1>((double)ssa[idx]),
                             DualN<1>(fz_tc), DualN<1>((double)fz_cld_ssa[fz_band]),
-                            DualN<1>((double)fz_cld_asy[fz_band]), ts, ws, gs);
+                            DualN<1>((double)fz_cld_asy[fz_band]), ts, ws, gs SW_CO_ARG);
       DualN<1> rd, td, rdr, tdr, tn;
-      sw_pair_layer_dn<1>(ts, ws, gs, DualN<1>(mu0_lay), rd, td, rdr, tdr, tn);
+      sw_pair_layer_dn<1>(ts, ws, gs, DualN<1>(mu0_lay), rd, td, rdr, tdr, tn SW_CO_ARG);
       rdif_a[lay] = rd.v; tdif_a[lay] = td.v;
       rdir_a[lay] = rdr.v; tdir_a[lay] = tdr.v; tnos_a[lay] = tn.v;
       sup_a[lay] = (mu0[cell_lay] > 0.0f) ? (rdr.v * direct_a[lay + 1]) : 0.0;
@@ -1194,11 +1349,12 @@ extern "C" __global__ void rrtmgp_sw_2stream_pair_bwd_gpt(
     // Clear-sky primal
     {
       DualN<1> ts, ws, gs;
+      SW_CO(1)
       sw_pair_combine_dn<1>(DualN<1>((double)tau[idx]), DualN<1>((double)ssa[idx]),
                             DualN<1>((double)zero_val), DualN<1>((double)zero_val),
-                            DualN<1>((double)zero_val), ts, ws, gs);
+                            DualN<1>((double)zero_val), ts, ws, gs SW_CO_ARG);
       DualN<1> rd, td, rdr, tdr, tn;
-      sw_pair_layer_dn<1>(ts, ws, gs, DualN<1>(mu0_lay), rd, td, rdr, tdr, tn);
+      sw_pair_layer_dn<1>(ts, ws, gs, DualN<1>(mu0_lay), rd, td, rdr, tdr, tn SW_CO_ARG);
       rdif_c[lay] = rd.v; tdif_c[lay] = td.v;
       rdir_c[lay] = rdr.v; tdir_c[lay] = tdr.v; tnos_c[lay] = tn.v;
       sup_c[lay] = (mu0[cell_lay] > 0.0f) ? (rdr.v * direct_c[lay + 1]) : 0.0;
@@ -1263,13 +1419,14 @@ extern "C" __global__ void rrtmgp_sw_2stream_pair_bwd_gpt(
     // All-sky layer & combine Jacobian via DualN<5> (5 inputs: tau_g, ssa_g, fz_tc, fz_wc, fz_gc) + DualN<4> for layer
     {
       DualN<5> ts_d, ws_d, gs_d;
+      SW_CO(5)
       sw_pair_combine_dn<5>(
           DualN<5>::var((double)tau[idx], 0),
           DualN<5>::var((double)ssa[idx], 1),
           DualN<5>::var(fz_tc, 2),
           DualN<5>::var((double)fz_cld_ssa[fz_band], 3),
           DualN<5>::var((double)fz_cld_asy[fz_band], 4),
-          ts_d, ws_d, gs_d);
+          ts_d, ws_d, gs_d SW_CO_ARG);
 
       DualN<4> rd_d, td_d, rdr_d, tdr_d, tn_d;
       sw_pair_layer_dn<4>(
@@ -1277,7 +1434,7 @@ extern "C" __global__ void rrtmgp_sw_2stream_pair_bwd_gpt(
           DualN<4>::var(ws_d.v, 1),
           DualN<4>::var(gs_d.v, 2),
           DualN<4>::var(mu0_lay, 3),
-          rd_d, td_d, rdr_d, tdr_d, tn_d);
+          rd_d, td_d, rdr_d, tdr_d, tn_d SW_CO_VAR);
 
       const double b_ts = bar_rdif_a[lay] * rd_d.d[0] + bar_tdif_a[lay] * td_d.d[0]
                         + b_rdir_a * rdr_d.d[0] + b_tdir_a * tdr_d.d[0] + b_tnos_a * tn_d.d[0];
@@ -1298,13 +1455,14 @@ extern "C" __global__ void rrtmgp_sw_2stream_pair_bwd_gpt(
     // Clear-sky layer & combine Jacobian (2 active combine inputs: tau_g, ssa_g)
     {
       DualN<2> ts_d, ws_d, gs_d;
+      SW_CO(2)
       sw_pair_combine_dn<2>(
           DualN<2>::var((double)tau[idx], 0),
           DualN<2>::var((double)ssa[idx], 1),
           DualN<2>((double)zero_val),
           DualN<2>((double)zero_val),
           DualN<2>((double)zero_val),
-          ts_d, ws_d, gs_d);
+          ts_d, ws_d, gs_d SW_CO_ARG);
 
       DualN<4> rd_d, td_d, rdr_d, tdr_d, tn_d;
       sw_pair_layer_dn<4>(
@@ -1312,7 +1470,7 @@ extern "C" __global__ void rrtmgp_sw_2stream_pair_bwd_gpt(
           DualN<4>::var(ws_d.v, 1),
           DualN<4>::var(gs_d.v, 2),
           DualN<4>::var(mu0_lay, 3),
-          rd_d, td_d, rdr_d, tdr_d, tn_d);
+          rd_d, td_d, rdr_d, tdr_d, tn_d SW_CO_VAR);
 
       const double b_ts = bar_rdif_c[lay] * rd_d.d[0] + bar_tdif_c[lay] * td_d.d[0]
                         + b_rdir_c * rdr_d.d[0] + b_tdir_c * tdr_d.d[0] + b_tnos_c * tn_d.d[0];
@@ -1429,14 +1587,15 @@ extern "C" __global__ void rrtmgp_sw_2stream_pair_jvp(
       const bool lit = (mu0[cell_lay] > 0.0f);
 
       DualN<1> ts, ws, gs, rdr, tdr, tn;
-      sw_pair_combine_dn<1>(tg, sg, tc, wc, gc, ts, ws, gs);
-      sw_pair_layer_dn<1>(ts, ws, gs, mu_l, rd_a[lay], td_a[lay], rdr, tdr, tn);
+      SW_CO(1)
+      sw_pair_combine_dn<1>(tg, sg, tc, wc, gc, ts, ws, gs SW_CO_ARG);
+      sw_pair_layer_dn<1>(ts, ws, gs, mu_l, rd_a[lay], td_a[lay], rdr, tdr, tn SW_CO_ARG);
       sup_a[lay] = lit ? (rdr * dir_a[lay + 1]) : DualN<1>(0.0);
       sdn_a[lay] = lit ? (tdr * dir_a[lay + 1]) : DualN<1>(0.0);
       dir_a[lay] = tn * dir_a[lay + 1];
 
-      sw_pair_combine_dn<1>(tg, sg, DualN<1>((double)zero_val), DualN<1>((double)zero_val), DualN<1>((double)zero_val), ts, ws, gs);
-      sw_pair_layer_dn<1>(ts, ws, gs, mu_l, rd_c[lay], td_c[lay], rdr, tdr, tn);
+      sw_pair_combine_dn<1>(tg, sg, DualN<1>((double)zero_val), DualN<1>((double)zero_val), DualN<1>((double)zero_val), ts, ws, gs SW_CO_ARG);
+      sw_pair_layer_dn<1>(ts, ws, gs, mu_l, rd_c[lay], td_c[lay], rdr, tdr, tn SW_CO_ARG);
       sup_c[lay] = lit ? (rdr * dir_c[lay + 1]) : DualN<1>(0.0);
       sdn_c[lay] = lit ? (tdr * dir_c[lay + 1]) : DualN<1>(0.0);
       dir_c[lay] = tn * dir_c[lay + 1];

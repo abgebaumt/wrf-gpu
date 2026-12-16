@@ -390,6 +390,9 @@ def source_units(root: Path, *, captures: Path | None = None) -> tuple[list[Unit
                  # The dycore switches' fragments (gpuwm.core.dycore_fast.unit_source appends
                  # each to its ordinary unit); composed_units compiles them as they run.
                  "smag_deform_fast", "pd_advection_fast", "dycore_slow_fast", "eos_fast",
+                 # GPUWM_OPEN_PD_FCT's fragment (gpuwm.core.open_pd_fct.unit_source appends it to
+                 # pd_advection); composed_units compiles it as it runs.
+                 "open_pd_fct",
                  # The 3.0.12 nest and relaxation kernels, composed after lbc_state.cu
                  # (gpuwm.core.lbc_nest_units) and nest.cu (gpuwm.core.nest_interp's FORCE
                  # module); composed_units compiles them as they run.
@@ -513,6 +516,9 @@ def composed_units(root: Path) -> list[Unit]:
     units += [Unit(f"composed:{name}", dyfast.unit_source(name),
                    tuple(dyfast.FAST_UNIT_OPTIONS) + RAW_MODULE_ROUTE_OPTIONS[1:])
               for name in ("pd_advection_fast", "smag_deform_fast", "dycore_slow_fast", "eos_fast")]
+    open_fct = module("open_pd_fct")
+    units.append(Unit(f"composed:{open_fct.UNIT}", open_fct.unit_source(),
+                      tuple(dyfast.FAST_UNIT_OPTIONS) + RAW_MODULE_ROUTE_OPTIONS[1:]))
     units += [Unit(f"composed:{name}", fastpow.unit_source(name),
                    tuple(fastpow.OPTIONS) + RAW_MODULE_ROUTE_OPTIONS[1:])
               for name in (fastpow.UNIT, fastpow.F32_UNIT)]
@@ -968,6 +974,20 @@ def _nvrtc_version() -> list[int] | None:
         return None
 
 
+def select_units(units: list[Unit], patterns: list[str], *, operations: bool) -> list[Unit]:
+    """The units a --unit filter names; every pattern has to name at least one.
+
+    A pattern that named nothing used to drop out silently while another pattern matched: a native
+    regeneration that listed an ElementwiseKernel operation unit without --operations recorded every
+    other unit and left that row's native half empty, which the native audit then reported as changed.
+    """
+    unmatched = [pattern for pattern in patterns if not any(pattern in unit.key for unit in units)]
+    if unmatched:
+        hint = "" if operations else " (operation: units are audited only with --operations)"
+        raise ValueError(f"requested unit filter matched no source: {', '.join(unmatched)}{hint}")
+    return [unit for unit in units if any(pattern in unit.key for pattern in patterns)]
+
+
 def _compare_job(payload):
     unit, arches, options = payload
     return compare_unit(unit, arches, **options)
@@ -1025,9 +1045,7 @@ def main(argv=None) -> int:
         if args.operations:
             units.extend(operation_units(args.root))
         if args.unit:
-            units = [unit for unit in units if any(pattern in unit.key for pattern in args.unit)]
-            if not units:
-                raise ValueError("requested unit filter matched no source")
+            units = select_units(units, args.unit, operations=args.operations)
         current_nvrtc = _nvrtc_version()
         data = {"inventory": public_inventory(source_inventory), "units": [],
                 "architectures": args.arch or list(DEFAULT_ARCHITECTURES),

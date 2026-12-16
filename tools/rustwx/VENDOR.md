@@ -1418,6 +1418,18 @@ vendored `wx-core` writer below.  History discovery (folders, gzip, ZIP)
 and the STORED ZIP64 archive writer are `rw-mlexport`'s.  No UPP or HRRR
 post code is compiled into it.
 
+## Radar-display export (2026-12-15, engine 3.0.16, experimental)
+
+`crates/rw-awips` (Apache-2.0) writes simulated dual-polarisation volumes,
+hail size and precipitation type as CF NetCDF and GRIB2, with AWIPS II
+localisation files. It is a library: `rw_simradar --awips-request` runs it, so
+the scattering tables ship in one binary. Scattering is the radar simulator's
+(`vendor/bowecho`), grids and packing are `rw-grib2export`'s and `wx-core`'s,
+NetCDF is `netcdf-writer`'s, the surface type is `rustwx-calc`'s classifier.
+Parameter numbers come from WMO's GRIB2 tables; the AWIPS II file formats come
+from NSF Unidata's AWIPS manual and the base localisation files it names. No
+AWIPS II code is compiled into it.
+
 ## wx-core GRIB2 writer templates (2026-10-02)
 
 The vendored `wx-core` GRIB2 writer adds templates 3.10 and 3.20,

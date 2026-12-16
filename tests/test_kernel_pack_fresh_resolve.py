@@ -162,6 +162,11 @@ def test_the_door_manifest_is_the_kernel_source_of_this_tree(monkeypatch):
     from gpuwm.kernel_aot import source_hash
     for name in ("GPUWM_WRF_EXACT", "GPUWM_NUMERICS", "GPUWM_WRF_GLIBC"):
         monkeypatch.delenv(name, raising=False)
+    # What a door sets (regional_speed.arwen_door_scope).  Without it a fix that only doors compile
+    # (Thompson's closed limiter, 3.0.16) left this test green over packs that no longer served a run.
+    monkeypatch.setenv("GPUWM_FAST_DEFAULTS", "1")
+    from gpuwm import numerics
+    monkeypatch.setattr(numerics, "_mode", None)
     manifest = json.loads((Path(__file__).resolve().parents[1] / "tools" / "firstrun_doors.json").read_text())
     units, stale = {}, []
     for compiler, doors in sorted(manifest["compilers"].items()):

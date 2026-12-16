@@ -191,6 +191,53 @@ def products_experimental(render_products=None):
                for term in product_spec_terms(str(render_products or "")))
 
 
+#: The host switch for the ensemble percentile maps, beside the `percentile` products keyword: on, 1 or true (any
+#: case) turns them on at every level of batch_products.PERCENTILE_LEVELS; a comma list of some of those levels (for
+#: example 10,50,90) turns them on at those levels only; anything else, or unset, leaves them off. A host that sets it
+#: never touches a single-run product list, so no renderer build that lacks the keyword can be handed it.
+PERCENTILES_ENV = "GPUWM_ENSEMBLE_PERCENTILES"
+
+
+def percentile_levels():
+    """The percentile levels the host switch asks for (:data:`PERCENTILES_ENV`): every level of
+    batch_products.PERCENTILE_LEVELS for on, 1 or true; the listed ones, in the table's order, for a comma list of
+    table levels (``10,50,90``); None when it is unset, off, or names a level the table does not have (no partial
+    reading of a mistyped list)."""
+    import os
+    from gpuwm.ensemble.batch_products import PERCENTILE_LEVELS
+    value = os.environ.get(PERCENTILES_ENV, "").strip().casefold()
+    if value in ("on", "1", "true"):
+        return tuple(PERCENTILE_LEVELS)
+    try:
+        asked = {float(term) for term in value.split(",") if term.strip()}
+    except ValueError:
+        return None
+    if not asked or not asked <= set(PERCENTILE_LEVELS):
+        return None
+    return tuple(level for level in PERCENTILE_LEVELS if level in asked)
+
+
+def products_percentile(render_products=None):
+    """True when the ensemble percentile maps are asked for: the products carry the ``percentile`` keyword
+    (``--products all,percentile``) or GPUWM_ENSEMBLE_PERCENTILES is on; False when no ensemble map is drawn
+    (:func:`ensemble_maps_off`).
+
+    Experimental, opt-in: the ensemble percentile maps (batch_products.PERCENTILE_LEVELS: the 10th, 25th, 50th, 75th
+    and 90th percentiles across members of the rain windows, the rain total, 10 m wind and gust). The single run draws
+    nothing for it (rustwx.single_run_products takes it out of the single-run renderer's list).
+    """
+    import os
+    from gpuwm.rustwx import PERCENTILE_KEYWORD, product_spec_terms
+    if isinstance(render_products, (list, tuple)):
+        render_products = ",".join(str(value) for value in render_products)
+    if ensemble_maps_off(render_products):
+        return False
+    if percentile_levels() is not None:
+        return True
+    return any(term.strip().casefold() == PERCENTILE_KEYWORD
+               for term in product_spec_terms(str(render_products or "")))
+
+
 def ensemble_maps_off(render_products=None):
     """True when this process draws none of its own ensemble maps.
 
@@ -378,6 +425,10 @@ class PreparedEnsembleSession:
                 if self.member_roster is not None else inputs if self.input_provider is None else
                 self.input_provider(shared_inputs=inputs, member_id=member, request=self.request))
             member_inputs_by_id[member] = self._configured_member_inputs(prepared)
+        if self.restart_roster is None:
+            from gpuwm.prepared_single_domain_forecast import refuse_start_without_ring_numbers
+            for prepared in member_inputs_by_id.values():
+                refuse_start_without_ring_numbers(prepared)
         # Native selectors belong to each original member configuration. An
         # automatic owner preserves off variants while owning active variants.
         if self.stochastic_provider is None and any(
@@ -487,6 +538,7 @@ class PreparedEnsembleSession:
                 # member every hour.
                 **({"render_products": ()} if ensemble_maps_off(getattr(self, "render_products", None)) else {}),
                 **({"experimental": True} if products_experimental(getattr(self, "render_products", None)) else {}),
+                **({"percentile": True} if products_percentile(getattr(self, "render_products", None)) else {}),
                 columns_end_time=exp.start_time + timedelta(seconds=float(exp.run_seconds)),
                 **({"resume": True} if resumed is not None else {}))
         if self.request.cyclone_products and 'common_grid' in self.request.cyclone_products:

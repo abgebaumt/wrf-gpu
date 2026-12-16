@@ -71,8 +71,8 @@ The binding numerical oracle is the following pinned instrumented build,
 not an arbitrary executable produced from the WRF v4.6.1 tree:
 
 - **Source/build recipe**: the source tree above, copied read-only into the
-  disposable WSL build tree and built by
-  `.superpowers/sdd/codex/wrf-build-spike-report.md`.  The environment is
+  disposable WSL build tree and built there by WRF's own `configure` and
+  `compile`.  The environment is
   WSL `Ubuntu-24.04` (recorded as Ubuntu 24.04.4 LTS), GNU Fortran/GCC
   13.3.0, netCDF-Fortran 4.5.4 (netCDF-C 4.9.2), WRF's serial/STUBMPI
   execution (no MPI processes), no OpenMP (the generated OMP flags are
@@ -196,49 +196,55 @@ bytes are outside the numerical oracle.
   `-ftz=true` to whatever the caller passed, at
   `cupy.cuda.compiler` line 667 (`options += ('-ftz=true',)`), after the
   caller's options, and NVRTC honours the last occurrence.
-  The inventory records 17 distinct caller-supplied option tuples, and 163
-  sites whose options are computed at run time, across the 283 compile sites
+  The inventory records 16 distinct caller-supplied option tuples, and 166
+  sites whose options are computed at run time, across the 287 compile sites
   in the shipped package, each listed here with a site that supplies it:
   - options computed at run time, not a literal tuple --
-    `gpuwm/ad/gfs_v17/analytical/rrtmgp_ad_fast.py:744` (self.cp.RawModule),
-    and 162 other site(s)
-  - no caller options -- `gpuwm/core/attribute_tracking.py:99`
-    (xp.ElementwiseKernel), and 45 other site(s)
-  - `-std=c++17` -- `gpuwm/core/acoustic_fusion.py:405` (cp.RawModule), and
-    17 other site(s)
-  - `--std=c++17` -- `gpuwm/ensemble/batch_perturbation.py:51`
-    (xp.RawModule), and 14 other site(s)
-  - `-std=c++17` `--ftz=false` -- `gpuwm/core/chem_plumerise_cache.py:37`
+    `gpuwm/ad/gfs_v17/analytical/rrtmgp_ad_fast.py::RrtmgpAnalyticalF32Twin.__init__#0`
+    (cp.RawModule), and 165 other site(s)
+  - no caller options --
+    `gpuwm/core/attribute_tracking.py::_float64_layer#0`
+    (xp.ElementwiseKernel), and 50 other site(s)
+  - `-std=c++17` -- `gpuwm/core/acoustic_fusion.py::_module#0`
+    (cp.RawModule), and 20 other site(s)
+  - `--std=c++17` --
+    `gpuwm/ensemble/batch_perturbation.py::initialize_member_winds#0`
+    (xp.RawModule), and 15 other site(s)
+  - `-std=c++17` `--ftz=false` --
+    `gpuwm/core/chem_plumerise_cache.py::_plume_module#0`
     (compiler.compile_using_nvrtc), and 8 other site(s)
-  - `-std=c++17` `--fmad=false` `-DGPUWM_AD_NO_CONTRACTION=1` --
-    `gpuwm/ad/regional/families/acoustic_adv/acoustic_simple_ad.py:617`
-    (cp.RawModule), and 6 other site(s)
-  - `--std=c++11` -- `gpuwm/hydro/module_history.py:72` (cp.RawModule), and
-    4 other site(s)
-  - `-fmad=false` -- `gpuwm/core/dycore.py:309` (cp.ElementwiseKernel), and
-    4 other site(s)
+  - `--std=c++11` --
+    `gpuwm/hydro/module_history.py::ModuleHistory.__init__#0`
+    (cp.RawModule), and 4 other site(s)
+  - `-fmad=false` -- `gpuwm/core/dycore.py::_couple_momentum_faces_kernel#0`
+    (cp.ElementwiseKernel), and 4 other site(s)
   - `-std=c++17` `--fmad=true` --
-    `gpuwm/ad/gfsv17_drag_photochem/photochem.py:39` (cp.RawModule), and 2
-    other site(s)
-  - `--std=c++17` `--fmad=false` `-DGPUWM_AD_NO_CONTRACTION=1` --
-    `gpuwm/ad/regional/families/dycore_core/handlers.py:34` (cp.RawModule),
-    and 1 other site(s)
-  - `-std=c++14` -- `gpuwm/core/microphysics_aerosol.py:1545`
+    `gpuwm/ad/gfsv17_drag_photochem/photochem.py::_fast_f32_mod#0`
+    (cp.RawModule), and 2 other site(s)
+  - `-std=c++14` --
+    `gpuwm/core/microphysics_aerosol.py::_mp28_axpy_kernel#0`
     (cp.RawModule), and 1 other site(s)
-  - `-std=c++17` `--fmad=false` -- `gpuwm/core/kernels/__init__.py:1378`
+  - `-std=c++17` `--fmad=false` --
+    `gpuwm/core/kernels/__init__.py::_load_module_int_defines_without_fmad#0`
     (cp.RawModule), and 1 other site(s)
-  - `--fmad=false` -- `gpuwm/ad/regional/reference.py:132` (cp.RawModule)
+  - `--fmad=false` --
+    `gpuwm/ad/regional/reference.py::LimiterFlips._observe#0` (cp.RawModule)
   - `--std=c++17` `--use_fast_math` --
-    `gpuwm/ocean/waves/backends/voronoi.py:131` (cp.RawModule)
-  - `--std=c++17` a target flag built from the device architecture at run
-    time -- `gpuwm/ocean/waves/model.py:73` (cp.RawModule)
-  - `-std=c++17` `--fmad=false` `--ftz=false` --
-    `gpuwm/core/thompson_fork.py:109` (compiler.compile_using_nvrtc)
-  - `-std=c++17` `--fmad=true` a target flag built from the device
-    architecture at run time -- `gpuwm/core/gfs_surface_f32.py:169`
+    `gpuwm/ocean/waves/backends/voronoi.py::VoronoiBackend.__init__#0`
     (cp.RawModule)
+  - `--std=c++17` a target flag built from the device architecture at run
+    time -- `gpuwm/ocean/waves/model.py::WaveModel.__init__#0`
+    (cp.RawModule)
+  - `-fmad=false` `-std=c++14` --
+    `gpuwm/core/arwen_plus_advection.py::_kernels#0` (cp.RawModule)
+  - `-std=c++17` `--fmad=false` `--ftz=false` --
+    `gpuwm/core/thompson_fork.py::_module#0` (compiler.compile_using_nvrtc)
+  - `-std=c++17` `--fmad=true` a target flag built from the device
+    architecture at run time --
+    `gpuwm/core/gfs_surface_f32.py::_surface_f32_module#0` (cp.RawModule)
   - `-std=c++17` `--maxrregcount=112` --
-    `gpuwm/core/kernels/__init__.py:1350` (cp.RawModule)
+    `gpuwm/core/kernels/__init__.py::_load_keps_register_limited#0`
+    (cp.RawModule)
   `R5` and `R1` are kernels inside ONE compiled object -- same device, same
   flags, one compile -- and they did not measure alike, so on this device
   the outcome follows the instruction the compiler emitted rather than the

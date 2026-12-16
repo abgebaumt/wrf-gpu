@@ -599,8 +599,8 @@ def test_fast_rrtmgp_mcica_bits_match_ordinary_masks(monkeypatch):
 
 def test_fast_thompson_aerosol_stays_near_ordinary_and_uses_column_fallout(monkeypatch):
     from gpuwm.core import microphysics_aerosol as ma, thompson_aerosol_sed as sed, thompson_f32
-
-    _fast(monkeypatch)
+    # the f32 units keep WRF's limiter (gpuwm.core.thompson_closed), so both sides are graded on WRF's
+    _fast(monkeypatch, GPUWM_THOMPSON_CLOSED="0")
     s_ord, cfg_ord = _mp28_state_and_cfg()
     d_ord = ma._apply_thompson_aerosol(s_ord, cfg_ord, 18.0, refl_10cm_due=False)
     cp.cuda.get_current_stream().synchronize()
@@ -609,7 +609,7 @@ def test_fast_thompson_aerosol_stays_near_ordinary_and_uses_column_fallout(monke
     # Force LEVEL_PARALLEL_FALLOUT=True while verifying GPUWM_THOMPSON_F32=1
     # still selects the column fallout route independently of the default toggle.
     monkeypatch.setattr(sed, "LEVEL_PARALLEL_FALLOUT", True)
-    _fast(monkeypatch, GPUWM_THOMPSON_F32="1", GPUWM_PHYSICS_CUDA_GRAPH="0")
+    _fast(monkeypatch, GPUWM_THOMPSON_F32="1", GPUWM_PHYSICS_CUDA_GRAPH="0", GPUWM_THOMPSON_CLOSED="0")
     thompson_f32.release_tables()
     seen_sed_kernels = []
     orig_ak = sed.aerosol_kernel

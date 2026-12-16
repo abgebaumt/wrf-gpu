@@ -14,10 +14,15 @@ import pytest
 from gpuwm.experiment import load_experiment
 from gpuwm.smoke_execution import HRRR_SMOKE_SETTINGS
 from gpuwm.smoke_receipts import DEFAULT_OFF_LINE, receipt
+from conftest import requires_cupy
 
 RECIPE = Path(__file__).resolve().parents[1] / "gpuwm/data/recipes/hrrr_v4_gsd41.toml"
 
 
+# `gpuwm go` refuses an install without cupy before it plans ("this command needs cupy"),
+# so this door case needs cupy importable; it opens no card. Red in the emulated Windows CPU
+# job, which installs no cupy (15 Dec 2026).
+@requires_cupy
 @pytest.mark.parametrize("flags,chem_sets", [([], ""), (["--smoke"], "smoke")])
 def test_go_plan_resolves_smoke_only_with_the_flag(tmp_path, monkeypatch, flags, chem_sets):
     from gpuwm import go_cli

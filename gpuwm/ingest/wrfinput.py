@@ -1663,10 +1663,10 @@ def _first(raw: Mapping[str, np.ndarray], names: Sequence[str], *,
     return None
 
 
-def _close_morrison_input(state, cfg, hn):
+def _close_input_numbers(state, cfg, hn, pairs, xland=None):
     """Use the preparation closure on device, bounding the active-cell work arrays."""
-    pairs = hn.MORRISON_HANDOVER_NUMBERS
     nz, ny, nx = state.qv.shape
+    aerosol = getattr(state, "nwfa", None) if ("qc", "nc") in pairs else None
     depth = max(1, (1 << 20) // (ny * nx))
     theta = None
 
@@ -1680,12 +1680,20 @@ def _close_morrison_input(state, cfg, hn):
         return hn.density_from_state(state.p[levels][idx], temperature(idx),
                                      state.qv[levels][idx])
 
+    from gpuwm.boundary_fields import graupel_volume_field
+    moments = [n for _, n in pairs]
+    volume = graupel_volume_field(cfg.mp_physics)
+    if volume is not None and "ng" in moments:
+        moments.append(volume)
     for start in range(0, nz, depth):
         levels = slice(start, start + depth)
-        hn.close_numbers(10, {m: getattr(state, m)[levels] for m, _ in pairs},
-                         {n: getattr(state, n)[levels] for _, n in pairs},
+        hn.close_numbers(int(cfg.mp_physics),
+                         {m: getattr(state, m)[levels] for m, _ in pairs},
+                         {n: getattr(state, n)[levels] for n in moments},
                          rho=density, temperature=temperature,
-                         rimed=int(getattr(cfg, "morr_rimed_ice", 1)))
+                         rimed=int(getattr(cfg, "morr_rimed_ice", 1)),
+                         nwfa=None if aerosol is None else aerosol[levels],
+                         xland=xland)
 
 
 def _restore_active_moisture(state, raw: Mapping[str, np.ndarray], cfg,
@@ -1748,13 +1756,20 @@ def _restore_active_moisture(state, raw: Mapping[str, np.ndarray], cfg,
         # restoration has its separate transport and does not enter here.
         state.nn[...] = array_module.float32(cfg.wdm6_ccn_conc)
 
-    if not warm and cfg is not None and int(cfg.mp_physics) == 10:
+    from gpuwm.boundary_fields import HANDOVER_SEEDED_NUMBERS
+    if not warm and cfg is not None and int(cfg.mp_physics) in (
+            10, *HANDOVER_SEEDED_NUMBERS):
         # A supplied analysis can add condensate after preparation without
         # adding its particle number. Close the restored state before both
         # the RK copies and the first history. Leave the input words intact.
         from gpuwm.ingest import handover_numbers as hn
-        if hn.closure_active(cfg):
-            _close_morrison_input(state, cfg, hn)
+        pairs = hn.handover_number_pairs(int(cfg.mp_physics), cfg)
+        if pairs:
+            xland = raw.get("XLAND")
+            _close_input_numbers(
+                state, cfg, hn, pairs,
+                xland=None if xland is None or int(cfg.mp_physics) == 10
+                else np.asarray(xland, dtype=np.float32).reshape(1, *state.qv.shape[1:]))
 
     # DomainState owns RK-beginning copies only for prognostic fields.  Sync
     # every active one that exists, including all ten NSSL-only fields.
@@ -2885,7 +2900,9 @@ def _morrison_boundary_numbers(restored, tables, side, width, seconds,
     The producer can carry snow and graupel as single moments. Use the
     same handover as the initial state, with this knot's dry density.
     The WRF variables are still coupled here. Only the returned numbers
-    use the destination's mass order.
+    use the destination's mass order. ``missing`` maps each absent moment to
+    its mass; a scheme that also holds graupel's volume has both as moments
+    of ``qg``.
     """
     from gpuwm.ingest import handover_numbers
 
@@ -2910,12 +2927,18 @@ def _morrison_boundary_numbers(restored, tables, side, width, seconds,
     if int(restored.global_attributes["USE_THETA_M"]):
         theta = theta / factor
     pressure = 1.e5 * (rho * 287. * theta * factor / 1.e5) ** 1.4
-    masses = {key: endpoint(key) / mass for key in missing}
-    numbers = {key: np.zeros_like(mass) for key in missing.values()}
+    masses = {key: endpoint(key) / mass for key in set(missing.values())}
+    numbers = {key: np.zeros_like(mass) for key in missing}
+    # Droplets read the scheme's aerosol: the boundary's own, or the start's.
+    aerosol = None
+    if "nwfa" in tables:
+        aerosol = endpoint("nwfa") / mass
+    elif "QNWFA" in active_moisture_map(cfg) and "QNWFA" in restored.raw:
+        aerosol = _boundary_strip(restored.raw["QNWFA"], side, width)
     handover_numbers.close_numbers(
-        10, masses, numbers, rho=rho,
+        int(cfg.mp_physics), masses, numbers, rho=rho,
         temperature=handover_numbers.temperature_from_theta(theta, pressure),
-        rimed=cfg.morr_rimed_ice)
+        rimed=cfg.morr_rimed_ice, nwfa=aerosol)
     target = _boundary_strip(target_weights["qv"], side, width)
     return {key: (value * target).astype(np.float64) for key, value in numbers.items()}
 
@@ -2934,6 +2957,127 @@ def _linear_export_fields(statement, by_state):
     supplied = set(names.split())
     return [name for name, wrf in by_state.items()
             if name in _HYDROMETEOR_RING_FIELDS and wrf in supplied]
+
+
+def _advected_wrf_side(interval, raw, side, width, spacing, count):
+    """Intermediate knots for one side on the GPU, with along-edge axis last.
+
+    Trace back to the earlier record and forward to the later one with the
+    mean tangential wind in grid cells per interval. Both samples come from
+    the same strip. No estimate of motion across the edge is possible here.
+    """
+    import cupy as cp
+
+    vertical = side in ("west", "east")
+    tangent = "v" if vertical else "u"
+    seconds = interval.end_seconds - interval.start_seconds
+
+    def orient(x):
+        return x.swapaxes(-1, -2) if vertical else x
+
+    def strip(name):
+        return cp.asarray(orient(_boundary_strip(raw[name], side, width)),
+                          dtype=cp.float64)
+
+    def ends(name):
+        table = getattr(interval.fields[name], side)
+        a = cp.asarray(orient(table.value))
+        return cp.stack((a, a + seconds*cp.asarray(orient(table.tendency))))
+
+    def faces(mass):
+        return cp.concatenate((mass[..., :1],
+                               .5*(mass[..., :-1]+mass[..., 1:]),
+                               mass[..., -1:]), axis=-1)
+
+    # Inward index zero is the physical face on either side. The innermost
+    # normal wind face is between the last two available mass rows.
+    total = ends("mu") + strip("MUB")
+    normal = cp.concatenate((total[..., :1, :],
+                             .5*(total[..., :-1, :]+total[..., 1:, :])), axis=-2)
+    c1, c2 = (cp.asarray(raw[k], dtype=cp.float64)[:, None, None]
+              for k in ("C1H", "C2H"))
+    mass = c1*total + c2
+    along = c1*faces(total) + c2
+    across = c1*normal + c2
+    wind = ends(tangent)
+    # Undo the 1/map factor in the coupled table, then convert the
+    # physical velocity to grid displacement with the same map factor.
+    mapping = strip("MAPFAC_" + tangent.upper())
+    displacement = (wind/along).mean(axis=0)*mapping**2*(seconds/spacing)
+    centres = .5*(displacement[..., :-1] + displacement[..., 1:])
+    normals = cp.concatenate((centres[..., :1, :],
+                              .5*(centres[..., :-1, :]+centres[..., 1:, :])), axis=-2)
+    f = cp.arange(1, count, dtype=cp.float64)[:, None, None, None]/count
+    result = {}
+    for name in ("qv", "theta", "u", "v"):
+        if name == tangent:
+            scale, offset = along/mapping, displacement
+        elif name in ("u", "v"):
+            scale, offset = across/strip("MAPFAC_" + name.upper()), normals
+        else:
+            scale, offset = mass, centres
+        coupled = wind if name == tangent else ends(name)
+        a, b = coupled/scale
+        size = a.shape[-1]
+        i = cp.arange(size)
+        # Keep the two representations of every corner identical. Taper the
+        # translation over one displacement where a trajectory leaves a side.
+        distance = cp.minimum(i, size-1-i) - (width-1)
+        blend = cp.clip(distance/cp.maximum(cp.abs(offset), 1.), 0., 1.)
+
+        def sample(values, position):
+            p = cp.clip(position, 0., size-1.)
+            j = cp.minimum(cp.floor(p).astype(cp.int32), size-2)
+            left = cp.take_along_axis(values[None], j, axis=-1)
+            right = cp.take_along_axis(values[None], j+1, axis=-1)
+            return left + (p-j)*(right-left)
+
+        moved = ((1-f)*sample(a, i-f*offset) + f*sample(b, i+(1-f)*offset))
+        recoupled = moved*((1-f)*scale[0]+f*scale[1])
+        linear = (1-f)*coupled[0]+f*coupled[1]
+        knots = linear + blend*(recoupled-linear)
+        result[name] = cp.asnumpy(orient(knots))
+    return result
+
+
+def advect_wrf_boundaries(boundaries, raw, *, dx, dy, seconds):
+    """Subdivide linear WRF records once, outside the forecast step loop."""
+    from dataclasses import replace
+    from gpuwm.ingest.lateral_bc import BoundaryInterval, FieldBoundary, SideBoundary
+
+    sides = ("west", "east", "south", "north")
+    intervals = []
+    for iv in boundaries.intervals:
+        duration = iv.end_seconds - iv.start_seconds
+        if seconds <= 0 or duration <= seconds or duration % seconds:
+            raise ValueError("--edge-advect-minutes must subdivide each WRF interval")
+        if any(getattr(field, side).time_law is not None
+               for field in iv.fields.values() for side in sides):
+            raise ValueError("--edge-advect-minutes cannot replace nonlinear "
+                             "moist-to-dry theta conversion with linear segments")
+        count = int(duration // seconds)
+        pieces = [{name: {} for name in iv.fields} for _ in range(count)]
+        for side in sides:
+            knots = _advected_wrf_side(
+                iv, raw, side, boundaries.spec_bdy_width,
+                dy if side in ("west", "east") else dx, count)
+            for name, field in iv.fields.items():
+                source = getattr(field, side)
+                start = source.value
+                for j, fields in enumerate(pieces):
+                    if name in knots:
+                        end = (knots[name][j] if j+1 < count else
+                               source.value + duration*source.tendency)
+                        fields[name][side] = SideBoundary(start, (end-start)/seconds)
+                        start = end
+                    else:
+                        fields[name][side] = SideBoundary(
+                            start + j*seconds*source.tendency, source.tendency)
+        for j, fields in enumerate(pieces):
+            intervals.append(BoundaryInterval(
+                iv.start_seconds + j*seconds, iv.start_seconds + (j+1)*seconds,
+                {name: FieldBoundary(**tables) for name, tables in fields.items()}))
+    return replace(boundaries, intervals=tuple(intervals))
 
 
 def read_wrfbdy(path: str | Path, *, run_seconds: float,
@@ -2993,7 +3137,8 @@ def read_wrfbdy(path: str | Path, *, run_seconds: float,
         raise ValueError(
             "forcing_interval_seconds must be a positive whole number")
     forcing_interval = int(forcing_interval_seconds)
-    from gpuwm.boundary_fields import external_scalar_fields
+    from gpuwm.boundary_fields import (
+        HANDOVER_SEEDED_NUMBERS, external_scalar_fields, handover_graupel_moments)
     layouts = dict(_WRFBDY_FIELDS)
     if cfg is not None:
         by_state = {state: wrf for wrf, state in active_moisture_map(cfg).items()}
@@ -3012,9 +3157,11 @@ def read_wrfbdy(path: str | Path, *, run_seconds: float,
             for name in _linear_export_fields(statement, by_state):
                 layouts[name] = (by_state[name], "bottom_top", "south_north", "west_east")
                 field_names[name] = by_state[name]
-            if int(cfg.mp_physics) == 10 and not WRF_EXACT:
+            if int(cfg.mp_physics) in (10, *HANDOVER_SEEDED_NUMBERS) and not WRF_EXACT:
                 from gpuwm.ingest.handover_numbers import handover_number_pairs
-                missing = {q: n for q, n in handover_number_pairs(10, cfg)
+                missing = {n: q for q, n in (
+                               *handover_number_pairs(int(cfg.mp_physics), cfg),
+                               *(("qg", n) for n in handover_graupel_moments(cfg)))
                            if q in field_names and n not in field_names}
         if (cfg is not None and cfg.bl_pbl_physics == 5 and cfg.bl_mynn_tkeadvect
                 and any(name.upper().startswith("QKE_ADV_B") for name in dataset.variables)):
@@ -3234,7 +3381,7 @@ def read_wrfbdy(path: str | Path, *, run_seconds: float,
             if missing:
                 # Keep the file identity check and the supplied moments
                 # intact. Derive numbers before any optional spatial hold.
-                side_tables.update({key: {} for key in missing.values()})
+                side_tables.update({key: {} for key in missing})
                 for side in raw_tables["mu"]:
                     first = _morrison_boundary_numbers(
                         restored, raw_tables, side, width, 0., wrf_start, gpuwm_start, missing, cfg)
@@ -3245,7 +3392,7 @@ def read_wrfbdy(path: str | Path, *, run_seconds: float,
             fields = {name: FieldBoundary(**sides) for name, sides in side_tables.items()}
             intervals.append(BoundaryInterval(start, end, fields))
     if derived_numbers is not None:
-        derived_numbers.update(missing.values())
+        derived_numbers.update(missing)
     return LateralBoundaries(tuple(intervals), width, 1, width - 1)
 
 

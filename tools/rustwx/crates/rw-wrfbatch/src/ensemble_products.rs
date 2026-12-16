@@ -7,11 +7,15 @@
 use std::{path::{Path, PathBuf}, time::Instant, io::{BufWriter, Write}};
 use netcrust::File;
 use rayon::prelude::*;
+use rustwx_core::GridProjection;
 use rustwx_render::{ContourLayer, LegendControls, LegendMode, LevelDensity, RenderDensity, advisory};
 use crate::{panel::{PanelRequest, layout_path, render_panel_with_rgba, safe_component}, scales};
 
-pub const ABI: &str = "gpuwm-rw-wrfbatch-resident-ensemble-v2\tCDF5\tmean\tspread\tmin\tmax\tprobability\tpaintball\tpostage\tfraction\ttyped-diagnostic\ts2s-window\tglobal-ensemble-projection\tnmep\tlpmm\tRENDERED\tFAILED";
+pub const ABI: &str = "gpuwm-rw-wrfbatch-resident-ensemble-v2\tCDF5\tmean\tspread\tmin\tmax\tprobability\tpaintball\tpostage\tfraction\ttyped-diagnostic\ts2s-window\tglobal-ensemble-projection\tnmep\tlpmm\tpercentile\tRENDERED\tFAILED";
 const CONTRACT: &str = "gpuwm-resident-ensemble-products.v1";
+/// The byte marker a site worker finds inside a built rw_wrfbatch to know it draws and reduces ensemble percentiles
+/// (the `percentile` token of [`ABI`] says the same to a caller that runs it). Kept by its use in `try_cli`.
+pub const PERCENTILE_MARKER: &str = "gpuwm.ensemble-percentile.v1";
 
 fn attr(file: &File, name: &str) -> Result<String, String> {
     file.attribute(name).and_then(|v| v.as_string().map(str::to_string))
@@ -140,6 +144,9 @@ fn threshold_display(field: &str, threshold: f64, units: &str) -> (String, Strin
     if field == "temperature2_below_freezing" {
         return (format!("{:.2}", if (threshold - 273.15).abs() < 0.0001 { 0.0 } else { threshold - 273.15 }), "C".into());
     }
+    if field == "temperature2_cold" {
+        return (format!("{:.1}", threshold - 273.15), "C".into());
+    }
     (format!("{}", threshold as f32), units.into())
 }
 
@@ -159,23 +166,15 @@ fn is_observed(source: &str) -> bool {
     source.trim_start().to_ascii_lowercase().starts_with("observed")
 }
 
-/// The top of a rain window's own scale, in inches: 1 h to 3, 3 h to 6, 6 h to 8.
-fn rain_window_top(field: &str) -> Option<f64> {
-    match field { "qpf_1h" => Some(3.0), "qpf_3h" => Some(6.0), "qpf_6h" => Some(8.0), _ => None }
+/// The hours of a rain window field. Its scale is the window's one scale on every map of that window, single run and
+/// ensemble alike (rustwx_products::plot_design::qpf_window_scale: 1 h to 3 in, 3 h to 6, 6 h to 8).
+fn rain_window_hours(field: &str) -> Option<u32> {
+    match field { "qpf_1h" => Some(1), "qpf_3h" => Some(3), "qpf_6h" => Some(6), _ => None }
 }
 
-/// The same classes cut at `top`: the levels up to and including the first at or above `top`, one colour per band.
-fn cut_scale(scale: rustwx_render::ColorScale, top: f64) -> rustwx_render::ColorScale {
-    match scale {
-        rustwx_render::ColorScale::Discrete(mut d) => {
-            if let Some(i) = d.levels.iter().position(|&l| l >= top) {
-                d.levels.truncate(i + 1);
-                d.colors.truncate(i.max(1));
-            }
-            rustwx_render::ColorScale::Discrete(d)
-        }
-        other => other,
-    }
+/// Rain amounts drawn as the single run draws them: the classes and their class-break bar (rain windows, rain totals).
+fn is_rain_amount(field: &str) -> bool {
+    is_rain_total(field) || rain_window_hours(field).is_some()
 }
 
 /// The paintball's member key: each member's label in its own colour, stacked down the map's east edge, on top of the
@@ -198,7 +197,7 @@ fn spread_top(field: &str, units: &str) -> f64 {
 
 /// Fields whose spread is drawn as an amount on the field's own classes.
 fn spread_as_amount(field: &str) -> bool {
-    is_rain_total(field) || rain_window_top(field).is_some() || field == "ltg3"
+    is_rain_amount(field) || field == "ltg3"
 }
 
 /// A depth field with no production palette: a ramp to its own top (m), not the generic 0-100.
@@ -277,24 +276,19 @@ fn point_probability_plane_words(field: &str, words: &str, relation: &str, thres
     (title, fractions.iter().map(|v| v * 100.0).collect(), "%".into(), scales::probability_percent_scale(), 10.0)
 }
 
-fn paintball_key(latitude: &[f32], longitude: &[f32], ny: usize, nx: usize, labels: &[String],
-                 base: Option<&crate::annotate::MapOverlays>) -> crate::annotate::MapOverlays {
-    let mut overlays = base.cloned().unwrap_or_default();
-    if ny < 4 || nx < 4 || labels.is_empty() { return overlays; }
-    let col = nx - 1 - (nx / 60).max(1);
-    let top = ny - 1 - (ny / 30).max(1);
-    let step = ((ny as f64 * 0.85) / labels.len() as f64).min(ny as f64 / 22.0).max(1.0);
-    for (k, label) in labels.iter().enumerate() {
-        let row = top as f64 - k as f64 * step;
-        if row < 0.0 { break; }
-        let cell = row as usize * nx + col;
-        overlays.labels.push(crate::annotate::LabelSpec {
-            lat: latitude[cell] as f64, lon: longitude[cell] as f64, text: label.clone(), size: Some(0.85),
-            color: Some(key_text_color(rustwx_ensemble::member_color(k as u32 + 1))), halo: Some("#ffffff".into()),
-            bold: true, placement: Some("left".into()), dot: Some(false),
-        });
-    }
-    overlays
+/// The member key of a paintball or spaghetti map: each member's label, in the order of its lines, in its key text
+/// colour. The renderer draws it in the colour bar's slot beside the map (rustwx_render::line_key), so it never covers
+/// the map and the map keeps the control map's box and georef.
+///
+/// THE BREAKAGE THIS CLOSES (a 10-member HRRR ensemble, 14 Dec 2026): the key was drawn as map
+/// labels at grid points near the domain's north-east corner. Once the maps showed the whole domain on the control
+/// map's canvas (d01 968 x 796, map box 854 x 704 at (16, 76); d02 978 x 786, 864 x 694), "Member 1" to "Member 10"
+/// sat inside the frame at its top right, over the members' outlines, beside an empty legend column.
+fn paintball_key(labels: &[String]) -> Vec<rustwx_render::LineKeyEntry> {
+    labels.iter().enumerate().map(|(k, label)| rustwx_render::LineKeyEntry {
+        label: label.clone(),
+        color: crate::annotate::parse_color(&key_text_color(rustwx_ensemble::member_color(k as u32 + 1))),
+    }).collect()
 }
 
 fn field_title(field: &str) -> &str {
@@ -335,14 +329,18 @@ fn field_title(field: &str) -> &str {
         "wind10_max" => "10 m wind, hourly maximum",
         "qpf_24h" => "24 h precipitation", "qpf_48h" => "48 h precipitation",
         // A code is never a word on a map: the probability and mean titles read "ltg3" before (11 Dec 2026).
-        "ltg3" => "lightning threat",
+        "ltg3" => "lightning threat", "flash_rate" => "model flash rate",
+        "cu_top_t" => "convective cloud-top temperature",
+        "thick_layer" => "cloud layer depth across 0 to -20 C",
+        "wind49m" => "49 m wind speed", "wind61m" => "61 m wind speed", "wind139m" => "139 m wind speed",
+        "shear_10_15km" => "10-15 km wind shear", "temperature2_cold" => "2 m temperature",
         other => other,
     }
 }
 
 /// The title of a paintball or spaghetti map. A type flag (0/1) has no threshold a reader needs: "Paintball: snow at
-/// the valid time (2 members, each where it shows)". THE BREAKAGE THIS PREVENTS: a type flag's title read
-/// "paintball snow at the valid time >= 0.5 1".
+/// the valid time (each member where it shows)"; the subtitle gives the member count. THE BREAKAGE THIS PREVENTS: a
+/// type flag's title read "paintball snow at the valid time >= 0.5 1".
 pub fn contour_title(contour_product: &str, field: &str, relation: &str, threshold: &dyn std::fmt::Display,
                      units: &dyn std::fmt::Display, members: usize) -> String {
     contour_title_words(contour_product, field, field_title(field), relation, threshold, units, members)
@@ -350,10 +348,10 @@ pub fn contour_title(contour_product: &str, field: &str, relation: &str, thresho
 
 /// [`contour_title`] with the field's words given (a total names its period: [`field_words`]).
 fn contour_title_words(contour_product: &str, field: &str, words: &str, relation: &str, threshold: &dyn std::fmt::Display,
-                       units: &dyn std::fmt::Display, members: usize) -> String {
+                       units: &dyn std::fmt::Display, _members: usize) -> String {
     let form = if contour_product == "spaghetti" { "Spaghetti" } else { "Paintball" };
     if is_ptype(field) {
-        format!("{form}: {words} ({members} members, each where it shows)")
+        format!("{form}: {words} (each member where it shows)")
     } else {
         // A title starts with a capital and names its form like the type flags' (an ensemble map review,
         // 11 Dec 2026: "paintball composite reflectivity >= 40 dBZ" read as a fragment).
@@ -410,9 +408,18 @@ fn field_style(field: &str, units: &str) -> Option<rustwx_products::viewer::Stor
     };
     // The 24 h and 48 h totals take the total-precipitation scale, as rain_total does.
     let name = if matches!(field, "qpf_24h" | "qpf_48h") { "rain_total" } else if field.starts_with("qpf_") { "apcp_1h" } else if is_snow_depth(field) { "snow_10to1_window" } else { field };
-    rustwx_products::viewer::operational_style_for_store_variable(
+    let style = rustwx_products::viewer::operational_style_for_store_variable(
         name, &serde_json::to_value(selector).ok()?, units,
-        rustwx_core::ModelId::WrfGdex)
+        rustwx_core::ModelId::WrfGdex)?;
+    // A rain window: its window's one scale, the same as its single-run map's (the 1 h style is the single run's 1 h
+    // window; a 3 h or 6 h window takes its own top on the same classes).
+    Some(match rain_window_hours(field) {
+        Some(hours) => rustwx_products::viewer::StoreVariableStyle {
+            scale: rustwx_render::ColorScale::Discrete(rustwx_products::plot_design::qpf_window_scale(hours)),
+            ..style
+        },
+        None => style,
+    })
 }
 
 /// The McCaul lightning threat (flashes km-2 5min-1): the single run's lightning_threat_3 recipe colours
@@ -538,7 +545,7 @@ fn valid_text_short(valid: &str) -> String {
 /// ("Tue 8 Dec 01:15Z"), from the aggregate's "2026-12-08_01:00:00"; any other text is returned as it is.
 /// Breakage this prevents (36-member wofs ladder, GFS 2026-12-08 00Z): every ensemble map and postage stamp printed
 /// the file's own "2026-12-08_01:00:00".
-fn valid_text(valid: &str) -> String {
+pub fn valid_text(valid: &str) -> String {
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];   // from 1970-01-01, a Thursday
     let Some(stamp) = Stamp::read(valid) else { return valid.to_string() };
@@ -622,6 +629,31 @@ fn field_words(field: &str, valid: &str, since: Option<&str>) -> (String, String
     (format!("{short} (since {}/{} {}Z)", since.month, since.day, since.clock()), short)
 }
 
+/// The engine's default canvas of a full-size ensemble map (the callers' 1200 x 900).
+pub const DEFAULT_CANVAS: (u32, u32) = (1200, 900);
+/// The single run's whole-globe canvas (the hex products door's whole-globe views).
+pub const WHOLE_GLOBE_CANVAS: (u32, u32) = (1800, 1000);
+
+/// The canvas of a full-size ensemble map: the caller's, except that a whole-globe grid asked for at the default
+/// [`DEFAULT_CANVAS`] is drawn on the single run's [`WHOLE_GLOBE_CANVAS`]. THE BREAKAGE THIS PREVENTS (WOOF, 14 Dec 2026):
+/// a hex globe ensemble's maps drew the 2:1 globe inside a 4:3 canvas, about half of it empty, beside the same globe's
+/// member maps at 1800 x 1000. A regional grid, and any size a caller names, is drawn as asked; a map with no size
+/// named ([`crate::panel::PLANNED`]) is the same globe canvas on a whole globe and planned from any other grid.
+pub fn ensemble_canvas(width: u32, height: u32, latitude: &[f32], longitude: &[f32]) -> (u32, u32) {
+    let unnamed = [DEFAULT_CANVAS, (crate::panel::PLANNED, crate::panel::PLANNED)].contains(&(width, height));
+    if unnamed && is_whole_globe(latitude, longitude) { WHOLE_GLOBE_CANVAS } else { (width, height) }
+}
+
+/// Whether a grid spans the whole globe: at least 355 degrees of longitude and 170 of latitude among its finite points.
+pub fn is_whole_globe(latitude: &[f32], longitude: &[f32]) -> bool {
+    let span = |values: &[f32]| {
+        let (low, high) = values.iter().filter(|v| v.is_finite())
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(low, high), &v| (low.min(v), high.max(v)));
+        high - low
+    };
+    span(longitude) >= 355.0 && span(latitude) >= 170.0
+}
+
 fn roster_words(members: usize) -> String {
     if members == 1 { "1 member".to_string() } else { format!("{members} members") }
 }
@@ -642,10 +674,9 @@ fn stamp_valid_lines(valid: &str) -> [String; 2] {
 
 /// The one colour scale every postage stamp of `field` takes at a frame, fitted to all its members' values (in the
 /// style's display units) by the single run's own fitting code (rustwx_products::plot_design): 2 m temperature and
-/// 2 m dew point by the fitted-scale table's 2 m small-grid rule (fit_scale_to_field_on), the 10 m wind by the
-/// surface-wind fit (fit_surface_wind_scale). None: the field's fixed ladder, as its single-run map keeps (humidity,
-/// reflectivity, helicity, the amounts with their zero at the bottom). One scale for every member, so the members
-/// compare stamp by stamp and page by page.
+/// 2 m dew point by the fitted-scale table's 2 m small-grid rule (fit_scale_to_field_on). None: the field's fixed
+/// ladder, as its single-run map keeps (the 10 m wind, humidity, reflectivity, helicity, the amounts with their zero at
+/// the bottom). One scale for every member, so the members compare stamp by stamp and page by page.
 /// Breakage this prevents (36-member wofs ladder, GFS 2026-12-08 00Z, 3 km, 300 x 300 km): every 2 m temperature
 /// stamp was drawn on the fixed -60 to 120 F ladder, so members between about 35 and 60 F were one flat colour each.
 fn stamp_scale(field: &str, fixed: &rustwx_render::ColorScale, values: &[f32]) -> Option<rustwx_render::ColorScale> {
@@ -665,7 +696,9 @@ fn stamp_scale(field: &str, fixed: &rustwx_render::ColorScale, values: &[f32]) -
             let row = design::fitted_scale_row(S::height_agl(F::Temperature, 2))?;
             Some(ColorScale::Discrete(design::fit_scale_to_field_on(discrete.clone(), values, row, row.small_grid_km)))
         }
-        "wind10" => Some(ColorScale::Discrete(design::fit_surface_wind_scale(discrete.clone(), values))),
+        // The 10 m wind keeps its fixed ladder, as the single run's 10 m wind map does on every frame and run. THE
+        // BREAKAGE THIS PREVENTS (WOOF, 14 Dec 2026): the stamps' ladder was stretched past the strongest member's
+        // wind and its colours resampled, so one wind read in different colours stamp page to stamp page.
         _ => None,
     }
 }
@@ -701,35 +734,69 @@ fn stamp_member_lines(valid: &str, family: Option<&str>) -> Vec<String> {
     }
 }
 
+/// The size of a postage stamp's own cell on its page.
+const STAMP: (u32, u32) = (480, 360);
+
+/// The rows the stamp drawn at `path` stands over its cell, 0 when it keeps it: the renderer lays a header its rows
+/// would cut out whole on a taller canvas, so a line too long for the stamp's row shows as a taller stamp, not as a
+/// cut.
+fn stamp_rows_over_cell(path: &Path) -> u32 {
+    image::image_dimensions(path).map_or(0, |(_, height)| height.saturating_sub(STAMP.1))
+}
+
+/// `stamp`'s choice over any list of lines, longest first: a line the stamp's row cut, or one the renderer laid out
+/// on a taller stamp than its cell (stamp_rows_over_cell), is drawn again with the next line. When the shortest line
+/// outgrows the cell as far (the title, not the line, is laid out on more rows), the line is kept: the longest line
+/// that leaves the stamp no taller, and the next stamp starts there.
+///
+/// THE BREAKAGE THIS PREVENTS (3.0.16 fold, 15 Dec 2026): since a map header that would be cut is laid out whole,
+/// the renderer stopped saying the line was cut, so every stamp kept its longest line on a canvas 64 rows taller
+/// than its 480 x 360 cell, and the page drew the next row of stamps over the bottom of each. A title too long for
+/// the stamp's row ("Member 1 24 h total precipitation" on a narrow frame) is laid out whole whatever the line, so
+/// the stamp takes no shorter line for it: the member's family stays on the line, for this field and the next.
 fn stamp_lines<F>(cut: &mut usize, lines: &[String], draw: F) -> Result<PathBuf, String>
 where F: Fn((String, String)) -> Result<PathBuf, String> {
-    loop {
-        let line = &lines[(*cut).min(lines.len() - 1)];
+    let last = lines.len() - 1;
+    // One drawing with line `index`: the stamp, what was said, whether the stamp's row cut the line, and the rows
+    // the stamp stands over its cell.
+    let attempt = |index: usize| {
+        let line = &lines[index];
         let cut_key = advisory::subtitle_truncated_key("left", line);
         let (drawn, said) = advisory::hold(|| draw((line.clone(), String::new())));
         let was_cut = said.iter().any(|advice| advice.once_key.as_deref() == Some(cut_key.as_str()));
-        if was_cut && drawn.is_ok() && *cut + 1 < lines.len() {
-            *cut += 1;
-            continue;
+        let over = drawn.as_deref().map_or(0, stamp_rows_over_cell);
+        (drawn, said, was_cut, over)
+    };
+    let mut shortest_over = None;
+    let (drawn, said) = loop {
+        let index = (*cut).min(last);
+        let (drawn, said, was_cut, over) = attempt(index);
+        if drawn.is_err() || index == last || (!was_cut && over == 0) {
+            break (drawn, said);
         }
-        for advice in said {
-            match advice.once_key {
-                Some(key) => advisory::advise_once(key, advice.line),
-                None => advisory::advise(advice.line),
-            }
+        if !was_cut && *shortest_over.get_or_insert_with(|| attempt(last).3) >= over {
+            let (drawn, said, _, _) = attempt(index);
+            break (drawn, said);
         }
-        return drawn;
+        *cut += 1;
+    };
+    for advice in said {
+        match advice.once_key {
+            Some(key) => advisory::advise_once(key, advice.line),
+            None => advisory::advise(advice.line),
+        }
     }
+    drawn
 }
 
 #[allow(clippy::too_many_arguments)]
 fn plane(out: &Path, domain: &str, valid: &str, subtitles: (String, String),
-         latitude: &[f32], longitude: &[f32], ny: usize, nx: usize,
+         latitude: &[f32], longitude: &[f32], ny: usize, nx: usize, projection: Option<&GridProjection>,
          slug: String, title: String, values: Vec<f32>, units: String,
          scale: rustwx_render::ColorScale, legend: LegendControls, contours: Vec<ContourLayer>,
          colorbar: bool, width: u32, height: u32) -> Result<PathBuf, String> {
-    plane_geo(out, domain, valid, subtitles, latitude, longitude, ny, nx, slug, title, values, units, scale,
-              legend, contours, colorbar, width, height).map(|(path, _)| path)
+    plane_geo(out, domain, valid, subtitles, latitude, longitude, ny, nx, projection, slug, title, values, units,
+              scale, legend, contours, colorbar, width, height).map(|(path, _)| path)
 }
 
 /// One drawn map's lines on stdout: `RENDERED\t<path>`, then `GEOREF\t<path>\t<json>` with its map transform
@@ -745,18 +812,18 @@ fn said(target: &Path, geo: Option<&rustwx_render::PanelGeoReference>) {
 
 #[allow(clippy::too_many_arguments)]
 fn plane_geo(out: &Path, domain: &str, valid: &str, subtitles: (String, String),
-         latitude: &[f32], longitude: &[f32], ny: usize, nx: usize,
+         latitude: &[f32], longitude: &[f32], ny: usize, nx: usize, projection: Option<&GridProjection>,
          slug: String, title: String, values: Vec<f32>, units: String,
          scale: rustwx_render::ColorScale, legend: LegendControls, contours: Vec<ContourLayer>,
          colorbar: bool, width: u32, height: u32)
          -> Result<(PathBuf, Option<rustwx_render::PanelGeoReference>), String> {
-    plane_geo_with(out, domain, valid, subtitles, latitude, longitude, ny, nx, slug, title, values, units, scale, legend,
-                   contours, colorbar, width, height, MAP_OVERLAYS.get())
+    plane_geo_with(out, domain, valid, subtitles, latitude, longitude, ny, nx, projection, slug, title, values, units,
+                   scale, legend, contours, colorbar, width, height, MAP_OVERLAYS.get())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn plane_geo_with(out: &Path, domain: &str, valid: &str, subtitles: (String, String),
-         latitude: &[f32], longitude: &[f32], ny: usize, nx: usize,
+         latitude: &[f32], longitude: &[f32], ny: usize, nx: usize, projection: Option<&GridProjection>,
          slug: String, title: String, values: Vec<f32>, units: String,
          scale: rustwx_render::ColorScale, legend: LegendControls, contours: Vec<ContourLayer>,
          colorbar: bool, width: u32, height: u32, overlays: Option<&crate::annotate::MapOverlays>)
@@ -765,7 +832,7 @@ fn plane_geo_with(out: &Path, domain: &str, valid: &str, subtitles: (String, Str
     let target = layout_path(out, domain, &slug, day,
                             &format!("{slug}_{}", safe_component(valid, "valid")));
     render_panel_with_rgba(PanelRequest {
-        lat_deg: latitude, lon_deg: longitude, projection: None, ny, nx, values,
+        lat_deg: latitude, lon_deg: longitude, projection, ny, nx, values,
         product_slug: slug, title, display_units: units, scale, cbar_tick_step: None,
         legend,
         render_density: RenderDensity::default(),
@@ -773,6 +840,29 @@ fn plane_geo_with(out: &Path, domain: &str, valid: &str, subtitles: (String, Str
         subtitle_right: subtitles.1, width, height,
         contours, colorbar, overlays, annotations: None, out_path: target,
     }, None)
+}
+
+/// [`plane_geo_with`] for a map of contours over no fill (paintball, spaghetti): no colour bar, the process's
+/// `--overlays`, and `key` naming the contour sets in the bar's slot beside the map ([`paintball_key`]).
+#[allow(clippy::too_many_arguments)]
+fn plane_geo_keyed(out: &Path, domain: &str, valid: &str, subtitles: (String, String),
+         latitude: &[f32], longitude: &[f32], ny: usize, nx: usize, projection: Option<&GridProjection>,
+         slug: String, title: String, values: Vec<f32>, units: String,
+         scale: rustwx_render::ColorScale, legend: LegendControls, contours: Vec<ContourLayer>,
+         width: u32, height: u32, key: Vec<rustwx_render::LineKeyEntry>)
+         -> Result<(PathBuf, Option<rustwx_render::PanelGeoReference>), String> {
+    let day = valid.get(..10).unwrap_or(valid);
+    let target = layout_path(out, domain, &slug, day,
+                            &format!("{slug}_{}", safe_component(valid, "valid")));
+    crate::panel::render_panel_keyed(PanelRequest {
+        lat_deg: latitude, lon_deg: longitude, projection, ny, nx, values,
+        product_slug: slug, title, display_units: units, scale, cbar_tick_step: None,
+        legend,
+        render_density: RenderDensity::default(),
+        subtitle_left: subtitles.0, subtitle_center: None,
+        subtitle_right: subtitles.1, width, height,
+        contours, colorbar: false, overlays: MAP_OVERLAYS.get(), annotations: None, out_path: target,
+    }, key)
 }
 
 /// The `--overlays` of this process's one `--ensemble-products` call.
@@ -787,8 +877,48 @@ fn typed_shape(file: &File, name: &str, dims: &[&str], shape: &[usize]) -> Resul
     Ok(())
 }
 
+/// The projection this aggregate's grid is drawn in: its WRF map attributes (MAP_PROJ and the rest) when it carries
+/// them, as a control map reads them from its wrfout, else the projection recovered from XLAT/XLONG
+/// ([`crate::mesh_projection`]). `None` keeps the renderer's own inference (a regular latitude-longitude mesh, or a
+/// grid no projection lays out as a rectangle).
+///
+/// THE BREAKAGE THIS CLOSES (a 10-member HRRR ensemble, 14 Dec 2026): every ensemble map was drawn with no projection,
+/// so the renderer inferred a cone centred on the domain. Its domains near 81 W are cut from HRRR's cone (standard
+/// longitude 97.5 W), which that inference turned by ten degrees; the frame inscribed in the turned footprint held 42 %
+/// of d01's points (a band, 28.1-29.8 N of 26.1-30.5 N) and 70 % of d02's, and the rest was erased.
+fn grid_projection(file: &File, latitude: &[f32], longitude: &[f32], ny: usize, nx: usize) -> Option<GridProjection> {
+    if file.attribute("MAP_PROJ").is_some() {
+        return crate::wrf_process::netcdf_projection(file);
+    }
+    crate::mesh_projection::recover(latitude, longitude, ny, nx)
+}
+
+/// The canvas a control map of this grid is drawn on: `rw_wrfbatch`'s auto layout (standard size class, scale 1)
+/// planned from the grid's own projected shape and registered, so each map is laid out on that plan.
+///
+/// THE BREAKAGE THIS CLOSES (the same ensemble): every ensemble map was a fixed 1200 x 900 canvas, so a domain
+/// whose shape is not that canvas's sat as a box inside it with the colour bar running the canvas's full height,
+/// while its control maps (968 x 796 and 978 x 786) were sized to the domain.
+fn planned_canvas(latitude: &[f32], longitude: &[f32], projection: Option<&GridProjection>)
+                  -> Result<(u32, u32), String> {
+    rustwx_render::set_layout_mode(rustwx_render::LayoutMode::Auto {
+        class: rustwx_render::SizeClass::Standard, scale: 1.0,
+    });
+    let bounds = if rustwx_core::is_cartesian_projection(projection) {
+        rusty_weather::batch_render::cartesian_grid_domain_from_coordinates(latitude, longitude)?
+    } else {
+        rusty_weather::batch_render::native_grid_domain_from_coordinates(latitude, longitude)?
+    }.bounds;
+    let plan = rustwx_products::direct::plan_canvas_for_grid(latitude, longitude, projection, bounds)
+        .map_err(|error| format!("plan the ensemble map canvas: {error}"))?
+        .ok_or("plan the ensemble map canvas: the auto layout is not active")?;
+    Ok((plan.canvas_w, plan.canvas_h))
+}
+
+/// Draw every asked product of one aggregate frame. `size` is a fixed canvas in pixels (stamps keep their own
+/// 480 x 360); `None` sizes each map's canvas from its domain as the domain's control maps are ([`planned_canvas`]).
 pub fn render(path: &Path, out: &Path, fields: &[String], domain: &str,
-              source: &str, width: u32, height: u32, products: &[String]) -> Result<Vec<PathBuf>, String> {
+              source: &str, size: Option<(u32, u32)>, products: &[String]) -> Result<Vec<PathBuf>, String> {
     let file = netcrust::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     if attr(&file, "ensemble_contract")? != CONTRACT {
         return Err(format!("{} is not a {CONTRACT} aggregate file", path.display()));
@@ -814,6 +944,18 @@ pub fn render(path: &Path, out: &Path, fields: &[String], domain: &str,
     if latitude.iter().chain(&longitude).any(|v| !v.is_finite()) {
         return Err("ensemble product grid has nonfinite coordinates".into());
     }
+    let projection = grid_projection(&file, &latitude, &longitude, ny, nx);
+    // A size the caller names, with a whole globe asked for at the default on the single run's globe canvas
+    // (ensemble_canvas); no size: a whole globe on that globe canvas, any other grid on the canvas its control maps
+    // are planned on (planned_canvas).
+    let (width, height) = match size {
+        Some((width, height)) => ensemble_canvas(width, height, &latitude, &longitude),
+        None if is_whole_globe(&latitude, &longitude) => {
+            rustwx_render::set_layout_mode(rustwx_render::LayoutMode::Fixed);
+            WHOLE_GLOBE_CANVAS
+        }
+        None => planned_canvas(&latitude, &longitude, projection.as_ref())?,
+    };
     let mut selected = fields.to_vec();
     if selected.is_empty() {
         selected = file.variables().map_err(|e| e.to_string())?.iter()
@@ -829,7 +971,7 @@ pub fn render(path: &Path, out: &Path, fields: &[String], domain: &str,
     if selected.len() > 1 {
         let frames: Result<Vec<Vec<PathBuf>>, String> = selected.par_iter()
             .map(|field| render(path, out, std::slice::from_ref(field), domain,
-                                source, width, height, products))
+                                source, Some((width, height)), products))
             .collect();
         return frames.map(|rows| rows.into_iter().flatten().collect());
     }
@@ -845,14 +987,26 @@ pub fn render(path: &Path, out: &Path, fields: &[String], domain: &str,
             .ok_or_else(|| format!("{mean_name} has no declared units"))?;
         let style = field_style(&field, &units);
         let (title_words, short_words) = field_words(&field, &valid, totals_since.as_deref());
-        for kind in ["mean", "spread", "min", "max", "pmm", "lpmm"] {
-            if !products.iter().any(|p| p == kind) || file.variable(&format!("{field}_{kind}")).is_none() { continue; }
+        // The statistics, then the percentile planes (experimental, opt-in): each level drawn as the mean is (the
+        // field's own scale, bar and units), slug ens_pct<NN>_<field>.
+        let percentile_planes = if products.iter().any(|p| p == "percentile") && !is_ptype(&field) {
+            percentile_planes(&file, &field, ny, nx)?
+        } else { Vec::new() };
+        let statistics = ["mean", "spread", "min", "max", "pmm", "lpmm"].into_iter().map(|kind| (kind, None));
+        for (kind, percentile) in statistics.chain(percentile_planes.into_iter().map(|plane| ("percentile", Some(plane)))) {
+            if percentile.is_none()
+                && (!products.iter().any(|p| p == kind) || file.variable(&format!("{field}_{kind}")).is_none()) { continue; }
             // A type flag (0/1 per member): the chance of the type is its probability map (>= 0.5, the share of
             // members) with the paintball and postage stamps; its mean is that same map again, and its spread, min,
             // max and matched mean say nothing the chance does not (winter products check, 24 Nov 2026: 16 such maps a
             // frame, the first cut; the collector no longer stores them either).
             if is_ptype(&field) { continue; }
-            let mut values = shaped(&file, &format!("{field}_{kind}"), &[ny, nx])?;
+            let (mut values, percentile) = match percentile {
+                Some((level, values)) => (values, Some(level)),
+                None => (shaped(&file, &format!("{field}_{kind}"), &[ny, nx])?, None),
+            };
+            // A percentile is a value of the field: drawn on the mean's scale.
+            let kind = if percentile.is_some() { "mean" } else { kind };
             let s2s = if is_s2s || field == "freezing_rain_rate" { s2s_scale(&field, kind) } else { None };
             let mut legend = STEPPED;
             let (scale, display_units) = if let Some(amount) = winter_amount_presentation(&field) {
@@ -871,8 +1025,7 @@ pub fn render(path: &Path, out: &Path, fields: &[String], domain: &str,
                 let style = style.as_ref().expect("checked");
                 values.iter_mut().for_each(|v| *v = style.convert.apply(*v));
                 legend.mode = style.legend_mode;
-                let scale = rain_window_top(&field).map_or_else(|| style.scale.clone(), |top| cut_scale(style.scale.clone(), top));
-                (scale, style.display_units.clone())
+                (style.scale.clone(), style.display_units.clone())
             } else if kind == "spread" {
                 (scales::spread_scale(spread_top(&field, &units)), units.clone())
             } else if let Some(ref style) = style {
@@ -884,15 +1037,11 @@ pub fn render(path: &Path, out: &Path, fields: &[String], domain: &str,
                 // (the whole event) shared the first band and the mean read blank (11 Dec 2026).
                 if is_rain_total(&field) || field == "ltg3" { legend.mode = style.legend_mode; }
                 // A 1 h, 3 h or 6 h rain window: the same precipitation classes on their class-break bar, cut at
-                // the window's own top (3, 6, 8 in). THE BREAKAGE THIS CLOSES (a 48 h heavy-rain ensemble,
-                // 11 Dec 2026): the stepped bar resampled the classes linearly to 15 in, so a 6 h map with 2-4 in
-                // read faint green.
-                if let Some(top) = rain_window_top(&field) {
-                    legend.mode = style.legend_mode;
-                    (cut_scale(style.scale.clone(), top), style.display_units.clone())
-                } else {
-                    (style.scale.clone(), style.display_units.clone())
-                }
+                // the window's own top (3, 6, 8 in), the window's one scale (field_style). THE BREAKAGE THIS CLOSES
+                // (a 48 h heavy-rain ensemble, 11 Dec 2026): the stepped bar resampled the classes linearly to 15 in,
+                // so a 6 h map with 2-4 in read faint green.
+                if rain_window_hours(&field).is_some() { legend.mode = style.legend_mode; }
+                (style.scale.clone(), style.display_units.clone())
             } else if is_ptype(&field) {
                 (scales::probability_scale(), "fraction".into())
             } else if let Some(top) = depth_top(&field) {
@@ -900,10 +1049,15 @@ pub fn render(path: &Path, out: &Path, fields: &[String], domain: &str,
             } else {
                 (if units == "1" { scales::probability_scale() } else { scales::spread_scale(100.0) }, units.clone())
             };
-            let slug = format!("ens_{kind}_{}", safe_component(&field, "field"));
+            let slug = match percentile {
+                Some(level) => format!("ens_pct{}_{}", percentile_token(level), safe_component(&field, "field")),
+                None => format!("ens_{kind}_{}", safe_component(&field, "field")),
+            };
             let (target, geo) = plane_geo(out, domain, &valid, roster_subtitles(members, &valid, source), &latitude, &longitude,
-                ny, nx, slug,
-                if members == 1 && kind == "mean" && is_observed(source) {
+                ny, nx, projection.as_ref(), slug,
+                if let Some(level) = percentile {
+                    percentile_title(level, &title_words, &display_units)
+                } else if members == 1 && kind == "mean" && is_observed(source) {
                     // An observed truth drawn through this path (its source line says "observed") is titled as an
                     // observation, never "forecast precipitation" over radar-gauge rainfall.
                     format!("Observed {} ({display_units})", title_words.trim_start_matches("forecast "))
@@ -938,7 +1092,7 @@ pub fn render(path: &Path, out: &Path, fields: &[String], domain: &str,
             for first in (0..members).step_by(16) {
                 let end = (first + 16).min(members); let columns = (end - first).min(4);
                 let rows = (end - first + columns - 1) / columns;
-                let mut sheet: Option<image::RgbaImage> = None;
+                let mut stamps: Vec<image::RgbaImage> = Vec::new();
                 let mut parts = Vec::new();
                 let slug = format!("ens_postage_{}_page_{}", safe_component(&field, "field"), first / 16 + 1);
                 for member in first..end {
@@ -955,6 +1109,10 @@ pub fn render(path: &Path, out: &Path, fields: &[String], domain: &str,
                         (scale, units.clone())
                     } else if let Some(ref style) = style {
                         member_values.iter_mut().for_each(|v| *v = style.convert.apply(*v));
+                        // A member's rain on the mean map's classes and class-break bar (a window cut at its top).
+                        // THE BREAKAGE THIS PREVENTS (WOOF, 14 Dec 2026): the stamps resampled the rain classes
+                        // linearly to 15 in on a stepped bar, so every member's light rain was one flat light green.
+                        if is_rain_amount(&field) { legend.mode = style.legend_mode; }
                         (shared_scale.clone().unwrap_or_else(|| style.scale.clone()), style.display_units.clone())
                     } else { (if units == "1" { scales::probability_scale() } else { scales::spread_scale(100.0) }, units.clone()) };
                     let part_slug = format!("{slug}_member_{}", member + 1);
@@ -962,18 +1120,16 @@ pub fn render(path: &Path, out: &Path, fields: &[String], domain: &str,
                     let title = stamp_title_words(member, &short_words, label.as_deref());
                     let lines = stamp_member_lines(&valid, family.as_deref());
                     let part = stamp_lines(&mut stamp_lines_cut, &lines, |subtitles| plane(out, domain, &valid, subtitles,
-                        &latitude, &longitude, ny, nx, part_slug.clone(), title.clone(),
+                        &latitude, &longitude, ny, nx, projection.as_ref(), part_slug.clone(), title.clone(),
                         member_values.clone(), display_units.clone(), scale.clone(), legend, vec![], true, 480, 360))?;
-                    let pixels = image::open(&part).map_err(|e| e.to_string())?.to_rgba8();
-                    let position = member - first;
-                    let sheet = sheet.get_or_insert_with(|| postage_page(columns, rows, &pixels));
-                    image::imageops::overlay(sheet, &pixels, (position % columns * 480) as i64, (position / columns * 360) as i64);
+                    stamps.push(image::open(&part).map_err(|e| e.to_string())?.to_rgba8());
                     parts.push(part);
                 }
                 let target = layout_path(out, domain, &slug, valid.get(..10).unwrap_or(&valid),
                     &format!("{slug}_{}", safe_component(&valid, "valid")));
                 if let Some(parent) = target.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
-                sheet.ok_or("a postage page drew no member")?.save(&target).map_err(|e| e.to_string())?;
+                postage_sheet(columns, rows, &stamps).ok_or("a postage page drew no member")?
+                    .save(&target).map_err(|e| e.to_string())?;
                 for part in parts {
                     std::fs::remove_file(&part).map_err(|e| e.to_string())?;
                     // A stamp was the only file of its <slug>/<day>/ folders: leave no empty product folder behind.
@@ -1024,11 +1180,11 @@ pub fn render(path: &Path, out: &Path, fields: &[String], domain: &str,
                 let key_labels: Vec<String> = member_stamp_identities(&file, &format!("{field}_members"), members)
                     .into_iter().enumerate()
                     .map(|(i, (label, _))| label.unwrap_or_else(|| format!("Member {}", i + 1))).collect();
-                let key = paintball_key(&latitude, &longitude, ny, nx, &key_labels, MAP_OVERLAYS.get());
-                let (target, geo) = plane_geo_with(out, domain, &valid, roster_subtitles(members, &valid, source), &latitude, &longitude, ny, nx, slug,
+                let (target, geo) = plane_geo_keyed(out, domain, &valid, roster_subtitles(members, &valid, source), &latitude, &longitude, ny, nx,
+                    projection.as_ref(), slug,
                     contour_title_words(contour_product, &field, &title_words, relation, &display_threshold, &threshold_units, members),
-                    vec![f32::NAN; ny * nx], units.clone(), scales::spread_scale(1.0), STEPPED, contours, false, width, height,
-                    Some(&key))?;
+                    vec![f32::NAN; ny * nx], units.clone(), scales::spread_scale(1.0), STEPPED, contours, width, height,
+                    paintball_key(&key_labels))?;
                 said(&target, geo.as_ref()); written.push(target);
             }
             }
@@ -1043,7 +1199,7 @@ pub fn render(path: &Path, out: &Path, fields: &[String], domain: &str,
                 &display_threshold, &threshold_units,
                 &probabilities[index * ny * nx..(index + 1) * ny * nx]);
             let (target, geo) = render_panel_with_rgba(PanelRequest {
-                lat_deg: &latitude, lon_deg: &longitude, projection: None, ny, nx,
+                lat_deg: &latitude, lon_deg: &longitude, projection: projection.as_ref(), ny, nx,
                 values, product_slug: slug, title, display_units, scale, cbar_tick_step: Some(tick),
                 legend: LegendControls { density: LevelDensity::default(), mode: LegendMode::Stepped },
                 render_density: RenderDensity::default(),
@@ -1089,7 +1245,7 @@ pub fn render(path: &Path, out: &Path, fields: &[String], domain: &str,
                     // Plain words and percent, as the site names these maps: "Probability of lightning threat >= 0.15
                     // flashes km-2 5min-1 within 18.52 km (10 NM)" (never "NMEP" or "P(...)"; the bar in %).
                     let (target, geo) = render_panel_with_rgba(PanelRequest {
-                        lat_deg: &latitude, lon_deg: &longitude, projection: None, ny, nx,
+                        lat_deg: &latitude, lon_deg: &longitude, projection: projection.as_ref(), ny, nx,
                         values: planes[start..start + ny * nx].iter().map(|v| v * 100.0).collect(),
                         product_slug: slug,
                         title: nmep_title(&short_words, relation, &display_threshold, &threshold_units, radius),
@@ -1109,6 +1265,42 @@ pub fn render(path: &Path, out: &Path, fields: &[String], domain: &str,
     Ok(written)
 }
 
+/// The percentile planes of `field` (experimental, opt-in): (level in percent, its (ny, nx) plane) for each level of
+/// `{field}_percentiles`, read from `{field}_percentile` (level, south_north, west_east). None stored: none drawn.
+fn percentile_planes(file: &File, field: &str, ny: usize, nx: usize) -> Result<Vec<(f64, Vec<f32>)>, String> {
+    let (levels_name, planes_name) = (format!("{field}_percentiles"), format!("{field}_percentile"));
+    if file.variable(&planes_name).is_none() { return Ok(Vec::new()); }
+    let levels = file.read_array_f64(&levels_name).map_err(|e| format!("read {levels_name}: {e}"))?;
+    let levels: Vec<f64> = levels.values().to_vec();
+    if levels.is_empty() || levels.iter().any(|p| !p.is_finite() || !(0.0..=100.0).contains(p)) {
+        return Err(format!("{levels_name} must be a nonempty vector of levels from 0 to 100"));
+    }
+    let level_dim = format!("{field}_percentile_level");
+    typed_shape(file, &planes_name, &[&level_dim, "south_north", "west_east"], &[levels.len(), ny, nx])?;
+    let planes = file.read_array::<f32>(&planes_name).map_err(|e| format!("read {planes_name}: {e}"))?;
+    let planes = planes.as_slice().ok_or("percentile planes are not contiguous")?;
+    Ok(levels.iter().enumerate().map(|(i, &p)| (p, planes[i * ny * nx..(i + 1) * ny * nx].to_vec())).collect())
+}
+
+/// A level's slug token: `10` for the 10th percentile, `2p5` for 2.5 (never `p10`: the site reads `p<number>` as a
+/// postage page).
+fn percentile_token(level: f64) -> String {
+    let text = format!("{}", level as f32);
+    text.replace('.', "p")
+}
+
+/// "Ensemble 10th percentile 1 h precipitation (in)"; the 50th is "Ensemble median ...".
+fn percentile_title(level: f64, words: &str, display_units: &str) -> String {
+    if level == 50.0 { return format!("Ensemble median {words} ({display_units})"); }
+    let number = format!("{}", level as f32);
+    let whole = level.fract() == 0.0;
+    let suffix = if !whole { "th" } else {
+        let n = level as i64;
+        match (n % 10, n % 100) { (1, r) if r != 11 => "st", (2, r) if r != 12 => "nd", (3, r) if r != 13 => "rd", _ => "th" }
+    };
+    format!("Ensemble {number}{suffix} percentile {words} ({display_units})")
+}
+
 /// A neighbourhood probability's title in the site's words: the radius in km, and in nautical miles when it is a
 /// whole number of them (radii are often given in NM: 18.52 km = 10 NM, 9.26 km = 5 NM).
 fn nmep_title(field: &str, relation: &str, threshold: &str, units: &str, radius_km: f64) -> String {
@@ -1126,8 +1318,9 @@ pub struct RenderOptions {
     fields: Vec<String>,
     domain: String,
     source: String,
-    width: u32,
-    height: u32,
+    /// A fixed canvas, when `--width` or `--height` names one (the other keeps 1200 or 900). Neither: each map's
+    /// canvas is planned from its domain, as that domain's control maps are.
+    size: Option<(u32, u32)>,
     products: Vec<String>,
 }
 
@@ -1142,8 +1335,8 @@ impl RenderOptions {
         let mut source = match std::env::var("GPUWM_ENGINE_VERSION") {
             Ok(version) if !version.trim().is_empty() => format!("WOOF {}", version.trim()),
             _ => String::from("WOOF"),
-        }; let mut width = 1200; let mut height = 900;
-        let mut products = vec!["mean", "spread", "min", "max", "prob", "paintball", "postage", "pmm", "spaghetti", "nmep", "lpmm"].into_iter().map(str::to_string).collect::<Vec<_>>();
+        }; let mut width = None; let mut height = None;
+        let mut products = vec!["mean", "spread", "min", "max", "prob", "paintball", "postage", "pmm", "spaghetti", "nmep", "lpmm", "percentile"].into_iter().map(str::to_string).collect::<Vec<_>>();
         let mut i = 2;
         while i < args.len() {
             let value = args.get(i + 1).ok_or_else(|| format!("{} requires a value", args[i]))?;
@@ -1152,8 +1345,8 @@ impl RenderOptions {
                 "--fields" => fields = value.split(',').map(str::trim).filter(|v| !v.is_empty()).map(str::to_string).collect(),
                 "--products" => products = value.split(',').map(str::trim).filter(|v| !v.is_empty()).map(str::to_string).collect(),
                 "--domain" => domain = value.clone(), "--source-label" => source = value.clone(),
-                "--width" => width = value.parse().map_err(|_| "invalid --width")?,
-                "--height" => height = value.parse().map_err(|_| "invalid --height")?,
+                "--width" => width = Some(value.parse::<u32>().map_err(|_| "invalid --width")?),
+                "--height" => height = Some(value.parse::<u32>().map_err(|_| "invalid --height")?),
                 // Geographic lines, labels and rings drawn over every map this
                 // call paints (the same schema as rw_wrfbatch --overlays): a
                 // nest's box and name over its parent, a track, a site.
@@ -1165,15 +1358,22 @@ impl RenderOptions {
             }
             i += 2;
         }
-        if width < 160 || height < 120 { return Err("ensemble map dimensions must be at least 160x120".into()); }
-        if products.is_empty() || products.iter().any(|p| !["mean", "spread", "min", "max", "prob", "paintball", "postage", "pmm", "spaghetti", "nmep", "lpmm"].contains(&p.as_str())) {
-            return Err("ensemble products must name mean,spread,min,max,prob,paintball,postage,pmm,spaghetti,nmep,lpmm".into());
+        let size = (width.is_some() || height.is_some()).then(|| (width.unwrap_or(1200), height.unwrap_or(900)));
+        if size.is_some_and(|(width, height)| width < 160 || height < 120) {
+            return Err("ensemble map dimensions must be at least 160x120".into());
         }
-        Ok(Self { input: PathBuf::from(input), out: out.ok_or("--out-dir is required")?, fields, domain, source, width, height, products })
+        if products.is_empty() || products.iter().any(|p| !["mean", "spread", "min", "max", "prob", "paintball", "postage", "pmm", "spaghetti", "nmep", "lpmm", "percentile"].contains(&p.as_str())) {
+            return Err("ensemble products must name mean,spread,min,max,prob,paintball,postage,pmm,spaghetti,nmep,lpmm,percentile".into());
+        }
+        Ok(Self { input: PathBuf::from(input), out: out.ok_or("--out-dir is required")?, fields, domain, source, size, products })
     }
 
     pub fn render_at(&self, input: &Path, out: &Path) -> Result<(), String> {
-        render(input, out, &self.fields, &self.domain, &self.source, self.width, self.height, &self.products).map(|_| ())
+        // One layout per call: a fixed size never inherits the auto layout an earlier call of a resident worker set.
+        if self.size.is_some() {
+            rustwx_render::set_layout_mode(rustwx_render::LayoutMode::Fixed);
+        }
+        render(input, out, &self.fields, &self.domain, &self.source, self.size, &self.products).map(|_| ())
     }
 }
 
@@ -1192,10 +1392,22 @@ pub fn try_cli(args: &[String]) -> Option<Result<(), String>> {
         return Some(dump_diagnostic(args));
     }
     if args.first().map(String::as_str) == Some("--ensemble-products-abi") {
+        std::hint::black_box(PERCENTILE_MARKER);
         println!("{ABI}"); return Some(Ok(()));
     }
     if args.first().map(String::as_str) != Some("--ensemble-products") { return None; }
     Some(RenderOptions::parse(args).and_then(|options| options.render_at(&options.input, &options.out)))
+}
+
+/// Whether a member record's string is one line of display text, as `_stamp_text` in gpuwm/ensemble/batch_products.py
+/// reads it: a JSON object or array (a lineage record's canonical identity, whole or cut) is never a label.
+///
+/// THE BREAKAGE THIS CLOSES (a 10-member HRRR ensemble, 14 Dec 2026): the lineage rows' own "label" is that JSON,
+/// and the paintball key printed it for all ten members ('"cycle":"2026-12-14T17","donor":{},"family":"hrrr",...')
+/// in rows across the top of the map, once the whole domain was drawn and the key's corner no longer cut away.
+fn display_text(text: &str) -> bool {
+    let text = text.trim();
+    !text.is_empty() && !text.starts_with(['{', '[']) && !text.contains(['\n', '\r'])
 }
 
 /// One stamp's (member label, family line) from optional parent family and member label. The label goes in the
@@ -1204,8 +1416,10 @@ pub fn try_cli(args: &[String]) -> Option<Result<(), String>> {
 /// repeat it. Breakage this prevents (REFS fold check, 8 Dec 2026): "<family> <member> composite reflectivity"
 /// was cut on every 480 px stamp ("rrfs-ens m001 composite reflectivi...") and read "hrrr hrrr", "rrfs rrfs-l06".
 fn stamp_identity(family: Option<&str>, label: Option<&str>) -> (Option<String>, Option<String>) {
-    let fam = family.map(str::trim).filter(|s| !s.is_empty());
-    let lbl = label.map(str::trim).filter(|s| !s.is_empty());
+    // "ai" and "physics" sort members for family products; they are not a family a stamp names (as in Python).
+    let fam = family.map(str::trim)
+        .filter(|s| display_text(s) && !s.eq_ignore_ascii_case("ai") && !s.eq_ignore_ascii_case("physics"));
+    let lbl = label.map(str::trim).filter(|s| display_text(s));
     let names = |l: &str, f: &str| {
         l.len() >= f.len() && l.is_char_boundary(f.len()) && l[..f.len()].eq_ignore_ascii_case(f)
             && l[f.len()..].chars().next().map_or(true, |c| !c.is_alphanumeric())
@@ -1217,6 +1431,35 @@ fn stamp_identity(family: Option<&str>, label: Option<&str>) -> (Option<String>,
         (Some(f), None) => (None, Some(f.to_string())),
         (None, None) => (None, None),
     }
+}
+
+/// A member record's family as its stamps name it, read as `_member_stamp_metadata` and `_stamp_family` in
+/// gpuwm/ensemble/batch_products.py read it: the first of the record's `family`, its provenance's `family`, its
+/// `parent_family` and its provenance's `parent_family` that names a family. An internal word ("ai", "physics": they
+/// sort members for family products) or a value that is not one line of text names none, and the next is read; a
+/// source id is drawn in capitals (hrrr -> HRRR).
+///
+/// THE BREAKAGE THIS CLOSES (the lineage rows of a 10-member HRRR ensemble, 14 Dec 2026): `parent_family` was read
+/// before `family` and then dropped as "physics", so a member of family "hrrr" was read as having none, and a run of
+/// HRRR and RRFS members had no family line where Python's stamps name HRRR and RRFS.
+fn record_family(row: &serde_json::Value) -> Option<String> {
+    let provenance = row.get("provenance").filter(|p| p.is_object());
+    [row.get("family"), provenance.and_then(|p| p.get("family")),
+     row.get("parent_family"), provenance.and_then(|p| p.get("parent_family"))]
+        .into_iter().flatten().filter_map(|value| value.as_str()).find_map(stamp_family)
+}
+
+/// One family value as a stamp draws it (`_stamp_family`): None for an internal word or a value that is not one line
+/// of text, a lower-case source id in capitals, anything else as written.
+fn stamp_family(value: &str) -> Option<String> {
+    let text = value.trim();
+    if !display_text(text) || text.eq_ignore_ascii_case("ai") || text.eq_ignore_ascii_case("physics") {
+        return None;
+    }
+    let mut chars = text.chars();
+    let source_id = chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-'));
+    Some(if source_id { text.to_ascii_uppercase() } else { text.to_string() })
 }
 
 fn parse_string_list_attr(raw: Option<String>, members: usize) -> Option<Vec<String>> {
@@ -1246,25 +1489,125 @@ fn member_stamp_identities(file: &File, member_var: &str, members: usize) -> Vec
     if let Some(meta_raw) = file.attribute("ensemble_member_metadata").and_then(|a| a.as_string().map(str::to_string)) {
         if let Ok(rows) = serde_json::from_str::<Vec<serde_json::Value>>(&meta_raw) {
             if rows.len() == members {
-                return rows
-                    .iter()
-                    .map(|row| {
-                        let prov = row.get("provenance").and_then(|v| v.as_object());
-                        let family = prov
-                            .and_then(|p| p.get("parent_family").and_then(|v| v.as_str()))
-                            .or_else(|| row.get("parent_family").and_then(|v| v.as_str()))
-                            .or_else(|| row.get("family").and_then(|v| v.as_str()))
-                            .or_else(|| prov.and_then(|p| p.get("family").and_then(|v| v.as_str())));
-                        let label = ["label", "member_label", "key", "member_tag", "run_id"]
-                            .iter()
-                            .find_map(|k| row.get(*k).and_then(|v| v.as_str()));
-                        stamp_identity(family, label)
-                    })
-                    .collect();
+                return record_stamp_identities(&rows);
             }
         }
     }
     vec![(None, None); members]
+}
+
+/// Each member's (label, family line) from the run's member records, built as Python's `_member_stamp_metadata`
+/// (gpuwm/ensemble/batch_products.py) builds the `member_labels` and `member_families` it writes beside a member
+/// plane, then read as those are ([`stamp_identity`]), so an aggregate that carries only the records draws the stamps
+/// a Python-written one does:
+/// - the label is the record's first one-line `member_label`, `label`, `key` or `member_tag`, else "Member N", N the
+///   member's place in the run's order ([`stamp_order_numbers`]);
+/// - the family line names only what tells the members apart: the member's family ([`record_family`], else its start
+///   source) where families differ, its source member where those differ, and its start cycle where cycles differ
+///   ("17Z", or "7 Dec 18Z" when the cycles fall on more than one day and nothing else is on the line; "Init 17Z"
+///   alone). With nothing to tell apart there is no family line.
+///
+/// THE BREAKAGE THIS CLOSES (fold check of the ensemble map shape, a 10-member time-lagged HRRR run, 14 Dec 2026):
+/// read here, `parent_family` came before `family` and was then dropped as "physics", so members of families
+/// "hrrr" and "rrfs" under parent family "physics" had no family line where Python's name HRRR and RRFS; and the
+/// time-lagged members, which Python tells apart by start cycle ("Init 17Z", "Init 16Z"), were not told apart.
+fn record_stamp_identities(rows: &[serde_json::Value]) -> Vec<(Option<String>, Option<String>)> {
+    let line = |value: Option<&serde_json::Value>| {
+        value.and_then(|v| v.as_str()).map(str::trim).filter(|text| display_text(text)).map(str::to_string)
+    };
+    let numbers = stamp_order_numbers(rows);
+    let starts: Vec<(String, String, String)> = rows
+        .iter()
+        .map(|row| {
+            let provenance = row.get("provenance").filter(|p| p.is_object());
+            let both = |key: &str| [row.get(key), provenance.and_then(|p| p.get(key))];
+            let source = both("source").into_iter().flatten().filter_map(|v| v.as_str()).find_map(stamp_family);
+            let member = both("source_member").into_iter().find_map(line).unwrap_or_default();
+            let cycle = both("cycle").into_iter().find_map(line).filter(|c| is_stamp_cycle(c))
+                .map(|c| c.chars().take(13).collect()).unwrap_or_default();
+            (record_family(row).or(source).unwrap_or_default(), member, cycle)
+        })
+        .collect();
+    let distinct = |part: fn(&(String, String, String)) -> &str| {
+        starts.iter().map(part).collect::<std::collections::HashSet<_>>().len()
+    };
+    let differ = [distinct(|s| &s.0) > 1, distinct(|s| &s.1) > 1, distinct(|s| &s.2) > 1];
+    let whole_date = distinct(|s| s.2.get(..10).unwrap_or(s.2.as_str())) > 1 && !(differ[0] || differ[1]);
+    let families: Vec<String> = starts
+        .iter()
+        .map(|(family, member, cycle)| {
+            let mut parts: Vec<String> = Vec::new();
+            if differ[0] && !family.is_empty() {
+                parts.push(family.clone());
+            }
+            if differ[1] && !member.is_empty() {
+                parts.push(member.clone());
+            }
+            if differ[2] && !cycle.is_empty() {
+                let text = stamp_cycle(cycle, whole_date);
+                parts.push(if parts.is_empty() { format!("Init {text}") } else { text });
+            }
+            parts.join(" ")
+        })
+        .collect();
+    let any_family = families.iter().any(|family| !family.is_empty());
+    rows.iter()
+        .zip(&numbers)
+        .zip(&families)
+        .enumerate()
+        .map(|(i, ((row, number), family))| {
+            let own = ["member_label", "label", "key", "member_tag"].into_iter().find_map(|key| line(row.get(key)));
+            // "Member N" with N the member's place is what a stamp without a label says already.
+            let label = own.or_else(|| (*number != i + 1).then(|| format!("Member {number}")));
+            stamp_identity(any_family.then_some(family.as_str()), label.as_deref())
+        })
+        .collect()
+}
+
+/// Each member's number from 1 as the run's order counts it (`_stamp_order_numbers`): its place in the records,
+/// unless every record's physics arm names a distinct ladder variant ("m0003-base" is the order's member 4).
+fn stamp_order_numbers(rows: &[serde_json::Value]) -> Vec<usize> {
+    let places: Vec<usize> = (1..=rows.len()).collect();
+    let mut numbers = Vec::with_capacity(rows.len());
+    for row in rows {
+        let recipe_arm = || row.get("perturbation_recipe").filter(|r| r.is_object()).and_then(|r| r.get("physics_arm"));
+        let arm = match row.get("physics_arm") {
+            Some(value) => Some(value),
+            None => recipe_arm(),
+        };
+        let variant = arm.and_then(|v| v.as_str()).and_then(|arm| {
+            let bytes = arm.as_bytes();
+            (bytes.len() >= 6 && bytes[0] == b'm' && bytes[1..5].iter().all(u8::is_ascii_digit) && bytes[5] == b'-')
+                .then(|| arm[1..5].parse::<usize>().ok())
+                .flatten()
+        });
+        match variant {
+            Some(index) => numbers.push(index + 1),
+            None => return places,
+        }
+    }
+    let distinct: std::collections::HashSet<_> = numbers.iter().collect();
+    if distinct.len() == numbers.len() { numbers } else { places }
+}
+
+/// Whether a start cycle reads as one (`YYYY-MM-DDTHH` or `YYYY-MM-DD HH` at its start), as `_stamp_start` asks.
+fn is_stamp_cycle(cycle: &str) -> bool {
+    let b = cycle.as_bytes();
+    let digits = |range: std::ops::Range<usize>| b[range].iter().all(u8::is_ascii_digit);
+    b.len() >= 13 && digits(0..4) && b[4] == b'-' && digits(5..7) && b[7] == b'-' && digits(8..10)
+        && matches!(b[10], b'T' | b' ') && digits(11..13)
+}
+
+/// A start cycle as a stamp's family line writes it (`_stamp_cycle`): "18Z", or "7 Dec 18Z" with `whole_date`.
+fn stamp_cycle(cycle: &str, whole_date: bool) -> String {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let hour = format!("{}Z", &cycle[11..13]);
+    if !whole_date {
+        return hour;
+    }
+    let day: u32 = cycle[8..10].parse().unwrap_or(0);
+    let month = cycle[5..7].parse::<usize>().ok().and_then(|m| m.checked_sub(1)).and_then(|m| MONTHS.get(m));
+    format!("{day} {} {hour}", month.unwrap_or(&"?"))
 }
 
 /// The title of one postage stamp: the member's label when it has one, else `Member N` (its family, when known,
@@ -1290,12 +1633,31 @@ fn stamp_title(member: usize, field: &str) -> String {
     stamp_title_with_label(member, field, None)
 }
 
-/// An empty postage page of `columns` x `rows` 480 x 360 stamps in the page colour of its first stamp (its top-left
+/// An empty postage page of `columns` x `rows` cells of `cell` pixels in the page colour of its first stamp (its top-left
 /// pixel, opaque), as the comparison sheets do. A page whose last row is not full showed its unused stamps as
 /// transparent black before.
-fn postage_page(columns: usize, rows: usize, first: &image::RgbaImage) -> image::RgbaImage {
+fn postage_page(columns: usize, rows: usize, cell: (u32, u32), first: &image::RgbaImage) -> image::RgbaImage {
     let corner = first.get_pixel(0, 0).0;
-    image::RgbaImage::from_pixel(columns as u32 * 480, rows as u32 * 360, image::Rgba([corner[0], corner[1], corner[2], 255]))
+    image::RgbaImage::from_pixel(columns as u32 * cell.0, rows as u32 * cell.1, image::Rgba([corner[0], corner[1], corner[2], 255]))
+}
+
+/// The postage page of `stamps`, in member order, `columns` to a row. Each stamp has a 480 x 360 cell. When a stamp is
+/// taller (a header no line keeps on the stamp's rows, such as a title too long for its row, laid out whole), every
+/// cell is as tall as the tallest stamp, and each stamp stands at its cell's bottom so the maps of a row stand at one height. A
+/// page of 480 x 360 stamps is the page drawn before. None: no stamp.
+///
+/// THE BREAKAGE THIS PREVENTS (3.0.16 fold, 15 Dec 2026): the page put each stamp at a fixed 360-row step, so a stamp
+/// laid out on a taller canvas lost its bottom rows (map, colour bar) under the next row's stamps, or past the page.
+fn postage_sheet(columns: usize, rows: usize, stamps: &[image::RgbaImage]) -> Option<image::RgbaImage> {
+    let first = stamps.first()?;
+    let cell = stamps.iter().fold(STAMP, |(width, height), stamp| (width.max(stamp.width()), height.max(stamp.height())));
+    let mut page = postage_page(columns, rows, cell, first);
+    for (position, stamp) in stamps.iter().enumerate() {
+        let x = (position % columns) as u32 * cell.0;
+        let y = (position / columns) as u32 * cell.1 + (cell.1 - stamp.height());
+        image::imageops::overlay(&mut page, stamp, i64::from(x), i64::from(y));
+    }
+    Some(page)
 }
 
 fn compose_family_sheet(args: &[String]) -> Result<(), String> {
@@ -1347,7 +1709,7 @@ mod title_tests {
     #[test]
     fn type_paintballs_and_stamps_read_plainly() {
         assert_eq!(contour_title("paintball", "ptype_snow", ">=", &"0.5", &"1", 2),
-                   "Paintball: snow at the valid time (2 members, each where it shows)");
+                   "Paintball: snow at the valid time (each member where it shows)");
         // A stamp carries no unit in its title (its own bar has it): no "1" after a type flag.
         assert_eq!(stamp_title(0, "ptype_ice_pellets"), "Member 1 sleet at the valid time");
         assert_eq!(stamp_title(1, "freezing_rain_total"), "Member 2 freezing rain since the start (liquid)");
@@ -1402,13 +1764,23 @@ mod title_tests {
             assert!(same_hue(&text, palette) && same_hue(&line, palette), "member {} keeps its hue", position + 1);
         }
         // The key's labels take these colours, in the members' order.
-        let (ny, nx) = (60usize, 80usize);
-        let lat: Vec<f32> = (0..ny * nx).map(|c| 20.0 + (c / nx) as f32 * 0.1).collect();
-        let lon: Vec<f32> = (0..ny * nx).map(|c| -90.0 + (c % nx) as f32 * 0.1).collect();
         let labels: Vec<String> = (1..=8).map(|n| format!("Member {n}")).collect();
-        let key = paintball_key(&lat, &lon, ny, nx, &labels, None);
-        let first = key.labels[0].color.as_deref().expect("a coloured label");
-        assert!(contrast_on_white(hex_rgb(first)) >= KEY_TEXT_CONTRAST, "Member 1 reads at {:.2}:1", contrast_on_white(hex_rgb(first)));
+        let key = paintball_key(&labels);
+        let first = key[0].color;
+        let first = [first.r as f32, first.g as f32, first.b as f32];
+        assert!(contrast_on_white(first) >= KEY_TEXT_CONTRAST, "Member 1 reads at {:.2}:1", contrast_on_white(first));
+    }
+
+    #[test]
+    fn a_hosts_own_fields_have_words_and_the_cold_limit_reads_in_c() {
+        // A field a host adds to the ensemble table is drawn with its words, never its code.
+        for (field, title) in [("flash_rate", "model flash rate"), ("cu_top_t", "convective cloud-top temperature"),
+            ("thick_layer", "cloud layer depth across 0 to -20 C"), ("wind49m", "49 m wind speed"),
+            ("wind139m", "139 m wind speed"), ("shear_10_15km", "10-15 km wind shear")] {
+            assert_eq!(field_title(field), title);
+        }
+        assert_eq!(threshold_display("temperature2_cold", 277.59000396728516, "K"), ("4.4".to_string(), "C".to_string()));
+        assert_eq!(threshold_display("temperature2", 308.15, "K"), ("308.15".to_string(), "K".to_string()));
     }
 
     #[test]
@@ -1436,41 +1808,50 @@ mod title_tests {
         // An observed plane says so; a forecast source does not.
         assert!(is_observed("observed: NOAA MRMS (radar-gauge QPE, Pass 2)"));
         assert!(!is_observed("WOOF"));
-        // Rain windows: their own tops on the same classes, one colour per band.
-        assert_eq!(rain_window_top("qpf_1h"), Some(3.0));
-        assert_eq!(rain_window_top("qpf_6h"), Some(8.0));
-        assert_eq!(rain_window_top("rain_total"), None);
-        let classes = rustwx_render::ColorScale::Discrete(rustwx_render::DiscreteColorScale {
-            levels: vec![0.01, 0.5, 1.0, 2.0, 3.0, 4.0, 15.0],
-            colors: (0..6).map(|i| rustwx_render::Color::rgba(i * 40, 0, 0, 255)).collect(),
-            extend: rustwx_render::ExtendMode::Max, mask_below: Some(0.01),
-        });
-        match cut_scale(classes, 3.0) {
+        // Rain windows: their own tops on the same classes, one colour per band, the window's one scale.
+        let top = |field: &str| match field_style(field, "mm").expect("rain style").scale {
             rustwx_render::ColorScale::Discrete(d) => {
-                assert_eq!(d.levels, vec![0.01, 0.5, 1.0, 2.0, 3.0]);
-                assert_eq!(d.colors.len(), d.levels.len() - 1);
+                assert_eq!(d.colors.len(), d.levels.len() - 1, "{field}");
+                *d.levels.last().unwrap()
             }
-            _ => panic!("a discrete scale stays discrete"),
-        }
-        // The key: one label per member, in the member's paintball colour, inside the grid.
-        let (ny, nx) = (60usize, 80usize);
-        let lat: Vec<f32> = (0..ny * nx).map(|c| 20.0 + (c / nx) as f32 * 0.1).collect();
-        let lon: Vec<f32> = (0..ny * nx).map(|c| -90.0 + (c % nx) as f32 * 0.1).collect();
+            _ => panic!("a discrete scale"),
+        };
+        assert_eq!((top("qpf_1h"), top("qpf_3h"), top("qpf_6h")), (3.0, 6.0, 8.0));
+        assert_eq!(top("rain_total"), 30.0);
+        assert_eq!(rain_window_hours("rain_total"), None);
+        // The ensemble's 1 h scale is the single run's 1 h map's, class for class and colour for colour.
+        let single = rustwx_products::viewer::operational_style_for_store_variable("apcp_1h",
+            &serde_json::to_value(rustwx_core::FieldSelector::surface(rustwx_core::CanonicalField::TotalPrecipitation)).unwrap(),
+            "mm", rustwx_core::ModelId::WrfGdex).expect("the single run's 1 h style");
+        assert_eq!(field_style("qpf_1h", "mm").unwrap().scale.resolved_discrete(), single.scale.resolved_discrete());
+        // The key: one label per member, in the member's key text colour, in the members' order (the renderer
+        // draws it top down in the bar's slot beside the map; tests/ensemble_member_key.rs holds where).
         let labels: Vec<String> = ["HRRR start (control)", "RRFS start", "Wetter ground and warmer sea"].iter().map(|s| s.to_string()).collect();
-        let key = paintball_key(&lat, &lon, ny, nx, &labels, None);
-        assert_eq!(key.labels.len(), 3);
-        for (k, label) in key.labels.iter().enumerate() {
-            assert_eq!(label.text, labels[k]);
-            assert_eq!(label.color.as_deref(), Some(key_text_color(rustwx_ensemble::member_color(k as u32 + 1)).as_str()));
-            assert!(label.lat >= 20.0 && label.lat <= 26.0 && label.lon >= -90.0 && label.lon <= -82.0);
+        let key = paintball_key(&labels);
+        assert_eq!(key.len(), 3);
+        for (k, entry) in key.iter().enumerate() {
+            assert_eq!(entry.label, labels[k]);
+            assert_eq!(entry.color, crate::annotate::parse_color(&key_text_color(rustwx_ensemble::member_color(k as u32 + 1))));
         }
-        assert!(key.labels[0].lat > key.labels[2].lat, "the key reads top down");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn a_whole_globe_takes_the_single_runs_globe_canvas_at_the_default_size() {
+        let (ny, nx) = (91usize, 180usize);
+        let lat: Vec<f32> = (0..ny * nx).map(|c| -90.0 + (c / nx) as f32 * 2.0).collect();
+        let lon: Vec<f32> = (0..ny * nx).map(|c| -180.0 + (c % nx) as f32 * 2.0).collect();
+        assert!(is_whole_globe(&lat, &lon));
+        assert_eq!(ensemble_canvas(1200, 900, &lat, &lon), (1800, 1000));
+        // A size the caller names is kept, and a regional grid keeps the default.
+        assert_eq!(ensemble_canvas(1600, 1200, &lat, &lon), (1600, 1200));
+        let region_lat: Vec<f32> = lat.iter().map(|v| 30.0 + v / 9.0).collect();
+        let region_lon: Vec<f32> = lon.iter().map(|v| -100.0 + v / 9.0).collect();
+        assert!(!is_whole_globe(&region_lat, &region_lon));
+        assert_eq!(ensemble_canvas(1200, 900, &region_lat, &region_lon), (1200, 900));
+    }
     #[test] fn a_stamp_title_names_the_member_and_field_without_units() {
         assert_eq!(stamp_title(13, "refl"), format!("Member 14 {}", field_title("refl")));
         assert!(!stamp_title(13, "refl").contains('('));
@@ -1537,11 +1918,126 @@ mod tests {
         }
         let fp = File::open(&plain_path).unwrap();
         assert_eq!(member_stamp_identities(&fp, "refl_members", 2), vec![(None, None), (None, None)]);
+
+        // Lineage rows whose own "label" is their canonical JSON identity (14 Dec 2026): no label is
+        // drawn from it, so the paintball key and stamps say "Member N"; a later plain key is still read.
+        let lineage_path = dir.join("lineage.nc");
+        {
+            let identity = |member: u32| serde_json::json!({"cycle": "2026-12-14T17", "member": member}).to_string();
+            let rows = serde_json::json!([
+                {"label": identity(0), "family": "hrrr", "parent_family": "physics"},
+                {"label": identity(1), "member_tag": "m02", "family": "hrrr", "parent_family": "physics"},
+            ]);
+            let mut schema = Schema::new(NcFormat::Cdf5);
+            schema.put_global_attr("ensemble_member_metadata", AttrValue::Text(rows.to_string())).unwrap();
+            let m = schema.def_dim("refl_member", 2, false).unwrap();
+            let y = schema.def_dim("south_north", 2, false).unwrap();
+            let x = schema.def_dim("west_east", 2, false).unwrap();
+            let v = schema.def_var("refl_members", NcType::Float, &[m, y, x]).unwrap();
+            let mut w = NcWriter::create(&lineage_path, schema).unwrap();
+            w.write_var(v, VarData::F32(&[0.0f32; 8])).unwrap();
+            w.finish().unwrap();
+        }
+        let fl = File::open(&lineage_path).unwrap();
+        // Both are HRRR members (family "hrrr" under parent_family "physics") from one start: nothing tells them
+        // apart, so there is no family line, as in Python (record_stamp_identities).
+        assert_eq!(member_stamp_identities(&fl, "refl_members", 2), vec![(None, None), (Some("m02".into()), None)]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test] fn stamps_drawn_from_member_records_say_what_pythons_say() {
+        // Each case's labels and family lines are what Python's _member_stamp_metadata gives for the same records
+        // (run on a test host at this commit's tree, 15 Dec 2026) and writes as member_labels / member_families; the stamps
+        // drawn from the records alone must be the stamps drawn from those attributes (stamp_identity).
+        use serde_json::json;
+        let lagged = |hour: &str| json!({"label": json!({"cycle": format!("2026-12-14T{hour}")}).to_string(), "family": "hrrr",
+                                         "parent_family": "physics", "source": "hrrr", "cycle": format!("2026-12-14T{hour}"),
+                                         "physics_arm": "base"});
+        let cases: Vec<(&str, Vec<serde_json::Value>, Vec<&str>, Option<Vec<&str>>)> = vec![
+            ("mixed", vec![json!({"family": "hrrr", "parent_family": "physics", "source": "hrrr", "cycle": "2026-12-14T17"}),
+                           json!({"family": "rrfs", "parent_family": "physics", "source": "rrfs", "cycle": "2026-12-14T17"})],
+             vec!["Member 1", "Member 2"], Some(vec!["HRRR", "RRFS"])),
+            ("lagged", vec![lagged("17"), lagged("16"), lagged("15")],
+             vec!["Member 1", "Member 2", "Member 3"], Some(vec!["Init 17Z", "Init 16Z", "Init 15Z"])),
+            ("days", vec![json!({"family": "gfs", "cycle": "2026-12-07T18"}), json!({"family": "gfs", "cycle": "2026-12-08T00"})],
+             vec!["Member 1", "Member 2"], Some(vec!["Init 7 Dec 18Z", "Init 8 Dec 00Z"])),
+            ("family_and_cycle", vec![json!({"family": "hrrr", "cycle": "2026-12-14T17"}), json!({"family": "rrfs", "cycle": "2026-12-14T16"})],
+             vec!["Member 1", "Member 2"], Some(vec!["HRRR 17Z", "RRFS 16Z"])),
+            ("source_member", vec![json!({"source": "gefs", "source_member": "p01", "cycle": "2026-12-14T12"}),
+                                   json!({"source": "gefs", "source_member": "p02", "cycle": "2026-12-14T12"})],
+             vec!["Member 1", "Member 2"], Some(vec!["p01", "p02"])),
+            ("ladder", vec![json!({"family": "gfs", "physics_arm": "m0003-base"}),
+                            json!({"family": "gfs", "perturbation_recipe": {"physics_arm": "m0007-thompson"}})],
+             vec!["Member 4", "Member 8"], None),
+            ("source_only", vec![json!({"source": "gfs"}), json!({"provenance": {"source": "ifs"}})],
+             vec!["Member 1", "Member 2"], Some(vec!["GFS", "IFS"])),
+            ("labels", vec![json!({"member_label": "RRFS m01", "label": "ignored", "family": "rrfs"}),
+                            json!({"key": "hrrr-m02", "family": "hrrr"})],
+             vec!["RRFS m01", "hrrr-m02"], Some(vec!["RRFS", "HRRR"])),
+            ("same", vec![json!({"family": "hrrr", "parent_family": "physics", "cycle": "2026-12-14T17"}); 2],
+             vec!["Member 1", "Member 2"], None),
+        ];
+        // A stamp as drawn: its title's label ("Member N" when it has none) and its family line.
+        let drawn = |identities: Vec<(Option<String>, Option<String>)>| -> Vec<(String, Option<String>)> {
+            identities.into_iter().enumerate()
+                .map(|(i, (label, family))| (label.unwrap_or_else(|| format!("Member {}", i + 1)), family))
+                .collect()
+        };
+        for (name, rows, labels, families) in cases {
+            let from_attributes = drawn((0..rows.len())
+                .map(|i| stamp_identity(families.as_ref().map(|f| f[i]), Some(labels[i])))
+                .collect());
+            assert_eq!(drawn(record_stamp_identities(&rows)), from_attributes, "{name}");
+        }
+    }
+    #[test] fn a_member_records_family_is_read_as_python_reads_it() {
+        // _member_stamp_metadata: family, provenance family, parent_family, provenance parent_family, the first
+        // that _stamp_family keeps; an internal word or a JSON value names none and the next is read.
+        let family = |row: serde_json::Value| record_family(&row);
+        assert_eq!(family(serde_json::json!({"parent_family": "physics", "family": "hrrr"})), Some("HRRR".into()));
+        assert_eq!(family(serde_json::json!({"family": "hrrr", "parent_family": "ai"})), Some("HRRR".into()));
+        assert_eq!(family(serde_json::json!({"family": "ai", "provenance": {"family": "rrfs-ens", "parent_family": "physics"}})),
+                   Some("RRFS-ENS".into()));
+        assert_eq!(family(serde_json::json!({"family": "physics", "parent_family": "gfs"})), Some("GFS".into()));
+        assert_eq!(family(serde_json::json!({"family": "AIFS Single"})), Some("AIFS Single".into()));
+        assert_eq!(family(serde_json::json!({"family": "{\"cycle\":\"2026-12-14T17\"}", "parent_family": "Physics"})), None);
+        assert_eq!(family(serde_json::json!({"parent_family": "physics"})), None);
+        assert_eq!(family(serde_json::json!({"family": 3})), None);
+    }
+    #[test] fn an_ensemble_title_names_its_units_once_in_the_spelling_of_the_control_map() {
+        // The header each map is drawn with: PlanHeaderText::compose of the title and units the panel request
+        // carries (render.rs draw_planned_chrome). THE BREAKAGE THIS CLOSES (a 10-member HRRR ensemble on its planned
+        // canvas, 14 Dec 2026): "Ensemble mean 2 m temperature (degF) (°F)", "Ensemble max 2-5 km updraft helicity
+        // (m2 s-2) (m²/s²)". Each control map's own title and units: rw_wrfbatch's 2 m temperature (degF), its UH
+        // (wrf_process.rs pushes UP_HELI_MAX in m2/s2) and its 10 m wind (kt).
+        use rustwx_render::chrome_plan::PlanHeaderText;
+        let valid = "2026-12-14_18:00:00";
+        let header = |title: &str, units: &str| {
+            PlanHeaderText::compose(Some(title), Some(units), Some("Valid Mon 14 Dec 18Z"), None, None).title
+        };
+        for (field, units, control_title, control_units) in [
+            ("temperature2", "K", "2m AGL Temperature", "degF"),
+            ("uh", "m2 s-2", "Updraft Helicity 2-5 km", "m2/s2"),
+            ("wind10", "m s-1", "10m AGL Wind Speed and Direction", "kt"),
+        ] {
+            let style = field_style(field, units).unwrap_or_else(|| panic!("{field} has a style"));
+            let control = header(control_title, control_units);
+            let (_, spelled) = control.rsplit_once(" (").unwrap_or_else(|| panic!("{control} names no units"));
+            let spelled = format!("({spelled}");
+            let (words, _) = field_words(field, valid, None);
+            let units = &style.display_units;
+            for title in [statistic_title("mean", &words, units), statistic_title("spread", &words, units),
+                          statistic_title("max", &words, units), statistic_title("pmm", &words, units),
+                          percentile_title(90.0, &words, units), format!("{words} ({units})")] {
+                let drawn = header(&title, units);
+                assert_eq!(drawn.matches('(').count(), title.matches('(').count(),
+                           "{field}: {drawn:?} names its units twice (title {title:?}, units {units:?})");
+                assert!(drawn.ends_with(&spelled), "{field}: {drawn:?} does not name its units as the control map does: {control:?}");
+            }
+        }
     }
     #[test] fn unused_postage_stamps_take_the_page_colour() {
         let stamp = image::RgbaImage::from_pixel(480, 360, image::Rgba([246, 248, 250, 255]));
-        let page = postage_page(4, 4, &stamp);
+        let page = postage_page(4, 4, STAMP, &stamp);
         assert_eq!((page.width(), page.height()), (1920, 1440));
         assert_eq!(page.get_pixel(1919, 1439).0, [246, 248, 250, 255]);
     }
@@ -1586,7 +2082,7 @@ mod tests {
             }
             values.iter_mut().for_each(|v| *v = style.convert.apply(*v));
             let path = plane(&dir, "d01", "2026-12-08_13:00:00", ("rrfs-ens".into(), "2026-12-08_13:00:00".into()),
-                             &lat, &lon, ny, nx, slug.into(), "m001 composite reflectivity".into(), values,
+                             &lat, &lon, ny, nx, None, slug.into(), "m001 composite reflectivity".into(), values,
                              style.display_units.clone(), style.scale.clone(), STEPPED, vec![], true, 480, 360).unwrap();
             image::open(&path).unwrap().to_rgba8()
         };
@@ -1661,9 +2157,10 @@ mod tests {
                 assert!(stamp_scale(field, &style.scale, &members).is_none(), "{field}");
             }
         }
-        // The 10 m wind takes the single run's surface-wind fit.
+        // The 10 m wind keeps its fixed ladder on the stamps, whatever the members blow: calm or 95 kt.
         let wind = field_style("wind10", "m s-1").expect("10 m wind style").scale;
-        assert!(stamp_scale("wind10", &wind, &members).is_some());
+        assert!(stamp_scale("wind10", &wind, &[5.0, 20.0, 30.0]).is_none());
+        assert!(stamp_scale("wind10", &wind, &[5.0, 95.0, 140.0]).is_none());
     }
     /// A stamp row that holds `room` characters and cuts, with the map
     /// renderer's own say-once advisory, anything longer.
@@ -1882,18 +2379,40 @@ mod rain_period_maps {
         let out = dir.join(name);
         let products: Vec<String> = ["mean", "spread", "max", "pmm", "prob", "postage"].iter().map(|s| s.to_string()).collect();
         let mut maps: Vec<(String, image::RgbaImage)> = render(&path, &out, &["rain_total".to_string()], "d01", "test",
-                                                               1200, 900, &products).unwrap().into_iter()
+                                                               Some((1200, 900)), &products).unwrap().into_iter()
             .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), image::open(&p).unwrap().to_rgba8()))
             .collect();
         maps.sort_by(|a, b| a.0.cmp(&b.0));
         maps
     }
 
+    /// A postage page `y` of 480 x 360 stamps as drawn again with a title its stamps' rows would cut: since 3.0.16 the
+    /// header is laid out whole, every stamp is taller by the rows it adds, and so is every cell of the page
+    /// (postage_sheet). Each cell with those rows taken off its top, so the rows under the header line up with `x`'s;
+    /// a page of `x`'s size as it is.
+    fn under_the_same_header_rows(name: &str, x: &image::RgbaImage, y: &image::RgbaImage) -> image::RgbaImage {
+        if !name.contains("postage") || y.dimensions() == x.dimensions() {
+            return y.clone();
+        }
+        let rows = x.height() / 360;
+        assert!(x.height() == rows * 360 && y.width() == x.width() && y.height() > x.height() && y.height() % rows == 0,
+                "{name}: {:?} and {:?}", x.dimensions(), y.dimensions());
+        let added = y.height() / rows - 360;
+        let mut cells = image::RgbaImage::new(x.width(), x.height());
+        for row in 0..rows {
+            let cell = image::imageops::crop_imm(y, 0, row * (360 + added) + added, y.width(), 360).to_image();
+            image::imageops::replace(&mut cells, &cell, 0, i64::from(row * 360));
+        }
+        cells
+    }
+
     /// The rows of each map that differ between the two drawings, as (map name, first, last) on a 360 px stamp row
-    /// for a postage page and on the whole map otherwise.
+    /// for a postage page and on the whole map otherwise. A postage page drawn taller the second time is compared
+    /// under its stamps' headers (under_the_same_header_rows).
     fn differing_rows(a: &[(String, image::RgbaImage)], b: &[(String, image::RgbaImage)]) -> Vec<(String, Option<(u32, u32)>)> {
         assert_eq!(a.iter().map(|m| &m.0).collect::<Vec<_>>(), b.iter().map(|m| &m.0).collect::<Vec<_>>());
         a.iter().zip(b).map(|((name, x), (_, y))| {
+            let y = &under_the_same_header_rows(name, x, y);
             assert_eq!(x.dimensions(), y.dimensions(), "{name}");
             let rows: Vec<u32> = x.enumerate_pixels().zip(y.pixels()).filter(|((_, _, p), q)| p != q)
                 .map(|((_, row, _), _)| if name.contains("postage") { row % 360 } else { row }).collect();
@@ -1981,5 +2500,103 @@ mod rain_period_titles {
         assert_eq!(field_words("rain_total", at, None).0, "forecast precipitation");
         assert_eq!(field_words("rain_total", at, Some("2026-12-14_00:00:00")).0, "forecast precipitation");
         assert_eq!(field_words("rain_total", at, Some("not a time")).0, "forecast precipitation");
+    }
+}
+
+#[cfg(test)]
+mod percentile_tests {
+    use super::*;
+
+    #[test]
+    fn percentile_slugs_and_titles_read_as_the_site_names_them() {
+        assert_eq!(percentile_token(10.0), "10");
+        assert_eq!(percentile_token(2.5), "2p5");
+        assert_eq!(percentile_title(10.0, "1 h precipitation", "in"), "Ensemble 10th percentile 1 h precipitation (in)");
+        assert_eq!(percentile_title(25.0, "wind gust", "kt"), "Ensemble 25th percentile wind gust (kt)");
+        assert_eq!(percentile_title(50.0, "10 m wind speed", "kt"), "Ensemble median 10 m wind speed (kt)");
+        assert_eq!(percentile_title(1.0, "x", "u"), "Ensemble 1st percentile x (u)");
+        assert_eq!(percentile_title(92.0, "x", "u"), "Ensemble 92nd percentile x (u)");
+        assert_eq!(percentile_title(13.0, "x", "u"), "Ensemble 13th percentile x (u)");
+        assert!(ABI.split('\t').any(|token| token == "percentile"));
+        assert_eq!(PERCENTILE_MARKER, "gpuwm.ensemble-percentile.v1");
+    }
+}
+
+#[cfg(test)]
+mod stamp_cell_tests {
+    use super::*;
+
+    /// A stamp's cell on its page.
+    const CELL: (u32, u32) = (480, 360);
+
+    /// A stamp drawn as the renderer has drawn it since 3.0.16, where a header its rows would cut is laid out whole
+    /// on 64 more rows and nothing is said: a title too long for its row adds `title` such rows whatever the line,
+    /// and a line longer than `room` characters adds one more. It writes the PNG it stands for.
+    fn whole_header_stamp<'a>(title: u32, room: usize, path: &'a Path, drawn: &'a std::cell::RefCell<Vec<String>>)
+            -> impl Fn((String, String)) -> Result<PathBuf, String> + 'a {
+        move |(left, _)| {
+            let height = CELL.1 + 64 * (title + u32::from(left.len() > room));
+            image::RgbaImage::from_pixel(CELL.0, height, image::Rgba([246, 248, 250, 255]))
+                .save(path).map_err(|e| e.to_string())?;
+            drawn.borrow_mut().push(left);
+            Ok(path.to_path_buf())
+        }
+    }
+
+    #[test] fn a_stamp_takes_the_longest_line_that_keeps_its_cell() {
+        let dir = std::env::temp_dir().join(format!("rw-stamp-cell-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stamp.png");
+        let lines = stamp_member_lines("2026-12-08_01:00:00", Some("Init 8 Dec 00Z"));
+        assert_eq!(lines[0], "Init 8 Dec 00Z | Valid Tue 8 Dec 01Z");
+        let (first, last) = (lines[0].clone(), lines[lines.len() - 1].clone());
+        let size = |result: Result<PathBuf, String>| image::image_dimensions(result.unwrap()).unwrap();
+        // The family's first line outgrows the cell and the shortest does not: the second keeps it, nothing is said,
+        // and the next stamp starts there.
+        let (drawn, mut cut) = (std::cell::RefCell::new(Vec::new()), 0);
+        let (result, said) = advisory::hold(|| stamp_lines(&mut cut, &lines, whole_header_stamp(0, lines[1].len(), &path, &drawn)));
+        assert!(said.is_empty(), "{said:?}");
+        assert_eq!((cut, drawn.borrow().clone()), (1, vec![first.clone(), last.clone(), lines[1].clone()]));
+        assert_eq!(size(result), CELL);
+        let result = stamp_lines(&mut cut, &lines, whole_header_stamp(0, lines[1].len(), &path, &drawn));
+        assert_eq!((size(result), drawn.borrow().len(), drawn.borrow()[3].clone()), (CELL, 4, lines[1].clone()));
+        // A title laid out on more rows whatever the line: no line keeps the cell, and the stamp keeps the longest line
+        // that leaves it no taller than the shortest does (the second; the first adds a row of its own).
+        let (drawn, mut cut) = (std::cell::RefCell::new(Vec::new()), 0);
+        let result = stamp_lines(&mut cut, &lines, whole_header_stamp(1, lines[1].len(), &path, &drawn));
+        assert_eq!(size(result), (CELL.0, CELL.1 + 64));
+        assert_eq!((cut, drawn.borrow().clone()), (1, vec![first.clone(), last.clone(), lines[1].clone(), lines[1].clone()]));
+        // The same title with every line short enough: the first line is kept, and the next stamp keeps it too.
+        let (drawn, mut cut) = (std::cell::RefCell::new(Vec::new()), 0);
+        let result = stamp_lines(&mut cut, &lines, whole_header_stamp(1, usize::MAX, &path, &drawn));
+        assert_eq!(size(result), (CELL.0, CELL.1 + 64));
+        assert_eq!((cut, drawn.borrow().clone()), (0, vec![first.clone(), last.clone(), first.clone()]));
+        let result = stamp_lines(&mut cut, &lines, whole_header_stamp(1, usize::MAX, &path, &drawn));
+        assert_eq!((size(result), cut, drawn.borrow()[5].clone()), ((CELL.0, CELL.1 + 64), 0, first.clone()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test] fn a_page_of_cell_sized_stamps_is_drawn_as_before_and_a_taller_stamp_loses_no_row() {
+        let stamp = |shade: u8, height: u32| image::RgbaImage::from_fn(STAMP.0, height, |x, y| {
+            image::Rgba([shade, (x % 251) as u8, (y % 241) as u8, 255])
+        });
+        let stamps: Vec<_> = (0..6u8).map(|k| stamp(40 * k, STAMP.1)).collect();
+        // The page as it was drawn before: each stamp at its 480 x 360 step.
+        let mut before = postage_page(4, 2, STAMP, &stamps[0]);
+        for (k, s) in stamps.iter().enumerate() {
+            image::imageops::overlay(&mut before, s, (k % 4 * 480) as i64, (k / 4 * 360) as i64);
+        }
+        assert!(postage_sheet(4, 2, &stamps).unwrap() == before);
+        // One stamp 64 rows taller: every cell is 424 rows, each stamp at its cell's bottom, every pixel on the page.
+        let mut tall = stamps.clone();
+        tall[1] = stamp(77, STAMP.1 + 64);
+        let page = postage_sheet(4, 2, &tall).unwrap();
+        assert_eq!((page.width(), page.height()), (1920, 2 * 424));
+        for (k, s) in tall.iter().enumerate() {
+            let (left, top) = ((k % 4) as u32 * 480, (k / 4) as u32 * 424 + 424 - s.height());
+            assert!((0..s.height()).all(|y| (0..s.width()).all(|x| page.get_pixel(left + x, top + y) == s.get_pixel(x, y))),
+                    "stamp {k} whole on the page");
+        }
+        assert!(postage_sheet(4, 2, &[]).is_none());
     }
 }

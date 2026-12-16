@@ -8,7 +8,9 @@ contracts, :mod:`gpuwm.offline_child_run` driver).  Two child modes:
   ``[grid]``/``[dynamics]``/``[run]`` RunConfig TOML with
   ``specified=true``, ``nested=false``.
 * ``--point LAT,LON``: the child is derived -- geometry from the parent
-  projection (nearest parent mass point, centered footprint, dx and dt
+  projection (footprint centred on the point's parent mass position as
+  WPS centres a domain, or a parent strip's own placement for the same
+  point; dx and dt
   divided by ``--ratio``), physics inherited verbatim from the parent's
   gpuwm restart evidence, and the extent either given (``--child-size``,
   shrunk to the parent's interior when a drawn box reaches past it) or
@@ -522,19 +524,142 @@ def _nearest_parent_index(lat_field, lon_field, lat: float,
     return int(j), int(i)
 
 
-def _centered_placement(parent, *, j0: int, i0: int, ratio: int,
+#: A point this close to a rounding tie, in parent cells, is taken to sit
+#: on it, and the tie rounds up (the higher start).  A centre put on a
+#: parent mass point or cell edge by construction then rounds the same way
+#: whatever noise it carries: a parent mass point handed in as a planning
+#: point (3.0.15's rule maps a mass point under an even span to exactly
+#: this tie, and gave the higher start), a parent's own CEN_LAT/CEN_LON, a
+#: child centre read back from its placement.  The noise is a few tenths of
+#: a metre: a point written with 5 decimals is within 0.56 m of where it
+#: was meant per axis, and float32 XLAT/XLONG resolve about 0.4 m.  One
+#: hundredth of a cell holds that for parents down to about 110 m spacing,
+#: and moves no other point's child by more than 1 % of a parent cell.
+PLACEMENT_TIE_CELLS = 1.0e-2
+
+
+def _fractional_parent_index(lat_field, lon_field, lat: float,
+                             lon: float) -> tuple[float, float]:
+    """Where a point sits on the parent mass lattice: 0-based (j, i).
+
+    The answer WPS's ``latlon_to_ij`` gives (fractional mass-grid
+    coordinates), found without the projection, so a parent of any
+    projection, a rotated or global one included, answers the same way:
+    the nearest mass point (:func:`_nearest_parent_index`), then Newton on
+    the bilinear interpolation of the parent's own coordinates, taken on
+    the plane tangent to the sphere at the point (gnomonic, so neither the
+    antimeridian nor a pole is a special case).
+
+    The nearest mass point alone is not enough to centre a child whose
+    span is an even number of parent cells: such a child is centred on a
+    cell EDGE, and which edge is nearest depends on where in the cell the
+    point is.  Rounding through the nearest mass point put the child one
+    parent row off for every point on the low side of its cell.
+    """
+    lat_field = np.asarray(lat_field, dtype=np.float64)
+    lon_field = np.asarray(lon_field, dtype=np.float64)
+    j0, i0 = _nearest_parent_index(lat_field, lon_field, lat, lon)
+    ny, nx = lat_field.shape
+    if ny < 2 or nx < 2:
+        return float(j0), float(i0)
+    phi, lam = math.radians(float(lat)), math.radians(float(lon))
+    target = np.array([math.cos(phi) * math.cos(lam),
+                       math.cos(phi) * math.sin(lam), math.sin(phi)])
+    east = np.array([-math.sin(lam), math.cos(lam), 0.0])
+    north = np.array([-math.sin(phi) * math.cos(lam),
+                      -math.sin(phi) * math.sin(lam), math.cos(phi)])
+
+    def plane(j: int, i: int) -> np.ndarray:
+        la = math.radians(lat_field[j, i])
+        lo = math.radians(lon_field[j, i])
+        v = np.array([math.cos(la) * math.cos(lo),
+                      math.cos(la) * math.sin(lo), math.sin(la)])
+        return np.array([v @ east, v @ north]) / float(v @ target)
+
+    y, x = float(j0), float(i0)
+    for _ in range(20):
+        jc = min(max(int(math.floor(y)), 0), ny - 2)
+        ic = min(max(int(math.floor(x)), 0), nx - 2)
+        s, t = x - ic, y - jc
+        p00, p10 = plane(jc, ic), plane(jc, ic + 1)
+        p01, p11 = plane(jc + 1, ic), plane(jc + 1, ic + 1)
+        here = ((1 - s) * (1 - t) * p00 + s * (1 - t) * p10
+                + (1 - s) * t * p01 + s * t * p11)
+        d_s = (1 - t) * (p10 - p00) + t * (p11 - p01)
+        d_t = (1 - s) * (p01 - p00) + s * (p11 - p10)
+        try:
+            step = np.linalg.solve(np.column_stack((d_s, d_t)), -here)
+        except np.linalg.LinAlgError:
+            # A degenerate parent lattice (repeated coordinates): the
+            # nearest mass point is all it can say.
+            return float(j0), float(i0)
+        x += float(step[0])
+        y += float(step[1])
+        if max(abs(float(step[0])), abs(float(step[1]))) < 1e-12:
+            break
+    return y, x
+
+
+def _origin_centre(parent, origin, *, ratio: int, child_size):
+    """The centre of a child whose south-west corner is ``origin``.
+
+    0-based fractional parent position ``(j0, i0)``, which
+    :func:`_centered_placement` maps back to exactly ``origin``, and the
+    latitude and longitude there (bilinear in the parent's own XLAT/XLONG)
+    for the messages and the child's clock.
+    """
+    parts = [int(p) for p in str(child_size).split(",")]
+    child_nx, child_ny = parts[0], parts[1] if len(parts) > 1 else parts[0]
+    i0 = origin[0] - 1 + (child_nx // ratio - 1) / 2.0
+    j0 = origin[1] - 1 + (child_ny // ratio - 1) / 2.0
+    lat_field = np.asarray(parent["xlat"], dtype=np.float64)
+    lon_field = np.asarray(parent["xlong"], dtype=np.float64)
+    ny, nx = lat_field.shape
+    jc = min(max(int(math.floor(j0)), 0), max(ny - 2, 0))
+    ic = min(max(int(math.floor(i0)), 0), max(nx - 2, 0))
+    t, s = j0 - jc, i0 - ic
+    j1, i1 = min(jc + 1, ny - 1), min(ic + 1, nx - 1)
+
+    def at(field):
+        return float((1 - s) * (1 - t) * field[jc, ic] + s * (1 - t) * field[jc, i1]
+                     + (1 - s) * t * field[j1, ic] + s * t * field[j1, i1])
+
+    lon00 = lon_field[jc, ic]
+    unwrapped = lon00 + (lon_field - lon00 + 180.0) % 360.0 - 180.0
+    lon = (at(unwrapped) + 180.0) % 360.0 - 180.0
+    return j0, i0, at(lat_field), lon
+
+
+def _centered_placement(parent, *, j0: float, i0: float, ratio: int,
                         child_nx: int, child_ny: int) -> OfflineChildPlacement:
-    """Center a ``child_nx x child_ny`` footprint on parent point (j0,i0)."""
+    """Center a ``child_nx x child_ny`` footprint on parent position (j0,i0).
+
+    ``(j0, i0)`` is 0-based in parent mass coordinates and may be
+    fractional (:func:`_fractional_parent_index`).  WPS and WRF put a
+    domain's centre at ``e_we/2`` in its own mass coordinates (WPS
+    ``geogrid/src/gridinfo_module.F``: ``known_x = ixdim(1) / 2.``; WRF
+    ``share/mediation_nest_move.F``: ``dc_i = (ide-ids+1)/2.``) and a
+    nest's south-west corner on the parent's staggered point
+    ``i_parent_start`` (``parent_ll_x = real(i_parent_start)``), so a
+    child ``span`` parent cells wide is centred at 1-based parent mass
+    coordinate ``i_parent_start - 1/2 + span/2``.  The start is the whole
+    number that puts that centre nearest the point: the nearest cell edge
+    for an even span, the nearest mass point for an odd one.
+    """
     if child_nx % ratio or child_ny % ratio:
         raise OfflineChildContractError(
             f"child extent {child_nx}x{child_ny} must be a multiple of the "
             f"refinement ratio {ratio}")
     span_i = child_nx // ratio
     span_j = child_ny // ratio
-    # Round half up (not banker's): a half-cell-ambiguous center resolves
-    # deterministically toward the higher parent index.
-    i_start = int(math.floor(i0 + 1 - (span_i - 1) / 2.0 + 0.5))
-    j_start = int(math.floor(j0 + 1 - (span_j - 1) / 2.0 + 0.5))
+    # Round half up (not banker's), WRF's own INT(x+.5)
+    # (mediation_nest_move.F): a point exactly between two placements (a
+    # mass point under an even span, a cell edge under an odd one)
+    # resolves deterministically toward the higher parent index.
+    i_start = int(math.floor(i0 + 1 - (span_i - 1) / 2.0 + 0.5
+                             + PLACEMENT_TIE_CELLS))
+    j_start = int(math.floor(j0 + 1 - (span_j - 1) / 2.0 + 0.5
+                             + PLACEMENT_TIE_CELLS))
     return OfflineChildPlacement(
         parent_nx=int(parent["nx"]), parent_ny=int(parent["ny"]),
         child_nx=int(child_nx), child_ny=int(child_ny),
@@ -1369,13 +1494,52 @@ def derived_child_config_path(outdir: Path, *, dry_run: bool) -> Path:
     return outdir / DERIVED_CHILD_CONFIG_NAME
 
 
-def _render_child_toml(config: dict, *, tiles_mode: str | None = None) -> str:
+def _derivation_header(*, point: str | None, origin: tuple | None,
+                       child_size: str | None, ratio: int, start: tuple,
+                       physics: str, strip_placement: bool = False) -> list:
+    """The comment lines a derived child config opens with: how it was derived.
+
+    The flags that placed the child, the parent start they gave, and the
+    physics line the door prints.  Breakage prevented: 3.0.16's first
+    candidate wrote "derived by `gpuwm downscale --point`" on a config
+    derived at an explicit corner (``--i/--j-parent-start --child-size``, no
+    ``--point``), so the file named a route that never ran.
+    """
+    import textwrap
+
+    if origin is None:
+        route = "centred on a point"
+        flags = f"--point {point}"
+    else:
+        route = "at an explicit parent origin"
+        flags = f"--i-parent-start {origin[0]} --j-parent-start {origin[1]}"
+    if child_size is not None:
+        flags += f" --child-size {child_size}"
+    flags += f" --ratio {ratio}"
+    prose = (f"parent start ({start[0]}, {start[1]})"
+             + (", the placement of the parent strip written for that point"
+                if strip_placement else "")
+             + f". child physics: {physics}; every other setting from the "
+             "parent's restart evidence, geometry rescaled by the refinement "
+             "ratio. A run takes its placement from "
+             "--i-parent-start/--j-parent-start, not from this file.")
+    return ([f"# derived by `gpuwm downscale` {route}:", f"#   {flags}"]
+            + ["# " + line for line in textwrap.wrap(
+                prose, 77, break_long_words=False, break_on_hyphens=False)])
+
+
+def _render_child_toml(config: dict, *, tiles_mode: str | None = None,
+                       header: list | None = None) -> str:
     """Render one derived RunConfig as a legacy [grid]/[run] TOML.
 
     ``tiles_mode`` appends the ``[tiles]`` block ``--tiles`` asked for.  Only
     the mode is written: the tiling itself is :mod:`tilestream.autoplan`'s
     answer for the card in front of the run, and a derived config that pinned
     ``tile_nx``/``nbuffers`` would carry this machine's plan to the next one.
+
+    ``header`` is the opening comment, :func:`_derivation_header`'s answer
+    for the door that derived the config; without it the comment names no
+    route.
     """
     from dataclasses import fields
 
@@ -1407,9 +1571,11 @@ def _render_child_toml(config: dict, *, tiles_mode: str | None = None) -> str:
         raise ValueError(f"cannot render config value {item!r}")
 
     grid_keys = ("nx", "ny", "nz", "dx", "dy", "ztop")
-    lines = ["# derived by `gpuwm downscale --point`: parent physics",
-             "# inherited verbatim from restart evidence, geometry",
-             "# rescaled by the refinement ratio.", "", "[grid]"]
+    if header is None:
+        header = ["# derived by `gpuwm downscale`: parent physics",
+                  "# inherited verbatim from restart evidence, geometry",
+                  "# rescaled by the refinement ratio."]
+    lines = [*header, "", "[grid]"]
     for key in grid_keys:
         if key in config:
             lines.append(f"{key} = {value(config[key])}")
@@ -1674,6 +1840,25 @@ class _OutputReservation:
         self.owner = ownership.held_claim(output_owner_path(outdir))
         return resolved
 
+    def adopt(self, outdir: Path) -> Path:
+        """Claim the folder of a STOPPED child, for ``--restart``.
+
+        The one folder this command writes into without having created
+        it: the child it continues is already there.  Only its owner file
+        is taken (:func:`gpuwm.offline_child_resume.claim_stopped_child`,
+        which refuses a folder that holds no stopped child or whose child
+        is still running), and nothing is ever removed on a refusal:
+        :attr:`path` stays ``None``, so :meth:`release` leaves the folder
+        exactly as the stop left it and :meth:`finish` gives the owner
+        file back.
+        """
+        from gpuwm.offline_child_resume import claim_stopped_child
+
+        self.owner = claim_stopped_child(outdir, flag="--out")
+        self.path = None
+        self.created = False
+        return Path(outdir).resolve()
+
     def hand_off(self) -> None:
         """The run owns the directory now; its partial output is evidence.
 
@@ -1696,6 +1881,67 @@ class _OutputReservation:
             self.owner = None
 
 
+def _refuse_point_with_starts(args) -> None:
+    """``--point`` and an explicit start both place the child: one, not both.
+
+    Breakage prevented: 3.0.15 read ``--point`` and dropped the starts
+    without a word, so a runner that passed WPS's origin beside a planning
+    point ran wherever the point's rounding put the child.
+    """
+    starts = [flag for flag, value in (
+        ("--i-parent-start", getattr(args, "i_parent_start", None)),
+        ("--j-parent-start", getattr(args, "j_parent_start", None)))
+        if value is not None]
+    if getattr(args, "point", None) is not None and starts:
+        # Two subjects for "both": --point and the start(s), however many
+        # starts were given.
+        named = (f"the starts ({'/'.join(starts)})" if len(starts) > 1
+                 else f"the start ({starts[0]})")
+        raise OfflineChildContractError(
+            f"--point and {named} both place the child: --point "
+            "centres it on a point, the starts give its south-west corner. "
+            "Pass one of them: with --child-size and no --point, "
+            "--i-parent-start/--j-parent-start derive the child at exactly "
+            "that corner")
+
+
+def _require_same_derived_child(path: Path, derived_text: str) -> None:
+    """Refuse a ``--restart`` whose flags derive another child than ``path``.
+
+    The stopped child's ``child.toml`` is the configuration its checkpoints
+    were written under.  The flags of the continuing command must derive
+    that same file; one that differs is a different child, and its
+    checkpoint would be refused at restore anyway, after the whole parent
+    archive had been interpolated.  Said here instead, naming the first
+    line that differs.
+    """
+    import hashlib
+
+    try:
+        recorded = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise OfflineChildContractError(
+            f"--restart: {path} is missing, so the configuration the stopped "
+            "child ran on cannot be compared with the one these flags "
+            "derive; nothing to continue from") from None
+    if recorded == derived_text:
+        return
+    first = next(
+        (f"line {number}: {old.strip()!r} there, {new.strip()!r} now"
+         for number, (old, new) in enumerate(
+             zip(recorded.splitlines() + [""] * 1_000,
+                 derived_text.splitlines() + [""] * 1_000), start=1)
+         if old != new),
+        "the files differ")
+    raise OfflineChildContractError(
+        f"--restart continues the child in {path.parent}, and these flags "
+        f"derive a different child than the one it ran "
+        f"({path.name} sha256 "
+        f"{hashlib.sha256(recorded.encode('utf-8')).hexdigest()[:12]}, "
+        f"derived {hashlib.sha256(derived_text.encode('utf-8')).hexdigest()[:12]}; "
+        f"{first}).  Repeat the stopped command's own flags with --restart.")
+
+
 def downscale_main(args) -> int:
     """``gpuwm downscale``, with its output reservation held transactionally."""
 
@@ -1708,6 +1954,7 @@ def downscale_main(args) -> int:
     # to start from silence or it would override a written statement
     # without a word (gpuwm.offline_child.reset_resolution_notices).
     reset_resolution_notices()
+    _refuse_point_with_starts(args)
     reservation = _OutputReservation()
     warnings: list[dict] = []
     from gpuwm.offline_child_run import stop_on_signal
@@ -1722,6 +1969,14 @@ def downscale_main(args) -> int:
         # and a child already running records its stop.
         with stop_on_signal(), collect_warnings(warnings):
             if getattr(args, "follow", None) is not None:
+                if getattr(args, "restart", None) is not None:
+                    # A following child is a chain of segments, each its
+                    # own child folder; continuing one segment is not
+                    # continuing the chain, so the chain is run again.
+                    raise OfflineChildContractError(
+                        "--restart continues one stopped child; a following "
+                        "child (--follow) is a chain of segments and is run "
+                        "again from its start")
                 from gpuwm.moving_downscale import moving_downscale_main
 
                 return moving_downscale_main(args)
@@ -1869,6 +2124,14 @@ def _downscale_main(args, reservation: _OutputReservation,
     # would be a promise the finalize render does not keep.
     render_products = _admit_render_products(
         render_products, dry_run=bool(args.dry_run))
+    # --restart continues the stopped child already in --out
+    # (gpuwm.offline_child_resume); a plan review plans a NEW child, so the
+    # two together would review a run that is not the one continued.
+    restart = getattr(args, "restart", None)
+    if restart is not None and args.dry_run:
+        raise OfflineChildContractError(
+            "--restart continues the child already in --out and --dry-run "
+            "plans a new one; drop one of them")
     # How many checkpoint sets the child keeps: --keep-checkpoints, else
     # the run-plan knob when it is set, else one.  Settled here so the plan
     # prices the disk on the answer the run is handed.
@@ -1950,6 +2213,7 @@ def _downscale_main(args, reservation: _OutputReservation,
 
     outdir_reserved = False
     child_physics = None
+    point_placement = None
     if args.child_config is not None:
         if args.point is not None:
             raise OfflineChildContractError(
@@ -1990,27 +2254,55 @@ def _downscale_main(args, reservation: _OutputReservation,
         sizing_receipt = _sizing_receipt(sizing)
         ratio = int(args.ratio)
         i_start, j_start = int(args.i_parent_start), int(args.j_parent_start)
-        if not args.dry_run:
+        if restart is not None:
+            # The stopped child's own folder, claimed rather than created.
+            reservation.adopt(Path(args.out))
+            outdir_reserved = True
+        elif not args.dry_run:
             # RESERVED AT THE FRONT DOOR, not inside the runner: this
             # route used to discover an --out collision after the CUDA
             # import and after the whole parent archive had been read,
             # which is as late as the discovery could possibly be made.
             reservation.claim(Path(args.out))
             outdir_reserved = True
-    elif args.point is not None:
+    elif args.point is not None or (args.i_parent_start is not None
+                                    or args.j_parent_start is not None):
+        # An explicit corner derives the child exactly there: placement,
+        # strip matching and terrain all use it, so a runner holding WPS's
+        # origin never depends on how a point rounds.
+        origin = None
+        if args.point is None:
+            missing = [flag for flag, value in (
+                ("--i-parent-start", args.i_parent_start),
+                ("--j-parent-start", args.j_parent_start),
+                ("--child-size", args.child_size)) if value is None]
+            if missing:
+                raise OfflineChildContractError(
+                    "a child derived at an explicit corner needs "
+                    "--i-parent-start, --j-parent-start and --child-size "
+                    f"(missing {', '.join(missing)}): the corner says where "
+                    "the child starts, not how large it is")
+            origin = (int(args.i_parent_start), int(args.j_parent_start))
         if args.parent_restart is None:
             raise OfflineChildContractError(
-                "--point derivation inherits the child physics from the "
+                ("--point" if origin is None else "an explicit-corner")
+                + " derivation inherits the child physics from the "
                 "parent's gpuwm restart evidence; stock-WRF parents need "
                 "an explicit --child-config")
         if parent_header is None:
             parent_header = read_restart_header(Path(args.parent_restart))
         parent_config = dict(parent_header["config"])
         parent = _parent_geometry(frames[0])
-        lat, lon = _parse_point(args.point)
-        j0, i0 = _nearest_parent_index(
-            parent["xlat"], parent["xlong"], lat, lon)
         ratio = int(args.ratio if args.ratio is not None else 3)
+        if origin is None:
+            lat, lon = _parse_point(args.point)
+            # Where the point is IN its parent cell, not only which cell:
+            # an even-span child is centred on the cell edge nearest the point.
+            j0, i0 = _fractional_parent_index(
+                parent["xlat"], parent["xlong"], lat, lon)
+        else:
+            j0, i0, lat, lon = _origin_centre(
+                parent, origin, ratio=ratio, child_size=args.child_size)
         # THE CHILD'S PHYSICS, chosen before the child is sized: a suite
         # with more transported species prices a larger state.
         parent_config, child_profile, physics_basis = child_physics_config(
@@ -2053,9 +2345,12 @@ def _downscale_main(args, reservation: _OutputReservation,
             # measured one under --auto-vram, the declared one otherwise.
             memory_basis = ("measured-local" if sizing.measured
                             else "explicit-size")
-            child_nx, child_ny = _fit_requested_extent(
-                parent, j0=j0, i0=i0, ratio=ratio,
-                child_nx=child_nx, child_ny=child_ny, lat=lat, lon=lon)
+            if origin is None:
+                child_nx, child_ny = _fit_requested_extent(
+                    parent, j0=j0, i0=i0, ratio=ratio,
+                    child_nx=child_nx, child_ny=child_ny, lat=lat, lon=lon)
+            # An explicit corner is never moved or shrunk to fit: the
+            # placement below refuses it, naming the starts that fit.
         else:
             child_nx, memory_estimate = _fit_child_size(
                 parent, parent_config, j0=j0, i0=i0, ratio=ratio,
@@ -2069,11 +2364,33 @@ def _downscale_main(args, reservation: _OutputReservation,
                    if sizing.measured else {}))
             child_ny = child_nx
             memory_basis = "measured-local" if sizing.measured else "capacity"
-        placement = _centered_placement(
-            parent, j0=j0, i0=i0, ratio=ratio,
-            child_nx=child_nx, child_ny=child_ny)
+        if origin is None:
+            placement = _centered_placement(
+                parent, j0=j0, i0=i0, ratio=ratio,
+                child_nx=child_nx, child_ny=child_ny)
+        else:
+            if child_nx % ratio or child_ny % ratio:
+                raise OfflineChildContractError(
+                    f"child extent {child_nx}x{child_ny} must be a multiple "
+                    f"of the refinement ratio {ratio}")
+            placement = OfflineChildPlacement(
+                parent_nx=int(parent["nx"]), parent_ny=int(parent["ny"]),
+                child_nx=int(child_nx), child_ny=int(child_ny),
+                parent_grid_ratio=int(ratio), i_parent_start=origin[0],
+                j_parent_start=origin[1])
         from gpuwm.parent_strip import (
-            aligned_interval, point_boundary_clocks, point_child_step, strip_candidate)
+            aligned_interval, point_boundary_clocks, point_child_step,
+            point_strip_placement, strip_candidate)
+        if origin is None:
+            # A strip written for this point under another rounding (a WPS
+            # origin from an outside runner, or 3.0.15's --strip-point)
+            # serves it: the child takes the strip's placement, terrain and
+            # all, and says so.  A strip written for another place is not
+            # adopted, and select_strip below names what differs.  An
+            # explicit corner is matched exactly.
+            point_placement = placement
+            placement = point_strip_placement(
+                choice, contract, placement, (j0, i0), point=(lat, lon))
         candidate = strip_candidate(choice, contract, placement)
         if candidate is None:
             _validate_child_window(run_seconds, window_seconds)
@@ -2129,28 +2446,50 @@ def _downscale_main(args, reservation: _OutputReservation,
         outdir = Path(args.out)
         child_config = derived_child_config_path(
             outdir, dry_run=bool(args.dry_run))
-        if child_config.parent == outdir:
-            # The run's own output root, reserved HERE and by the same
-            # never-adopt rule the runner applies, so the config that
-            # describes the run lands INSIDE it instead of beside it.
-            reservation.claim(outdir)
-            outdir_reserved = True
-        else:
-            child_config.parent.mkdir(parents=True, exist_ok=True)
         # The geography the child is built on travels in its own config,
         # so the config in the run folder says which terrain it ran on and
         # the runner door reads the same answer.
-        child_config.write_text(
+        i_start, j_start = placement.i_parent_start, placement.j_parent_start
+        strip_placed = origin is None and (i_start, j_start) != (
+            point_placement.i_parent_start, point_placement.j_parent_start)
+        derived_text = (
             _render_child_toml(
                 _with_parent_epssm_label(merged, parent_header),
-                tiles_mode=args.tiles)
-            + _derived_static_table(args),
-            encoding="utf-8", newline="\n")
-        i_start, j_start = placement.i_parent_start, placement.j_parent_start
+                tiles_mode=args.tiles,
+                header=_derivation_header(
+                    point=args.point, origin=origin,
+                    child_size=args.child_size, ratio=ratio,
+                    start=(i_start, j_start),
+                    physics=(child_profile or "inherited from the parent")
+                    + f" ({physics_basis})",
+                    strip_placement=strip_placed))
+            + _derived_static_table(args))
+        if restart is not None:
+            # A RESTART continues the child this folder was run on, so the
+            # configuration these flags derive must be that child's, byte
+            # for byte: the file is compared, never rewritten.  Any flag
+            # that moved the grid, the clock or the physics is refused
+            # here, before the parent archive is interpolated.
+            reservation.adopt(outdir)
+            outdir_reserved = True
+            _require_same_derived_child(child_config, derived_text)
+        else:
+            if child_config.parent == outdir:
+                # The run's own output root, reserved HERE and by the same
+                # never-adopt rule the runner applies, so the config that
+                # describes the run lands INSIDE it instead of beside it.
+                reservation.claim(outdir)
+                outdir_reserved = True
+            else:
+                child_config.parent.mkdir(parents=True, exist_ok=True)
+            child_config.write_text(derived_text, encoding="utf-8",
+                                    newline="\n")
         print(f"gpuwm downscale: derived child {child_nx}x{child_ny} at "
               f"dx={merged['dx']:g} m (ratio {ratio}) centered on "
-              f"({lat:g}, {lon:g}); parent start ({i_start}, {j_start}); "
-              f"wrote {child_config}")
+              f"({lat:g}, {lon:g}); parent start ({i_start}, {j_start})"
+              + (" as given" if origin is not None else "")
+              + (f"; matches {child_config}" if restart is not None
+                 else f"; wrote {child_config}"))
         print("gpuwm downscale: child physics: "
               + (child_profile or "inherited from the parent")
               + f" ({physics_basis})")
@@ -2161,7 +2500,8 @@ def _downscale_main(args, reservation: _OutputReservation,
                   f"to {outdir / DERIVED_CHILD_CONFIG_NAME}")
     else:
         raise OfflineChildContractError(
-            "pass --child-config TOML or --point LAT,LON")
+            "pass --child-config TOML, --point LAT,LON, or "
+            "--i-parent-start/--j-parent-start with --child-size")
 
     from gpuwm.config import soil_layer_count
     # The config that will actually be RUN, resolved through the one
@@ -2239,9 +2579,10 @@ def _downscale_main(args, reservation: _OutputReservation,
                          parent_step=parent_step, child_step=exact_child_step)
     if strip is None:
         _validate_child_window(cfg.run_seconds, window_seconds)
+    from gpuwm.offline_edge import child_transport
     cfg, _, edge_summary = plan_boundary_source(
-        strip, cfg, contract.interval_seconds, getattr(args, "child_transport", "linear"),
-        announce=args.dry_run)
+        strip, cfg, contract.interval_seconds, child_transport(args, child_config),
+        source_mp=contract.source_mp_physics, announce=args.dry_run)
     archive_frame_count = len(frames)
     frames = _frames_for_child_window(contract, cfg.run_seconds)
     # The child's clock, refused HERE if it is not a whole number of steps:
@@ -2451,7 +2792,19 @@ def _downscale_main(args, reservation: _OutputReservation,
         # and why (gpuwm.acoustic_adaptation.acoustic_receipt).
         "acoustic_substeps": acoustic_receipt([acoustic]),
         "placement": {"ratio": ratio, "i_parent_start": i_start,
-                      "j_parent_start": j_start},
+                      "j_parent_start": j_start,
+                      # Present only when --point took a parent strip's
+                      # placement: the start the point alone gives.
+                      **({"point_alone": {
+                          "i_parent_start": point_placement.i_parent_start,
+                          "j_parent_start": point_placement.j_parent_start,
+                          "basis": "parent strip placement, same point "
+                                   "within the child's central parent "
+                                   "cells"}}
+                         if point_placement is not None
+                         and (point_placement.i_parent_start,
+                              point_placement.j_parent_start)
+                         != (int(i_start), int(j_start)) else {})},
         "child_surface_from": (None if args.child_surface_from is None
                                else str(args.child_surface_from)),
         "child_surface_required": surface_requirement is not None,
@@ -2648,7 +3001,10 @@ def _downscale_main(args, reservation: _OutputReservation,
         # the place its frames record (on the parent's lattice), so the
         # segments' frames are one moving nest's history.
         simulation_start=getattr(args, "simulation_start", None),
-        history_parent_start=getattr(args, "history_parent_start", None))
+        history_parent_start=getattr(args, "history_parent_start", None),
+        # The stopped child's own checkpoint to continue from, located and
+        # held to this child by the runner (gpuwm.offline_child_resume).
+        restart=restart)
     # From here the directory belongs to the run: a forecast that dies
     # mid-integration leaves frames a reader needs, and a report.json
     # whose `result` is FAIL rather than one claiming it finished.
@@ -2657,8 +3013,10 @@ def _downscale_main(args, reservation: _OutputReservation,
     # Written AFTER the hand-off and BEFORE the child launches: a reader
     # watching the new run directory finds the grid, the price and the
     # cadence there from the first moment, and a refusal that still
-    # released --out never had to account for this file.
-    _write_downscale_plan(plan_path, plan)
+    # released --out never had to account for this file.  A restart keeps
+    # the plan the child was started on: it continues that child.
+    if restart is None:
+        _write_downscale_plan(plan_path, plan)
     # --no-memory-gate reaches the child's own resident admission, which
     # prices the same envelope this plan printed.
     from gpuwm.core.resident_admission import memory_gate_override
@@ -2786,6 +3144,9 @@ def register_cli(subparsers) -> None:
     parser.add_argument("--parent-strip", default="auto", metavar="auto|off|FILE",
                         help="perimeter strip written by the parent. "
                         "Use a matching strip if present, off for frames, or an explicit file. "
+                        "With --point, a strip written for the same point at a neighbouring "
+                        "start is taken with its placement, and the run says so. A refusal "
+                        "names each difference with both values. "
                         "Strips ignore frame hold and transport options.")
     parser.add_argument("--until-strip-end", action="store_true",
                         help="allow a shorter child run ending at the last complete "
@@ -2814,14 +3175,13 @@ def register_cli(subparsers) -> None:
         help="The edge hold follows the parent frame interval by default. "
              "Override the child envelope in km, including a value in "
              "--child-config. Zero disables the hold.")
-    parser.add_argument(
-        "--child-transport", choices=("linear", "steering"), default="linear",
-        help="Interpolate the parent tables linearly (default), or use "
-             "experimental steering to move cloud and precipitation with "
-             "the wind between parent frames. Steering requires zero hold.")
+    from gpuwm.offline_edge import add_transport_argument
+    add_transport_argument(parser)
     parser.add_argument("--child-config", type=Path, default=None,
-                        help="legacy RunConfig TOML for the child "
-                             "(specified=true, nested=false)")
+                        help="Child RunConfig TOML (specified=true, nested=false). "
+                             "Experimental [run] rain_mix6_off=true skips sixth-order "
+                             "rain filtering. Off by default. At 320 m it worsened "
+                             "1 km reflectivity scores in one of two storms.")
     parser.add_argument("--child-config-sha256", default=None,
                         help="require the exact reviewed child configuration bytes")
     parser.add_argument("--physics-profile", default=None, metavar="ID|parent",
@@ -2846,21 +3206,39 @@ def register_cli(subparsers) -> None:
                              "(km_opt 3, default) or tke (km_opt 2)")
     parser.add_argument("--point", default=None, metavar="LAT,LON",
                         help="derive the child around this point instead "
-                             "of --child-config (gpuwm parents only)")
+                             "of --child-config (gpuwm parents only): the "
+                             "start puts the child's centre nearest the "
+                             "point, as WPS centres a domain, a tie rounding "
+                             "to the higher start. Refused with "
+                             "--i-parent-start/--j-parent-start")
     parser.add_argument("--ratio", type=_refinement_ratio, default=None,
                         help="refinement ratio (child-config placement: "
-                             "required; --point default 3)")
+                             "required; a derived child: default 3)")
+    # "explicit parent origin" is the phrase a controller reads from
+    # --help to know this build derives a child at a given corner;
+    # tests/test_downscale_placement.py pins it.
     parser.add_argument("--i-parent-start", type=positive_int, default=None,
                         help="1-based west-east parent index of the "
-                             "child's southwest corner (required with "
-                             "--child-config; --point derives it)")
+                             "child's southwest corner (WPS i_parent_start). "
+                             "Required with --child-config. Without "
+                             "--child-config, with --j-parent-start and "
+                             "--child-size, it is the explicit parent origin: "
+                             "the child is derived at exactly this corner "
+                             "(placement, strip matching, terrain). Refused "
+                             "with --point")
     parser.add_argument("--j-parent-start", type=positive_int, default=None,
                         help="1-based south-north parent index of the "
-                             "child's southwest corner (required with "
-                             "--child-config; --point derives it)")
+                             "child's southwest corner (WPS j_parent_start). "
+                             "Required with --child-config. Without "
+                             "--child-config, with --i-parent-start and "
+                             "--child-size, it is the explicit parent origin: "
+                             "the child is derived at exactly this corner "
+                             "(placement, strip matching, terrain). Refused "
+                             "with --point")
     parser.add_argument("--child-size", type=_child_size_argument, default=None,
                         metavar="NX[,NY]",
-                        help="explicit child extent for --point")
+                        help="explicit child extent for --point or an "
+                             "explicit --i/--j-parent-start corner")
     # THE [tiles] MODE THE CHILD INTEGRATES UNDER.  On --point it is
     # written into the config this command derives; on --child-config it
     # is resolved against the caller's own file
@@ -2979,7 +3357,9 @@ def register_cli(subparsers) -> None:
                              "(CFL, w_max, NaN check; default 60)")
     parser.add_argument("--out", type=Path, required=True,
                         help="create-only output directory for the child "
-                             "run (report.json, wrfout frames, restart)")
+                             "run (report.json, wrfout frames, restart); "
+                             "with --restart, the stopped child's own "
+                             "directory")
     # THE DOOR onto a child that carries its own vertical ladder, on BOTH
     # routes: --point writes the ladder into the config it derives, and
     # --child-config resolves it against the caller's own file
@@ -3017,6 +3397,23 @@ def register_cli(subparsers) -> None:
                              "keeps in --out (default 1, the newest, which "
                              "a downscale from this child binds to); 0 "
                              "keeps every set")
+    parser.add_argument("--restart", default=None, metavar="CHECKPOINT|latest",
+                        help="continue the stopped child already in --out "
+                             "instead of starting a new one: from 'latest', "
+                             "its newest checkpoint that reads whole, or "
+                             "from one gpuwmrst_d0N_*.npz it wrote there. "
+                             "Repeat the stopped command's own flags; a "
+                             "checkpoint of another child, grid, parent "
+                             "archive or physics is refused.  Frames up to "
+                             "the checkpoint are kept, later ones written "
+                             "again, and the forecast is the unbroken "
+                             "run's.  The child needs a checkpoint inside "
+                             "its window: it writes one every "
+                             "restart_interval_s of its configuration "
+                             "(inherited from the parent by --point).  A "
+                             "child split across cards (--devices) and a "
+                             "following child (--follow) are run again "
+                             "from their start")
     parser.add_argument("--no-memory-gate", action="store_true",
                         dest="no_memory_gate",
                         help="run a child whose priced peak envelope exceeds "

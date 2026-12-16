@@ -52,7 +52,7 @@ bl_mynn_version = "gsd_41"
 # table and ran the v4.6.1 surface layer and Thompson.
 [[request]]
 source = "gsl_wrf39_rap"
-recipe_sources = ["rap", "rap-native"]
+recipe_sources = ["rap", "rap13", "rap-native", "rap-native-na"]
 
 [request.defaults]
 mynn_sfclay_variant = "gsl_wrf39"

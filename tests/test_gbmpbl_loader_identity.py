@@ -38,8 +38,10 @@ def test_shared_loader_is_pinned_after_qualified_port_merges():
     # Re-pinned at 3.0.15 E3: cb694668ea (KF-CuP strict compiles WRF's arithmetic) and 9e9ce3ed86 (one stable
     # function per symbol on the direct driver route); the legacy word replays read 0 differing words between
     # 32c0ee8df0 and 885bd9d549 in all three families (source-extension.json).
+    # Re-pinned for 3.0.16: the loader composes the wave-30 kernel forms (closed/ and w30/); the legacy word
+    # replays read 0 differing words between 5f7936cd94 and 130b7a65cc in all three families (source-extension.json).
     root = Path(__file__).resolve().parents[1]
-    assert hashlib.sha256((root / "gpuwm/core/kernels/__init__.py").read_bytes()).hexdigest() == "e4539d9521a88160066fb1fa70b254b02d51ce195dde7b1a2dc6e2706093fe68"
+    assert hashlib.sha256((root / "gpuwm/core/kernels/__init__.py").read_bytes()).hexdigest() == "1331c304b00b38532f13cf52356f5ba037139bce4569b4a694383511e92ee54b"
 
 
 def test_fast_transcendentals_leave_the_strict_replay_image_unchanged(monkeypatch):

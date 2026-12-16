@@ -135,6 +135,9 @@ fn sample_canvas_request(product: &str, title: &str, colorbar: bool) -> MapRende
         wind_streamlines: Vec::new(),
         semantics: None,
         empty_note: None,
+        line_key: Vec::new(),
+        member_plan: None,
+        fill_title: None,
     }
 }
 
@@ -151,7 +154,8 @@ fn render_png_emits_valid_nonempty_image() {
         .unwrap()
         .to_rgba8();
     assert_eq!(image.width(), 320);
-    assert_eq!(image.height(), 240);
+    // A source label the 320 px header would cut is laid out whole on rows of its own, and the canvas grows by them.
+    assert!(image.height() >= 240);
 
     let non_white = image
         .pixels()

@@ -133,9 +133,8 @@ def launch_hailcast(version, profiles, ht, dur, outputs, nx, ny, nz, workspace):
         raise ValueError(f"HAILCAST workspace must hold C-contiguous float32 {shape}, "
                          f"got {workspace.dtype} {workspace.shape}: a short workspace "
                          "would let threads write past their column slices")
-    from gpuwm.core.kernels import get_kernel
     threads = shape[2]
-    get_kernel("hail", HAILCAST_KERNELS[version])(
+    _kernel(HAILCAST_KERNELS[version])(
         (threads // HAILCAST_BLOCK,), (HAILCAST_BLOCK,),
         (*profiles, ht, dur, *outputs,
          np.int32(nx), np.int32(ny), np.int32(nz), workspace))
@@ -163,10 +162,19 @@ def initialize(state, cfg):
     for slot, shape in scratch_shapes(cfg).items():
         state.scratch(shape, slot)
 
+def _kernel(name):
+    """A kernel of hail.cu; under ``ARWEN_PLUS`` (experimental, opt-in) its binary32 form."""
+    from gpuwm.core import arwen_plus
+    if arwen_plus.on("ARWEN_PLUS_RADIATION"):
+        from gpuwm.core.arwen_plus_acoustic import get_hail_f32_kernel
+        return get_hail_f32_kernel(name)
+    from gpuwm.core.kernels import get_kernel
+    return get_kernel("hail", name)
+
+
 def update(state, cfg):
     if not enabled(cfg):
         return
-    from gpuwm.core.kernels import get_kernel
     nz,ny,nx=state.p.shape
     shape=(nz,ny,nx); plane=(ny,nx)
     i32=np.int32; f32=np.float32
@@ -181,12 +189,12 @@ def update(state, cfg):
     z=state.scratch(shape,"hail_height")
     rho=state.scratch(shape,"hail_density")
     mask=state.scratch(plane,"hail_new_mask")
-    get_kernel("hail","hail_prepare")(grid,block,
+    _kernel("hail_prepare")(grid,block,
         (state.total_theta(),state.p,state.alt,species("qv"),
          state.phb,state.php,state.w,t,z,rho,mask,
          i32(nx),i32(ny),i32(nz),i32(state.phb.ndim==1)))
     dur=state.scratch(plane,"hail_new_duration")
-    get_kernel("hail","hail_duration")(grid,block,
+    _kernel("hail_duration")(grid,block,
         (mask,state.scratch(plane,"hailcast_wup_mask"),state.scratch(plane,"hailcast_wdur"),dur,
          i32(nx),i32(ny),f32(cfg.dt),i32(not (cfg.open_x or cfg.specified or cfg.nested)),i32(not (cfg.open_y or cfg.specified or cfg.nested))))
     state.scratch(plane,"hailcast_wup_mask")[...] = mask
@@ -195,7 +203,7 @@ def update(state, cfg):
     if row is not None and not gsd_owns_psd(cfg) and not getattr(state, "_native_nwp_prepared", False):
         ng=row.get("number_g", "ng");nh=row.get("number_h", "nh")
         vg="qvolg";vh="qvolh"
-        get_kernel("hail","hail_psd")(grid,block,
+        _kernel("hail_psd")(grid,block,
             (rho,species("qg"),species(ng),species(vg),species("qh"),
              species(nh),species(vh),state.scratch(plane,"hail_maxk1"),state.scratch(plane,"hail_max2d"),
              state.scratch(plane,"hail_maxk1_run"),state.scratch(plane,"hail_max2d_run"),

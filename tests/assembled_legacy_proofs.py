@@ -3,8 +3,8 @@ import hashlib
 import json
 from pathlib import Path
 
-SOURCE_EXTENSION_SHA = 'de450a194b93fdcaa4650e953bc79dea0ae71f6cc60a2bd8adb79fdb21446fc6'
-DIFFUSION_CACHE_EXTENSION_SHA = "7c25859ca56cc0bece13349224df0e20d4633ba01829bf8fafda2c4cbece6400"
+SOURCE_EXTENSION_SHA = 'bd2220e1a8b02700ebc1db9d80b6cbd87c82c161d29f584e5931be7f472cfca5'
+DIFFUSION_CACHE_EXTENSION_SHA = "fccde31a74c2dcc0c9e2a045000f94712eb41556796cc1a53d93dfef3f259952"
 
 PROOF_SHAS = {
     # Recaptured for the 3.0.0 fix batch after a comment-only glibc_flt32.cuh edit moved smag2d's
@@ -268,7 +268,18 @@ def _source_extension(root, name, before, after, schema=None):
         # per symbol) moved the loader: base 32c0ee8df0 (whose loader is the previous seal's after-pin) against
         # 885bd9d549, zero differing words in all three families on an RTX 5090 (sm_120), CuPy 14.2.0, NVRTC 13.4,
         # GPUWM_NUMERICS=strict; no pin changes. Previously 86fb42f05d.
-        assert replay["base"] == "32c0ee8df0e97d4e41b3a02148def8c63dd0c80a"
+        # Re-measured for 3.0.16 after the wave-30 physics (the closed and w30 kernel forms) moved the loader: base
+        # 5f7936cd94 (whose loader is the previous seal's after-pin) against 130b7a65cc, RTX 5090, NVRTC 13.4,
+        # zero differing words in all three families; no pin changes. Previously 32c0ee8df0.
+        # Re-measured for 3.0.16 after two orchestration sources moved with no kernel change: dycore.py (1a9c40ab88,
+        # seam buffers wait for the kernels that write them; aff9d79b4a and 7abbe19913, one capture scratch array per
+        # stream and shape) and nvrtc_ptx_cache.py (the kernel cache lock): base 130b7a65cc (the tip of the previous
+        # seal) against fd8f9115a4 and again against b9d73504b5, RTX 5090, NVRTC 13.4, GPUWM_NUMERICS=strict, zero
+        # differing words in all three families both times; no pin changes. Previously 5f7936cd94.
+        # Measured again at 745ad008de after the opt-in folds moved dycore.py and acoustic.py (ArWen+ 2d12207820 and
+        # 7b70ee401a, the sixth-order filter bypass fe13acecf0; each off by default): the same base, zero differing
+        # words in all three families; no pin changes.
+        assert replay["base"] == "130b7a65cca9b54c981a05673734cb6585d6a8e2"
         assert replay["measurements"] == measured["measurements"]
         assert replay["numerics"] == "strict"
         assert replay["generator"] == "tools/assembled_legacy_replay.py"

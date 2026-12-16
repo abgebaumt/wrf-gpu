@@ -79,7 +79,7 @@ class NoahmpAdFastTwin:
             opts.append("-DAD_NOINLINE_PUSH")
         if fast_store and tape_mode != "soa":
             opts.append("-DAD_FAST_STORE_TABLE=1")
-        opts += [f"-DNMP_OPT_{k}={v}" for k, v in sorted(fwd.GFS_V17_OPTIONS.items())]
+        opts += [f"-DNMP_OPT_{k}={v}" for k, v in sorted(fwd.suite_options().items())]
         if self.held_phase_change:
             opts.append("-DNOAHMP_HELD_PHASE_CHANGE=1")
         self.options = tuple(opts)

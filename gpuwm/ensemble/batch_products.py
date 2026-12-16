@@ -85,10 +85,71 @@ EXPERIMENTAL_THRESHOLDS = {
 #: Every field a request may name: the default set and the experimental winter types.
 PRODUCT_THRESHOLDS = {**DEFAULT_THRESHOLDS, **EXPERIMENTAL_THRESHOLDS}
 
+#: Heavy-rain amounts (experimental, opt-in: `gpuwm ensemble-products --members LIST.json --heavy-rain`) beside the default
+#: table's: 2 in within an hour, 2 to 12 in since the start, 1 to 8 in over 24 h and 1 to 12 in over 48 h, the amounts
+#: flood warnings are written in. The default table stops at 25 mm since the start (its rolling windows at 25, 50 and
+#: 100 mm) and has no window longer than 6 h.
+HEAVY_RAIN_THRESHOLDS = {
+    "qpf_1h": ("mm", (50.8,)),
+    "qpf_24h": ("mm", (25.4, 50.8, 101.6, 152.4, 203.2)),
+    "qpf_48h": ("mm", (25.4, 50.8, 101.6, 152.4, 203.2, 254.0, 304.8)),
+    "rain_total": ("mm", (50.8, 101.6, 152.4, 203.2, 254.0, 304.8)),
+}
+
+
+def with_heavy_rain_products(requests):
+    """The same requests with :data:`HEAVY_RAIN_THRESHOLDS`: its amounts join a field already asked for, above that
+    field's own, and its 24 h and 48 h windows join the set. Every other request is returned as the same object."""
+    from dataclasses import replace
+    requests = tuple(requests)
+    asked = {request.field for request in requests}
+    out = []
+    for request in requests:
+        units, amounts = HEAVY_RAIN_THRESHOLDS.get(request.field, (request.units, ()))
+        if units != request.units:
+            raise ValueError(f"{request.field} is asked in {request.units}; its heavy-rain amounts are in {units}")
+        have = set(request.thresholds)
+        new = tuple(value for value in amounts if float(np.float32(value)) not in have)
+        out.append(replace(request, thresholds=request.thresholds + new) if new else request)
+    out += [FieldProducts(field, units, amounts, paintball=True, spaghetti=True, postage_stamp=True)
+            for field, (units, amounts) in HEAVY_RAIN_THRESHOLDS.items() if field not in asked]
+    return tuple(out)
+
+
 DEFAULT_COMPARISONS = {"visibility": "lt", "temperature2_below_freezing": "lt", "ice_accretion": "gt", "ice_accretion_horizontal": "gt"}
 
+#: Ensemble percentile maps (experimental, opt-in through the `percentile` products keyword: production.products_percentile):
+#: the low and high cases of rain, 10 m wind and gust beside the mean. The levels are percent; the 50th is the median.
+#: Definition (batch_products._PERCENTILE_SOURCE and rw-wrfbatch ensemble_reduce.rs, one arithmetic): numpy's default
+#: percentile ("linear", Hyndman and Fan type 7) across the members of each cell; with unequal member weights the
+#: weighted form in _PERCENTILE_SOURCE's comment, which is type 7 when the weights are equal. A cell where any member is
+#: not finite is NaN, as the mean, minimum and maximum are.
+PERCENTILE_LEVELS = (10.0, 25.0, 50.0, 75.0, 90.0)
+PERCENTILE_FIELDS = ("qpf_1h", "qpf_3h", "qpf_6h", "rain_total", "wind10", "gust")
+#: An hour's percentiles are made only from at least this many members (spool._finish); below it the hour lists them
+#: unavailable. Owner's coordinator decision, 13 Dec 2026: with fewer, a 10th percentile is an interpolation between
+#: two or three members.
+PERCENTILE_MIN_MEMBERS = 5
+
+
+def with_percentile_products(requests, *, levels=PERCENTILE_LEVELS, fields=PERCENTILE_FIELDS):
+    """The same requests with ``levels`` attached to the fields of the percentile table.
+
+    A request that already names its own levels, and every other field's request, is returned as the same object, so
+    its manifest identity and allocations do not change.
+    """
+    from dataclasses import replace
+    return tuple(replace(r, percentiles=tuple(levels)) if r.field in fields and not r.percentiles else r
+                 for r in requests)
+
+
+def with_percentiles(requests, levels=PERCENTILE_LEVELS):
+    """:func:`with_percentile_products` for the table's six fields (the name the hex door calls)."""
+    return with_percentile_products(requests, levels=levels)
+
+
 def default_product_requests(available_fields, *, thresholds=None, comparison=None, postage_stamp=True,
-                             experimental=False):
+                             experimental=False, percentile=False):
     """Resolve the headline threshold table without changing diagnostic units.
 
     The production viewer and ensemble field catalog own the field identities.
@@ -123,6 +184,8 @@ def default_product_requests(available_fields, *, thresholds=None, comparison=No
                                    paintball=True, spaghetti=True, postage_stamp=postage_stamp)
                      for field, (units, values) in table.items()
                      if field in available)
+    if percentile:
+        requests = with_percentile_products(requests)
     unavailable = tuple(field for field in table if field not in available)
     return requests, unavailable
 
@@ -272,6 +335,8 @@ class FieldProducts:
     nmep_km: tuple[float, ...] = ()
     lpmm_km: float | None = None
     grid_spacing_m: float | None = None
+    # Experimental percentile levels (percent, float32 words), off unless named (see PERCENTILE_LEVELS).
+    percentiles: tuple[float, ...] = ()
 
     def __post_init__(self):
         if not isinstance(self.field, str) or not _IDENTIFIER.fullmatch(self.field):
@@ -288,6 +353,15 @@ class FieldProducts:
         if (self.paintball or self.spaghetti) and not thresholds:
             raise ValueError(f"{self.field} contour products need thresholds")
         object.__setattr__(self, "thresholds", thresholds)
+        if isinstance(self.percentiles, (str, bytes)) or any(
+                isinstance(x, bool) or not isinstance(x, (int, float, np.floating, np.integer)) for x in self.percentiles):
+            raise ValueError(f"{self.field} percentile levels must be numbers from 0 to 100")
+        levels = tuple(float(np.float32(x)) + 0.0 for x in self.percentiles)
+        if any(not isfinite(x) or x < 0.0 or x > 100.0 for x in levels):
+            raise ValueError(f"{self.field} percentile levels must be finite float32 values from 0 to 100")
+        if len(set(levels)) != len(levels):
+            raise ValueError(f"{self.field} has duplicate float32 percentile levels")
+        object.__setattr__(self, "percentiles", levels)
         radii = tuple(_positive_km(value, f"{self.field} NMEP radius") for value in self.nmep_km)
         if len(set(radii)) != len(radii):
             raise ValueError(f"{self.field} has duplicate NMEP radii")
@@ -320,6 +394,8 @@ class FieldProducts:
             row["lpmm_km"] = self.lpmm_km
         if self.grid_spacing_m is not None:
             row["grid_spacing_m"] = self.grid_spacing_m
+        if self.percentiles:
+            row["percentiles"] = list(self.percentiles)
         return row
 
     @classmethod
@@ -336,6 +412,8 @@ class FieldProducts:
             data["thresholds"] = tuple(data["thresholds"])
         if "nmep_km" in data:
             data["nmep_km"] = tuple(data["nmep_km"])
+        if "percentiles" in data:
+            data["percentiles"] = tuple(data["percentiles"])
         return cls(**data)
 
 
@@ -381,6 +459,10 @@ def product_memory_plan(requests, field_shapes, *, members, reserved_bytes=0, in
         if thresholds:
             rows.append(BatchArraySpec(f"{request.field}:thresholds", (thresholds,), "shared"))
             rows.append(BatchArraySpec(f"{request.field}:probability", (thresholds,) + shape, "shared"))
+        if request.percentiles:
+            levels = len(request.percentiles)
+            rows.append(BatchArraySpec(f"{request.field}:percentiles", (levels,), "shared"))
+            rows.append(BatchArraySpec(f"{request.field}:percentile", (levels,) + shape, "shared"))
         if request.paintball:
             rows.append(BatchArraySpec(f"{request.field}:paintball", (thresholds, (members + 63) // 64) + shape, "shared", "uint64"))
         if request.spaghetti:
@@ -493,6 +575,152 @@ extern "C" __global__ void ensemble_spaghetti_cells(
     }
 }
 '''
+
+
+#: Ensemble percentiles (experimental, opt-in; PERCENTILE_LEVELS). One thread per cell, no per-thread buffer, so any
+#: roster size fits: a member's place in the order is counted (members below it, ties by member index: a stable sort).
+#: Equal weights: numpy's default percentile ("linear", Hyndman and Fan type 7), h = (n - 1) p / 100, k = floor(h),
+#: x(k) + (h - k) (x(k+1) - x(k)). Unequal weights w (zero weights take no part): x(i) sits at
+#:     c(i) = (S(i) - w(i)/2 - w(0)/2) / (W - w(0)/2 - w(n-1)/2),
+#: S(i) the weight of x(0) .. x(i) summed in member order and W the total, and the percentile interpolates x linearly
+#: over c at p / 100; with equal weights c(i) = i / (n - 1), type 7 again. The interpolation is numpy's _lerp (from the
+#: nearer end). Every double operation is an explicit _rn intrinsic, so no contraction differs from the Rust reducer
+#: (rw-wrfbatch ensemble_reduce.rs cell_percentiles), which follows this arithmetic word for word. A cell where any
+#: member is not finite is NaN, as the mean, minimum and maximum are.
+_PERCENTILE_SOURCE = r'''
+__device__ __forceinline__ double pct_lerp(double a, double b, double t) {
+    double d = __dsub_rn(b, a);
+    return t >= 0.5 ? __dsub_rn(b, __dmul_rn(d, __dsub_rn(1.0, t))) : __dadd_rn(a, __dmul_rn(d, t));
+}
+__device__ __forceinline__ bool pct_before(float other, int j, float x, int m) {
+    return other < x || (other == x && j < m);
+}
+extern "C" __global__ void ensemble_field_percentiles(
+    const float *values, const float *levels, float *percentile,
+    unsigned long long cells, int members, int level_count,
+    const double *weights, int weighted) {
+    unsigned long long cell = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (cell >= cells) return;
+    float missing = __int_as_float(0x7fc00000);
+    bool complete = true;
+    for (int m = 0; m < members; ++m)
+        if (!isfinite(values[(unsigned long long)m * cells + cell])) complete = false;
+    if (!complete) {
+        for (int l = 0; l < level_count; ++l) percentile[(unsigned long long)l * cells + cell] = missing;
+        return;
+    }
+    if (!weighted) {
+        for (int l = 0; l < level_count; ++l) {
+            double h = __dmul_rn((double)(members - 1), __ddiv_rn((double)levels[l], 100.0));
+            int lo = (int)floor(h);
+            if (lo > members - 1) lo = members - 1;
+            int hi = lo + 1 < members ? lo + 1 : members - 1;
+            float a = 0.0f, b = 0.0f;
+            for (int m = 0; m < members; ++m) {
+                float x = values[(unsigned long long)m * cells + cell];
+                int rank = 0;
+                for (int j = 0; j < members; ++j)
+                    rank += pct_before(values[(unsigned long long)j * cells + cell], j, x, m);
+                if (rank == lo) a = x;
+                if (rank == hi) b = x;
+            }
+            percentile[(unsigned long long)l * cells + cell] =
+                __double2float_rn(pct_lerp((double)a, (double)b, __dsub_rn(h, (double)lo)));
+        }
+        return;
+    }
+    // Weighted: rank among the members of positive weight, the total, and the end members' weights.
+    int n = 0;
+    double total = 0.0;
+    for (int m = 0; m < members; ++m)
+        if (weights[m] > 0.0) { ++n; total = __dadd_rn(total, weights[m]); }
+    double first = 0.0, last = 0.0;
+    float only = 0.0f;
+    for (int m = 0; m < members; ++m) {
+        if (!(weights[m] > 0.0)) continue;
+        float x = values[(unsigned long long)m * cells + cell];
+        int rank = 0;
+        for (int j = 0; j < members; ++j)
+            if (weights[j] > 0.0) rank += pct_before(values[(unsigned long long)j * cells + cell], j, x, m);
+        if (rank == 0) { first = weights[m]; only = x; }
+        if (rank == n - 1) last = weights[m];
+    }
+    if (n == 1) {
+        for (int l = 0; l < level_count; ++l)
+            percentile[(unsigned long long)l * cells + cell] = __double2float_rn((double)only);
+        return;
+    }
+    double denominator = __dsub_rn(__dsub_rn(total, __dmul_rn(0.5, first)), __dmul_rn(0.5, last));
+    for (int l = 0; l < level_count; ++l) {
+        double q = __ddiv_rn((double)levels[l], 100.0);
+        // a: the highest rank whose position is at or below q (rank 0 sits at 0); then the member one rank above it.
+        int best = -1;
+        float xa = 0.0f;
+        double ca = 0.0;
+        for (int m = 0; m < members; ++m) {
+            if (!(weights[m] > 0.0)) continue;
+            float x = values[(unsigned long long)m * cells + cell];
+            int rank = 0;
+            double through = 0.0;
+            for (int j = 0; j < members; ++j) {
+                if (!(weights[j] > 0.0)) continue;
+                float other = values[(unsigned long long)j * cells + cell];
+                rank += pct_before(other, j, x, m);
+                if (other < x || (other == x && j <= m)) through = __dadd_rn(through, weights[j]);
+            }
+            double c = __ddiv_rn(__dsub_rn(__dsub_rn(through, __dmul_rn(0.5, weights[m])), __dmul_rn(0.5, first)), denominator);
+            if (c <= q && rank > best) { best = rank; xa = x; ca = c; }
+        }
+        double result = (double)xa;
+        if (best + 1 < n) {
+            float xb = 0.0f;
+            double cb = 0.0;
+            for (int m = 0; m < members; ++m) {
+                if (!(weights[m] > 0.0)) continue;
+                float x = values[(unsigned long long)m * cells + cell];
+                int rank = 0;
+                double through = 0.0;
+                for (int j = 0; j < members; ++j) {
+                    if (!(weights[j] > 0.0)) continue;
+                    float other = values[(unsigned long long)j * cells + cell];
+                    rank += pct_before(other, j, x, m);
+                    if (other < x || (other == x && j <= m)) through = __dadd_rn(through, weights[j]);
+                }
+                if (rank == best + 1) {
+                    xb = x;
+                    cb = __ddiv_rn(__dsub_rn(__dsub_rn(through, __dmul_rn(0.5, weights[m])), __dmul_rn(0.5, first)), denominator);
+                }
+            }
+            double span = __dsub_rn(cb, ca);
+            double t = span > 0.0 ? fmin(__ddiv_rn(__dsub_rn(q, ca), span), 1.0) : 0.0;
+            result = pct_lerp((double)xa, (double)xb, t);
+        }
+        percentile[(unsigned long long)l * cells + cell] = __double2float_rn(result);
+    }
+}
+'''
+
+_PERCENTILE_MODULES = {}
+
+
+def _percentile_kernel(xp):
+    device = int(xp.cuda.runtime.getDevice())
+    kernel = _PERCENTILE_MODULES.get(device)
+    if kernel is None:
+        module = xp.RawModule(code=_PERCENTILE_SOURCE, options=("--std=c++17",))
+        record_module("gpuwm.ensemble.batch_products:percentiles", source=_PERCENTILE_SOURCE,
+                      options=("--std=c++17",), module=module)
+        kernel = _PERCENTILE_MODULES[device] = module.get_function("ensemble_field_percentiles")
+    return kernel
+
+
+def _launch_percentiles(xp, values, levels, output, members, weights=None):
+    """One percentile launch over a resident (member, grid...) float32 field; ``weights`` a device float64 roster
+    (any positive scale) or None for equal weights."""
+    cells = int(prod(values.shape[1:]))
+    _percentile_kernel(xp)(((cells + 255) // 256,), (256,),
+                           (values, levels, output, np.uint64(cells), np.int32(members), np.int32(levels.shape[0]),
+                            weights if weights is not None else levels, np.int32(weights is not None)))
 
 
 def _device_interval(array):
@@ -887,6 +1115,12 @@ def apply_member_weights(products, member_weights):
             products.outputs[prefix + "pmm"][:] = probability_matched_mean(
                 values, products.outputs[prefix + "mean"], xp,
                 None if np.all(weights == weights[0]) else weights)
+        if prefix + "percentile" in products.outputs and not np.all(weights == weights[0]):
+            if xp is np or not hasattr(xp, "RawModule"):
+                raise RuntimeError(f"{request.field} weighted percentiles run on the GPU; these products have no CUDA arrays")
+            # The kernel's weights at the reducer's scale (each over the largest), so the CUDA and Rust words agree.
+            _launch_percentiles(xp, values, products.outputs[prefix + "percentiles"], products.outputs[prefix + "percentile"],
+                                products.members, xp.asarray(weights / weights.max(), dtype=xp.float64))
         if prefix + "nmep" in products.outputs and not np.all(weights == weights[0]) and xp is not np and hasattr(xp, "RawModule"):
             from dataclasses import replace
             reduce_neighbourhood(values, replace(request, lpmm_km=None), xp,
@@ -937,6 +1171,11 @@ class PreparedProductFrame:
                         np.int32(ny), np.int32(self.members), np.int32(len(request.thresholds)),
                         np.int32(relation))
                 self._launches.append((self._spaghetti, ((cells + 255) // 256,), args))
+            if request.percentiles:
+                args = (self.fields[field], get("percentiles"), get("percentile"), np.uint64(count),
+                        np.int32(self.members), np.int32(len(request.percentiles)),
+                        outputs.get("ensemble:weights", get("percentiles")), np.int32("ensemble:weights" in outputs))
+                self._launches.append((_percentile_kernel(array_module), ((count + 255) // 256,), args))
 
     @property
     def outputs(self):
@@ -1019,6 +1258,8 @@ def prepare_product_frame(fields, requests, *, available_bytes, reserved_bytes=0
     for request in requests:
         if request.thresholds:
             storage.arrays[f"{request.field}:thresholds"].set(np.asarray(request.thresholds, np.float32))
+        if request.percentiles:
+            storage.arrays[f"{request.field}:percentiles"].set(np.asarray(request.percentiles, np.float32))
     return PreparedProductFrame(fields=fields, requests=requests, storage=storage, array_module=array_module, member_weights=member_weights)
 
 
@@ -1264,6 +1505,28 @@ def write_product_frame(path, products, *, valid_time, latitude, longitude,
                     variable.member_families = json.dumps(families)
                 array = products.outputs[f"{field}:members"]
                 variable[:] = xp.asnumpy(array) if hasattr(xp, "asnumpy") else np.asarray(array)
+        # Experimental, opt-in (PERCENTILE_LEVELS): one plane per level along {field}_percentile_level, written after
+        # every other variable of every field, so a file with percentiles keeps the switch-off file's variables in
+        # their order (only the header grows). THE BREAKAGE THIS PREVENTS (fold check of 13 Dec 2026): written beside
+        # each field, the percentile variables moved every later variable's place in the file.
+        for request in products.requests:
+            field = request.field
+            if f"{field}:percentile" not in products.outputs:
+                continue
+            level_dim = f"{field}_percentile_level"
+            levels = np.asarray(request.percentiles, np.float32)
+            writer.createDimension(level_dim, len(levels))
+            variable = writer.createVariable(f"{field}_percentiles", "float32", (level_dim,))
+            variable.units = "percent"
+            variable[:] = levels
+            variable = writer.createVariable(f"{field}_percentile", "float32",
+                                             (level_dim, "south_north", "west_east"))
+            variable.units = request.units
+            variable.ensemble_product = "percentile"
+            variable.percentile_method = ("numpy linear (Hyndman-Fan type 7) across members; unequal member "
+                                          "weights: positions (S - w/2 - w0/2) / (W - w0/2 - wn/2)")
+            array = products.outputs[f"{field}:percentile"]
+            variable[:] = xp.asnumpy(array) if hasattr(xp, "asnumpy") else np.asarray(array)
     return path
 
 

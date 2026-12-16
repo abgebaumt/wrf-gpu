@@ -4130,6 +4130,21 @@ pub(crate) fn variable_units(nc: &NcFile, name: &str) -> Option<String> {
                 .map(str::to_string)
         })
         .or_else(|| nc.hdf5_dataset_attribute_string(name, "units"))
+        .map(c_text)
+}
+
+/// A NetCDF text attribute as the text it shows: up to its first NUL.
+///
+/// netCDF-C writes an empty text attribute into a NetCDF-4 file as one NUL
+/// byte (a 1-byte NUL-terminated HDF5 string; `nc_inq_attlen` answers 1), so
+/// `units = ""` on ISLTYP, IVGTYP or SNOWC in stock WRF NetCDF-4 output, or
+/// in the netCDF4 writer engine's, read back as "\0" and was drawn as a
+/// missing-glyph box in the map title and over the colour bar.
+pub(crate) fn c_text(text: String) -> String {
+    match text.find('\0') {
+        Some(end) => text[..end].to_string(),
+        None => text,
+    }
 }
 
 fn combine_same_grid(
@@ -4232,6 +4247,20 @@ fn relative_humidity_from_t_q_psfc(t_k: f32, q: f32, p_pa: f32) -> f32 {
     let t_c = t_k as f64 - 273.15;
     let es = 611.2 * (17.67 * t_c / (t_c + 243.5)).exp();
     (100.0 * e / es).clamp(0.0, 100.0) as f32
+}
+
+#[cfg(test)]
+mod c_text_tests {
+    use super::c_text;
+
+    #[test]
+    fn netcdf_c_empty_text_is_empty() {
+        // netCDF-C's empty text attribute in a NetCDF-4 file: one NUL byte.
+        assert_eq!(c_text("\0".to_string()), "");
+        assert_eq!(c_text("m s-1\0\0".to_string()), "m s-1");
+        assert_eq!(c_text("K".to_string()), "K");
+        assert_eq!(c_text(String::new()), "");
+    }
 }
 
 #[cfg(test)]

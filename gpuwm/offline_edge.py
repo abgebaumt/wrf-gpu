@@ -1,6 +1,7 @@
 """Motion compensation for archived nest boundaries, before tile windowing."""
 from __future__ import annotations
 
+import argparse
 from dataclasses import dataclass
 from fractions import Fraction
 import itertools
@@ -14,6 +15,33 @@ from gpuwm.offline_child import child_condensate as carried
 
 SIDES = ("west", "east", "south", "north")
 KEY = "lbc_hydrometeor_envelope_km"
+
+
+class _SelectTransport(argparse.Action):
+    """An explicit linear request must override an opt-in in the child file."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        namespace.transport_from_config = False
+
+
+def add_transport_argument(parser):
+    parser.set_defaults(transport_from_config=True)
+    parser.add_argument(
+        "--child-transport", choices=("linear", "steering", "auto"), default="linear",
+        action=_SelectTransport,
+        help="Linear by default. Experimental steering follows the wind and "
+             "auto traces cores through both frames. Both require zero hold. "
+             "Neither met the default criteria with 15-minute frames at 320 m.")
+
+
+def child_transport(args, path):
+    if getattr(args, "transport_from_config", False):
+        import tomllib
+        from gpuwm.config_authority import read_config_authority
+        raw = tomllib.loads(read_config_authority(path).payload.decode())
+        return raw.get("run", {}).get("lbc_child_transport", "linear")
+    return getattr(args, "child_transport", "linear")
 
 
 def masses(names):
@@ -31,14 +59,18 @@ class EdgePlan:
     divisions: int
 
     @property
+    def step(self):
+        return Fraction(self.parent_seconds).limit_denominator(10**6) / self.divisions
+
+    @property
     def seconds(self):
-        return float(Fraction(self.parent_seconds).limit_denominator(10**6) / self.divisions)
+        return float(self.step)
 
     def record(self):
         return dict(vars(self), key=KEY, interval_seconds=self.seconds)
 
 
-def edge_plan(cfg, seconds, transport="linear"):
+def edge_plan(cfg, seconds, transport="linear", *, source_mp=None):
     """Resolve the opt-in transport after applying the envelope override."""
     from gpuwm.offline_child import OfflineChildContractError
 
@@ -46,8 +78,12 @@ def edge_plan(cfg, seconds, transport="linear"):
     divisions = 1
     km = cfg.lbc_hydrometeor_envelope_km
     policy = "fixed" if km else "linear"
-    if transport not in ("steering", "linear"):
+    if transport not in ("steering", "linear", "auto"):
         raise OfflineChildContractError(f"unknown child transport {transport!r}")
+    if transport == "auto" and seconds > 60 and cfg.moist:
+        from gpuwm.offline_transport import sl_divisions
+        divisions = sl_divisions(cfg, seconds, source_mp)
+        policy = "auto"
     if transport == "steering":
         if km:
             raise OfflineChildContractError(
@@ -72,11 +108,11 @@ def edge_plan(cfg, seconds, transport="linear"):
     return EdgePlan(policy, seconds, float(cfg.dx), float(cfg.dy), km, divisions)
 
 
-def plan_child_edge(cfg, seconds, transport, *, announce=False):
+def plan_child_edge(cfg, seconds, transport, *, source_mp=None, announce=False):
     """Use the same clock and policy for the reviewed plan and the run."""
     from gpuwm.offline_child import child_edge_plan
 
-    plan = edge_plan(cfg, seconds, transport)
+    plan = edge_plan(cfg, seconds, transport, source_mp=source_mp)
     summary = child_edge_plan(cfg, plan.parent_seconds,
                               announce=announce, plan=plan)
     summary["child_transport"] = transport

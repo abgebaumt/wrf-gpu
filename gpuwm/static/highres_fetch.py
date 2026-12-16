@@ -1331,19 +1331,70 @@ def fetch_file(url: str, path: Path, *, urlopen=None,
 TILE_FETCH_WORKERS = 32
 
 
-def _fetch_tile_set(tiles, url_for, path_for, *, urlopen=None
+def absent_marker(path: Path) -> Path:
+    """The file that remembers ``path``'s tile is not published."""
+    path = Path(path)
+    return path.with_name(path.name + ".absent.json")
+
+
+def _remembered_absent(path: Path, url: str) -> bool:
+    """True when an earlier fetch was told ``url`` is not published."""
+    try:
+        record = json.loads(absent_marker(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(record, dict) and record.get("url") == url
+
+
+def _remember_absent(path: Path, url: str, reason: str) -> None:
+    """Writes the marker (atomically; a marker that cannot be written only
+    means the next run asks the host again)."""
+    marker = absent_marker(path)
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        staging = marker.with_name(f"{marker.name}.{secrets.token_hex(4)}.tmp")
+        staging.write_text(json.dumps({
+            "url": url, "answer": reason,
+            "asked_utc": datetime.now(timezone.utc).isoformat()},
+            indent=1), encoding="utf-8")
+        os.replace(staging, marker)
+    except OSError:
+        pass
+
+
+def _fetch_tile_set(tiles, url_for, path_for, *, urlopen=None,
+                    remember_absent: bool = False
                     ) -> tuple[tuple[FetchedFile, ...], tuple[str, ...]]:
     """Fetch ``tiles`` (``url_for(tile)`` into ``path_for(tile)``),
     :data:`TILE_FETCH_WORKERS` at a time; return ``(fetched, absent)`` in
     tile order.  The first failure (other than an unpublished tile) is
     raised after the tiles already being fetched finish; queued tiles are
-    not started."""
+    not started.
+
+    ``remember_absent`` (sources whose tile set is a closed release): a tile
+    the host answers as not published is remembered beside where it would
+    be cached (:func:`absent_marker`), and a later fetch takes it as absent
+    without asking the host again.  Breakage it closes: the all-sea tiles of
+    a coastal domain were asked for at every preparation, so a domain whose
+    published tiles were all cached still needed the internet, and a 1 km
+    downscaled child prefetched hours earlier stopped at its start when the
+    connection was down then.  Deleting the marker asks again."""
     order = list(tiles)
 
     def one(tile):
+        url, path = url_for(tile), path_for(tile)
+        if remember_absent and not Path(path).is_file() \
+                and _remembered_absent(path, url):
+            return None
         try:
-            return fetch_file(url_for(tile), path_for(tile), urlopen=urlopen)
-        except SourceAbsent:
+            return fetch_file(url, path, urlopen=urlopen)
+        except SourceAbsent as error:
+            # Only a 404 is the host's own "no such tile" (the Copernicus
+            # bucket answers an unpublished tile so).  A 403 is also what a
+            # proxy or a blocked address answers for every tile, and kept it
+            # would leave this domain on the baseline terrain for good.
+            if remember_absent and str(error).endswith("HTTP 404"):
+                _remember_absent(path, url, str(error))
             return None
 
     workers = max(1, min(int(TILE_FETCH_WORKERS), len(order)))
@@ -1482,7 +1533,8 @@ def fetch_srtm_gl1_tiles(bbox: FootprintBBox, cache_root: Path, *,
     cache = Path(cache_root) / "srtm_gl1"
     return _fetch_tile_set(
         srtm_tile_ids(bbox), lambda tile: SRTM_GL1_TILE_URL.format(tile=tile),
-        lambda tile: cache / f"{tile}.tif", urlopen=urlopen)
+        lambda tile: cache / f"{tile}.tif", urlopen=urlopen,
+        remember_absent=True)   # SRTMGL1 v3: a closed 2013 release
 
 
 def fetch_copernicus_dem_tiles(bbox: FootprintBBox, cache_root: Path, *,
@@ -1503,7 +1555,8 @@ def fetch_copernicus_dem_tiles(bbox: FootprintBBox, cache_root: Path, *,
         copernicus_dem_tile_ids(bbox),
         lambda tile: COPERNICUS_DEM_TILE_URL.format(tile=tile),
         lambda tile: cache / f"Copernicus_DSM_COG_10_{tile}_DEM.tif",
-        urlopen=urlopen)
+        urlopen=urlopen,
+        remember_absent=True)   # GLO-30: a fixed release; all-water tiles never appear
 
 
 #: Second way out of :func:`_require_cut_frame_window`, valid for both

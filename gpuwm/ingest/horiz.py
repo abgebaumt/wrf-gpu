@@ -141,8 +141,19 @@ class HorizontalSnapshot:
     #: the reason to its refusal when a run requests a withheld field.
     #: ``None`` when nothing was withheld or the source does not say.
     withheld_fields: Mapping[str, str] | None = None
+    #: What the source's levels are, when a step after the mapping changed
+    #: ``PRES`` so that it no longer says: ``"isobaric"`` for a
+    #: pressure-level source whose ``PRES`` a roster member's anomaly scaled
+    #: with its surface (:mod:`gpuwm.ensemble.roster_anomaly`).  ``None``
+    #: (every mapped snapshot): the initializer reads it off ``PRES``
+    #: (:func:`gpuwm.ingest.real.source_column_assembly`).
+    source_levels: str | None = None
 
     def __post_init__(self) -> None:
+        if self.source_levels not in (None, "isobaric", "model"):
+            raise ValueError(
+                "source_levels must be None, 'isobaric' or 'model', got "
+                f"{self.source_levels!r}")
         if self.horizontal_operators is not None:
             object.__setattr__(
                 self, "horizontal_operators",

@@ -618,6 +618,28 @@ def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
                             spec_bdy_width=exp.root.run.spec_bdy_width,
                             cfg=exp.root.run, pair_restored=pair_restored,
                             use_linear_export=getattr(run, "edge_hold", None) is not None)
+    forcing_hours = tuple((t-exp.start_time).total_seconds()/3600
+                          for t in (*run.coverage.times, run.coverage.end))
+    cadence = int(run.coverage.forcing_interval_seconds)
+    advection = {}
+    if getattr(run, "edge_advect_minutes", None) is not None:
+        from gpuwm.ingest.wrfinput import advect_wrf_boundaries
+        from gpuwm.wrfinput_door import edge_advection_step
+        step = edge_advection_step(run.coverage, run.edge_advect_minutes)
+        restored = bundles[0].restored
+        attributes = restored.global_attributes
+        boundaries = advect_wrf_boundaries(
+            boundaries, restored.raw, dx=float(attributes["DX"]),
+            dy=float(attributes["DY"]), seconds=step)
+        forcing_hours = tuple(iv.start_seconds/3600 for iv in boundaries.intervals)
+        forcing_hours += (boundaries.intervals[-1].end_seconds/3600,)
+        advection["edge_advection"] = dict(
+            experimental=True, method="bidirectional_tangential_wind",
+            fields=["qv", "theta", "u", "v"], source_seconds=cadence,
+            interval_seconds=step)
+        print(f"Experimental WRF edge advection along each side for qv, theta, "
+              f"u and v every {step} s from {cadence} s records", flush=True)
+        cadence = step
     from gpuwm.ingest.wrfinput_radar import prepare as prepare_radar_tendency
     radar_tendencies = prepare_radar_tendency(run, exp)
     for name, path in paths.items():
@@ -641,7 +663,7 @@ def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
     config_path = directory/'experiment.toml'
     write_document(config_path, config.encode('utf-8'), reused=reused)
     receipt_path = directory/'wrf-import.json'
-    receipt = {'schema':'gpuwm-wrf-input-import-v1', 'source_files':original_hashes,
+    receipt = {'schema':'gpuwm-wrf-input-import-v1', 'source_files':original_hashes, **advection,
                'initial_temperature': ('THM is the moist prognostic; T is dry history'
                    if int(getattr(exp.domains[0].run, 'use_theta_m', 0))
                    else 'T is dry perturbation potential temperature'),
@@ -679,7 +701,7 @@ def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
         status = " ".join(fields) if fields else "inactive, no linear condensate supplied"
         if derived_numbers:
             receipt["edge_hold"]["experimental_morrison_numbers"] = sorted(derived_numbers)
-            status += ", experimental Morrison number closure for " + " ".join(sorted(derived_numbers))
+            status += ", experimental number closure for " + " ".join(sorted(derived_numbers))
         print(f"WRF edge hold {run.edge_hold:g} km, {status}", flush=True)
     if warm:
         clock = run.restart_clock
@@ -708,10 +730,10 @@ def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
     paths.update(experiment_config=config_path, preparation_receipt=receipt_path)
     hashes = {name:_sha(path) for name,path in paths.items()}
     return WrfTreeInputs(directory, config_path, exp, grids, tuple(bundles),
-                         tuple((t-exp.start_time).total_seconds()/3600 for t in (*run.coverage.times, run.coverage.end)),
-                         int(run.coverage.forcing_interval_seconds),
+                         forcing_hours, cadence,
                          MappingProxyType({'handoff': 'WRF restart' if warm else 'WRF real.exe',
                                            'forcing_origin':'not declared by input files',
+                                           **advection,
                                            **({'edge_hold': receipt['edge_hold']}
                                               if 'edge_hold' in receipt else {})}),
                          resolve_execution_plan(exp), MappingProxyType(hashes),
@@ -839,7 +861,7 @@ def announce_render_readiness(door: str, *, announce: bool = True) -> str | None
 
 
 def door_render_plan(outdir, *, render_products=None, render_dir=None,
-                     init=None, can_draw=True) -> dict:
+                     init=None, can_draw=True, restart=None) -> dict:
     """The plan dict this run's pictures are drawn from, claimed once.
 
     The very dict :func:`gpuwm.go_cli.render_command` and
@@ -863,6 +885,17 @@ def door_render_plan(outdir, *, render_products=None, render_dir=None,
     without the render engine draws nothing, and a stamped run folder
     per run that never receives a picture is a directory a reader opens
     for nothing.
+
+    ``restart`` is the checkpoint a resumed run continues, carried as the
+    staged chain's plan carries it (``runplan._chain_render_plan``): the
+    resumed run's maps take the colour scales the run held before it
+    (:func:`gpuwm.colour_scales.run_hold`), and its first whole hour is
+    drawn with the frames saved before the checkpoint
+    (:mod:`gpuwm.restart_render`).  THE BREAKAGE: this plan carried no
+    checkpoint, so ``gpuwm run --restart`` drew into
+    ``segment-NNN/png/run-...`` with an empty ``colour-scales``, and its
+    2 m temperature fell back to the standard -60..120 F scale where the
+    run held 35..105 F (gpuwm 3.0.15 real-case run c3).
     """
 
     from gpuwm import run_stamp
@@ -872,6 +905,8 @@ def door_render_plan(outdir, *, render_products=None, render_dir=None,
             else Path(render_dir))
     plan = {'run': outdir, 'wrfout_dir': outdir / 'wrfout',
             'render': root, 'render_products': render_products}
+    if restart is not None:
+        plan['restart'] = restart
     if not can_draw or str(render_products or '').strip().lower() == 'none':
         return plan
     plan['render'] = run_stamp.resolve(root, init=init, create=True,
@@ -896,7 +931,8 @@ def arm_door_first_products(plan: dict, *, outdir, started):
 
     return prepared_single._route_owned_first_products(
         SimpleNamespace(render_products=plan['render_products'],
-                        render_dir=plan['render']),
+                        render_dir=plan['render'],
+                        restart=plan.get('restart')),
         outdir=Path(outdir), observer=None, started=started)
 
 
@@ -972,8 +1008,9 @@ def build_parser(*, prog=None):
     parser.add_argument('--rrtmg-variant', choices=('rrtmg_legacy','rte-rrtmgp'), default=None, help='preserve WRF RRTMG by default; choose rte-rrtmgp explicitly to change radiation')
     from gpuwm.ingest.lake_state import add_lake_state_arguments
     add_lake_state_arguments(parser)
-    from gpuwm.wrfinput_door import add_edge_hold_argument
+    from gpuwm.wrfinput_door import add_edge_advection_argument, add_edge_hold_argument
     add_edge_hold_argument(parser)
+    add_edge_advection_argument(parser)
     parser.add_argument('--thompson-version', choices=('wrf_461','wrf_44'), default=None)
     parser.add_argument('--cu-gf-version', choices=('gfl_873b414','wrf_461'), default=None,
                         help="cu_physics=3: the previous pin GFDRV (default) or WRF v4.8.0 Grell-Freitas-Li")
@@ -1051,7 +1088,8 @@ def run_wrf_forecast(directory, outdir, *, run_seconds=None, restart=None,
                      progress_options=None, relaunched=False, allow_shared_gpu=False,
                      output_owner=None, soil_source=None, ensemble_request=None,
                      restart_from=None, benchmark=False, analysis=None,
-                     checkpoint_at=None, lake_state=None, lake_state_path=None, edge_hold=None):
+                     checkpoint_at=None, lake_state=None, lake_state_path=None, edge_hold=None,
+                     edge_advect_minutes=None):
     import os
     import subprocess
     import sys
@@ -1125,6 +1163,8 @@ def run_wrf_forecast(directory, outdir, *, run_seconds=None, restart=None,
                                cu_gf_version=cu_gf_version,
                                scheme_selectors=scheme_selectors,
                                lake_state=lake_state, lake_state_path=lake_state_path,
+                               **({} if edge_advect_minutes is None else
+                                  {"edge_advect_minutes": edge_advect_minutes}),
                                **({} if edge_hold is None else {"edge_hold": edge_hold}),
                                **({} if thompson_version is None else {"thompson_version":thompson_version}))
     lake_state_note = getattr(run, 'lake_state_note', None)
@@ -1177,6 +1217,8 @@ def run_wrf_forecast(directory, outdir, *, run_seconds=None, restart=None,
                 command += ['--rrtmg-variant', rrtmg_variant]
             if edge_hold is not None:
                 command += ['--edge-hold', str(edge_hold)]
+            if edge_advect_minutes is not None:
+                command += ['--edge-advect-minutes', str(edge_advect_minutes)]
             if lake_state is not None:
                 command += ['--lake-state', lake_state]
             if lake_state_path is not None:
@@ -1290,7 +1332,8 @@ def run_wrf_forecast(directory, outdir, *, run_seconds=None, restart=None,
         plan = door_render_plan(worker_output, render_products=render_products,
                                 render_dir=None if render_dir is None else io_path(render_dir),
                                 init=inputs.experiment.start_time,
-                                can_draw=missing is None)
+                                can_draw=missing is None,
+                                restart=None if restart is None else io_path(restart))
         with production_run_scope(request, output_directory=worker_output, render_products=render_products):
             first_products = arm_door_first_products(plan, outdir=worker_output, started=started)
             try:
@@ -1385,6 +1428,7 @@ def _run_from_args(args, request, *, in_process):
                            checkpoint_at=args.checkpoint_at,
                            lake_state=args.lake_state, lake_state_path=args.lake_state_path,
                            edge_hold=args.edge_hold,
+                           edge_advect_minutes=args.edge_advect_minutes,
                            **({} if request is None else {"ensemble_request": request.receipt()}))
 
 

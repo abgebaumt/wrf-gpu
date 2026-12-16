@@ -531,6 +531,20 @@ def _stage_geog_as_fetch_geog_does(root, consumer):
     return root
 
 
+def test_doctor_asks_for_no_dataset_whose_licence_is_held_out(tmp_path):
+    """Breakage it prevents: doctor told every tree staged by `--datasets
+    wrf` to fetch the BNU soil pair, whose licence no one states."""
+
+    from gpuwm import geog_assets
+
+    geog = _stage_geog_as_fetch_geog_does(tmp_path / "WPS_GEOG",
+                                          geog_assets.GEOG_CONSUMER_WRF)
+    checks = doctor._geog_tree_checks(geog)
+    assert {check.name: check for check in checks}["WPS_GEOG"].status == "verified"
+    assert not any("bnu_soiltype" in str(text) for check in checks
+                   for text in (check.detail, check.action))
+
+
 def test_the_mesh_row_goes_quiet_on_the_tree_fetch_geog_actually_stages(
         tmp_path, monkeypatch):
     """Doctor's own remedy has to clear doctor's own row.

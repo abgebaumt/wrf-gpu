@@ -1625,6 +1625,11 @@ def relocate_child(child_node, *, i_parent_start: int, j_parent_start: int,
     child_node.grid = getattr(initialized, "grid", child_node.grid)
     child_node.state = initialized.state
     child_node.state._nest_restart_classification = "REBUILT"
+    remember = getattr(child_node.coupler, "remember_rain_window", None)
+    if callable(remember) and not restoring_checkpoint:
+        # A live move: the next feedback records what it replaces in the
+        # parent's precipitation totals (gpuwm.core.nest_rain_relocation).
+        remember()
     coupler_receipt = child_node.coupler.relocate()
     if reconstruction is not None:
         reconstruction.commit(child_node)

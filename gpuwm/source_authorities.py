@@ -347,6 +347,41 @@ _PACKAGED_PROFILES = MappingProxyType({
             },
         },
     ),
+    # RAP's wrfprs product on its own rotated lat-lon lattice (GDT 3.32769,
+    # 953 x 834 at 0.121833 degrees, all of North America at 13 km): the
+    # awip32 row's 39-level ladder, surface fields, in-band terrain and
+    # nine-node RUC soil, with the rotated family carrying the grid and
+    # the grid-relative wind rotation.  wrfprs publishes specific humidity
+    # on every level (awip32 only RH), and the profile reads that record.
+    "rap-wrfprs-grib2-v1": _profile(
+        "rw-wps-rap-wrfprs-grib2", source_format="grib2",
+        mapping="d7afb7b9f865440a35d8a2fa4c93d5a94edb6a00567cae7168d1900aee336169",
+        composition="3acaffb6acb82d01ff778c629928d9ebf684622961a554bd0a719549bc1b825d",
+        provenance="0b5fd7ba5305b0a170c5ea57fc53d9b05d6f998d204ef9fe4a5b1e9815aae746",
+        data_role="rap_wrfprs_in_band_surface",
+        provenance_role="rap_wrfprs_in_band_surface_provenance",
+    ),
+    # The same wrfprs objects with RAP's condensate (cloud, ice, rain, snow,
+    # graupel on pressure levels) and 2 m relative humidity: the state form.
+    "rap-wrfprs-state-grib2-v1": _profile(
+        "rw-wps-rap-wrfprs-state-grib2", source_format="grib2",
+        mapping="e87cce58138600ab614aa298f47c0f10d1e81c88ac4251d710e4a62b488605e1",
+        composition="cac95e62b6f7d79adf76f85806442313e62fd74311c91add6b38e0cb0ecf1bbc",
+        provenance="0b5fd7ba5305b0a170c5ea57fc53d9b05d6f998d204ef9fe4a5b1e9815aae746",
+        data_role="rap_wrfprs_in_band_surface",
+        provenance_role="rap_wrfprs_in_band_surface_provenance",
+    ),
+    # RAP's wrfnat product on the same rotated lattice: the rap-native
+    # row's fifty hybrid levels, hydrometeors and aerosol numbers over
+    # the whole North American domain.
+    "rap-wrfnat-grib2-v1": _profile(
+        "rw-wps-rap-wrfnat-grib2", source_format="grib2",
+        mapping="86191d238cb71075ac1b80cda25c1ed5cb3ce44e400652ef47b2d8b85d0b30c1",
+        composition="a22e253d5ae072f26d9383de5a439711b0a6005bc1147b3e5ab20e145d8382ef",
+        provenance="b1732dd7d4a2bbaeaa545db11d0a2850a3f7cde10cf6a0fa503447f4f7924515",
+        data_role="rap_wrfnat_in_band_surface",
+        provenance_role="rap_wrfnat_in_band_surface_provenance",
+    ),
     # RAP's awip32 product (AWIPS grid 221, 32 km Lambert, all of North
     # America): the one public RAP product that carries the complete
     # state in a single file per valid time -- 39 pressure levels
@@ -366,12 +401,6 @@ _PACKAGED_PROFILES = MappingProxyType({
         data_role="rap_awip32_in_band_surface",
         provenance_role="rap_awip32_in_band_surface_provenance",
     ),
-    # NCEP's NAM analysis on AWIPS grid 218 (12 km Lambert, CONUS), the
-    # 6-hourly analysis series research cases re-run from: 39 pressure
-    # levels, the surface/2 m/10 m state, in-band terrain, LAND/ICEC and
-    # the four-layer Noah soil column (the GFS layer records).  2 m
-    # humidity is RH and rides the declared 2 m RH derivation.  Selectors
-    # were read from real 2012-03-02 12Z bytes through grib2_inventory.
     # HRRR Alaska wrfprs: HRRR's own pressure-level product on its 3 km
     # polar-stereographic Alaska grid (GDT 3.20), the hrrr-prs contract on
     # that grid with its own wrfsfc vegetation donor.
@@ -396,6 +425,15 @@ _PACKAGED_PROFILES = MappingProxyType({
             },
         },
     ),
+    # NCEP's NAM analysis on AWIPS grid 218 (12 km Lambert, CONUS), the
+    # 6-hourly analysis series research cases re-run from: 39 pressure
+    # levels, the surface/2 m/10 m state, in-band terrain, LAND/ICEC and
+    # the four-layer Noah soil column (the GFS layer records).  2 m
+    # humidity is RH and rides the declared 2 m RH derivation.  Selectors
+    # were read from real 2012-03-02 12Z bytes through grib2_inventory;
+    # the files NCAR's archive renames .awphys00.tm00.grib2 from 2017-03-21
+    # 12Z (complex packing, 396 messages) carry each of them once: read on
+    # 2017-03-21 12Z, 2018-05-01, 2021-12-10, 2021-12-11 and 2025-03-14.
     "nam218-analysis-grib2-v1": _profile(
         "rw-wps-nam218-analysis-grib2",
         source_format="grib2",

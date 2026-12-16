@@ -97,6 +97,18 @@ P3_TWO_CATEGORY_DIAGNOSTICS = (
     ("v_ice2", "p3_vmi2"), ("d_ice2", "p3_di2"), ("rho_ice2", "p3_rhopo2"),
 )
 
+#: Hail-aware Thompson's (mp_physics = 38) graupel-hail size rows, as
+#: (history name, scratch slot).  stash_hail_size
+#: (gpuwm/core/thompson_aerosol_state.py) writes them at initialization and on
+#: every output-due reflectivity call, and nothing reads them back.  One tuple
+#: for the history writer below and for the [tiles] transport
+#: (tilestream/output.py), so a tiled run carries every row it publishes.
+THOMPSON_HAIL_SIZE_DIAGNOSTICS = (
+    ("GRAUPEL_MVD", "mp_thompson_graupel_mvd"),
+    ("GRAUPEL_MVD_MAX", "mp_thompson_graupel_mvd_max"),
+    ("GRAUPEL_DENSITY", "mp_thompson_graupel_density"),
+)
+
 
 def p3_history_diagnostics(state):
     """Map live P3 state to history names, retaining the existing MP52 spelling."""
@@ -218,9 +230,7 @@ def live_state_history_fields(state) -> dict[str, object]:
                 fields[name] = value
     existing = getattr(state, "existing_scratch", None)
     if existing is not None:
-        for output, slot in (("GRAUPEL_MVD", "mp_thompson_graupel_mvd"),
-                             ("GRAUPEL_MVD_MAX", "mp_thompson_graupel_mvd_max"),
-                             ("GRAUPEL_DENSITY", "mp_thompson_graupel_density")):
+        for output, slot in THOMPSON_HAIL_SIZE_DIAGNOSTICS:
             value = existing(slot)
             if value is not None:
                 fields[output] = value

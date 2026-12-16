@@ -160,7 +160,9 @@ def main(argv):
     try:
         return child.wait()
     except KeyboardInterrupt:
-        child.wait(timeout=5)
+        # Bounded, but past any host load: a grandchild the interrupt missed
+        # still ends this run with exit 1 (not 130) well before the grace.
+        child.wait(timeout=240)
         raise
 "#).unwrap();
 }
@@ -209,9 +211,11 @@ fn stop_covers_grandchild_and_leaves_unrelated_process_running() {
     };
     #[cfg(not(unix))]
     let worker_python = python();
+    // Outlives the test under any load (it is killed below); a 30 s sleep ended on its
+    // own on a host where readiness and the stop took longer, failing the check on it.
     let mut unrelated = Command::new(python())
         .arg("-c")
-        .arg("import time; time.sleep(30)")
+        .arg(format!("import time; time.sleep({})", HANG_GUARD.as_secs()))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -220,9 +224,21 @@ fn stop_covers_grandchild_and_leaves_unrelated_process_running() {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut running =
             job::Job::start_with_module_path(&worker_python, "fixture-wait", &[], &root.join("job"), &root, Some(&root)).unwrap();
+        // The same load can take most of the 30 s a worker has to become ready;
+        // an_unready_worker_times_out_without_releasing_the_command tests that bound.
+        assert_eq!(running.ready_timeout, job::READY_TIMEOUT);
+        running.ready_timeout = HANG_GUARD / 2;
         await_started(&mut running);
         let heartbeat = root.join("grandchild.log");
         await_file(&heartbeat);
+        // The product grace is five seconds. On a host loaded past 100 the worker's
+        // interrupt path (KeyboardInterrupt, the wait for its grandchild, the fsynced
+        // receipt) ran past it, and the force stop turned 130 into -9. Only the
+        // interrupt itself can end this run with 130, so a grace past any load proves
+        // the same thing: a stop that missed the worker or its grandchild is still
+        // force-stopped (-9) or ends with exit 1, both before the hang guard.
+        assert_eq!(running.stop_grace, job::STOP_GRACE);
+        running.stop_grace = HANG_GUARD / 2;
         running.stop().unwrap();
         assert_eq!(wait(&mut running), 130);
         assert!(running.interrupted());

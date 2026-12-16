@@ -2955,6 +2955,9 @@ KERNEL_MAX_LOCAL_SIZE_BYTES: dict[str, int] = {
     # WRF swint_opt = 1 and aer_opt = 3 (lane 286-aer-swint): 0 B on sm_120
     # at NVRTC 13.4.92 (kernel_frame_recordings).
     "swint": 0,
+    # The opt-in physics options (docs/physics-options.md): 0 B on sm_120 at
+    # NVRTC 13.4.92 (kernel_frame_recordings).
+    "pbl3d": 0, "cloud_shadow3d": 0, "p3_wet_ice": 0,
     "tmn_update": 0,
     'surface_analysis': 0,
 
@@ -3560,6 +3563,9 @@ UNMEASURED_KERNEL_MODULES = frozenset({
     # opt-in): each compiles only appended to its ordinary unit (dycore_fast.unit_source);
     # a default forecast never builds them.
     "smag_deform_fast", "pd_advection_fast",
+    # GPUWM_OPEN_PD_FCT (experimental, opt-in): compiles only appended to pd_advection
+    # (open_pd_fct.unit_source); a default forecast never builds it.
+    "open_pd_fct",
     # 3.0.12: the one-pass lateral relaxation, the resident FORCE's parent ring coupling and
     # the inflow increment compile only appended to lbc_state.cu (lbc_nest_units.unit_source),
     # and the FORCE's device-step boundary kernel only appended to nest.cu
@@ -4560,6 +4566,12 @@ def domain_kernel_modules(dc: DomainConfig, *,
         modules.add("surface_analysis")
     if dc.run.tmn_update == 1:
         modules.add("tmn_update")
+    if getattr(dc.run, "pbl3d_opt", 0):
+        modules.add("pbl3d")
+    if getattr(dc.run, "cloud_shadow_3d", 0):
+        modules.update(("cloud_shadow3d", "rrtmg_legacy_solar"))
+    if getattr(dc.run, "p3_wet_ice_refl", 0):
+        modules.add("p3_wet_ice")
     if int(getattr(dc.run, "swint_opt", 0) or 0) == 1:
         modules.add("swint")
     if int(getattr(dc.run, "swint_opt", 0) or 0) == 2:
@@ -7099,6 +7111,12 @@ def transient_block_credit_bytes(exp, *, resident_threads=None) -> int:
             ncol=int(cfg.nx) * int(cfg.ny), nz=int(cfg.nz),
             p_top=float(exp.vertical.p_top), resident_threads=resident_threads,
             longwave=ids[0] == 4, shortwave=ids[1] == 4)
+    # ARWEN_PLUS: TEMPO borrows the same block for its column work, which is wider than the other two on a
+    # large domain; the credit then turns into a charge.
+    from gpuwm.core import arwen_plus
+    column_work = arwen_plus.tempo_work_bytes(cfg)
+    if column_work:
+        return declared + take - max(held, take, column_work) + zeros
     return max(0, declared + take - max(held, take)) + zeros
 
 
@@ -7244,6 +7262,12 @@ def scratch_slot_registry(cfg: RunConfig, *,
                      tracer_pblmix_pointers=(2*count_tracers,))
 
     from gpuwm.core.trajectory_contract import active as trajectories_active, scratch_shapes as trajectory_shapes
+    if getattr(cfg, "pbl3d_opt", 0):
+        slots["pbl3d_qke"] = m
+    if getattr(cfg, "cloud_shadow_3d", 0):
+        from gpuwm.core.cloud_shadow3d import scratch_shapes as cloud_shadow_shapes
+        slots.update({f"cs3d_{name}": shape for name, shape
+                      in cloud_shadow_shapes(nz, ny, nx).items()})
     slots.update(trajectory_shapes(cfg))
     if trajectories_active(cfg):
         slots.update(trajectory_mut=s2, trajectory_muu=(ny,nx+1), trajectory_muv=(ny+1,nx))
@@ -7343,7 +7367,10 @@ def scratch_slot_registry(cfg: RunConfig, *,
     if cfg.do_avgflx_em:
         slots.update(rk_ru_m=xs, rk_rv_m=ys, rk_ww_m=fl)
     chem_on = bool(getattr(cfg, "chem_sets", ""))
-    if cfg.moist or cfg.tracer_opt == 2 or trajectories_active(cfg) or cfg.km_opt in (2, 5) or chem_on or (cfg.bl_pbl_physics == 5 and cfg.bl_mynn_tkeadvect):
+    # The K-epsilon PBL's three carriers advect on a dry state too, through the
+    # moist species' route (moist.extra_moist_species).
+    keps = cfg.bl_pbl_physics == 17
+    if cfg.moist or keps or cfg.tracer_opt == 2 or trajectories_active(cfg) or cfg.km_opt in (2, 5) or chem_on or (cfg.bl_pbl_physics == 5 and cfg.bl_mynn_tkeadvect):
         # dycore.py acoustic time-averaged mass fluxes (moist scalars,
         # the km_opt=2 TKE carrier and the chem rows advect with them;
         # dycore.step accumulates them for a chem state even when dry).
@@ -7363,27 +7390,33 @@ def scratch_slot_registry(cfg: RunConfig, *,
             # module must stay importable without cupy;
             # tests/test_p3_port.py pins it to moist.ABSENT_MASS_SLOT.
             slots["moist_absent_mass"] = m
-        pd = ((cfg.moist and cfg.moist_adv_opt == 1) or cfg.km_opt in (2, 5)
+        pd = (((cfg.moist or keps) and cfg.moist_adv_opt == 1) or cfg.km_opt in (2, 5)
               or ((cfg.tracer_opt == 2 or cfg.madwrf_opt == 2) and cfg.tracer_adv_opt == 1)
               or (cfg.bl_pbl_physics == 5 and cfg.bl_mynn_tkeadvect
-                  and cfg.scalar_adv_opt == 1)) and not (cfg.open_x or cfg.open_y)
+                  and cfg.scalar_adv_opt == 1))
         # gpuwm/core/chem_transport.py: the chem rows' limited final stage
         # borrows the same six face buffers and fold copy, positive
-        # definite (chem_adv_opt 1, not on open domains) or monotonic (2).
-        chem_limited = chem_on and (
-            cfg.chem_adv_opt == 2
-            or (cfg.chem_adv_opt == 1 and not (cfg.open_x or cfg.open_y)))
+        # definite (chem_adv_opt 1) or monotonic (2).
+        chem_limited = chem_on and cfg.chem_adv_opt in (1, 2)
         if pd or chem_limited:
             slots.update(pd_fxl=xs, pd_fxc=xs, pd_fyl=ys, pd_fyc=ys,
                          pd_fzl=fl, pd_fzc=fl)      # moist.py:283-288
             slots["moist_pd_q0"] = m                # moist.py:197
             # moist.py launch_pd_renorm_apply under GPUWM_DYCORE_FAST_ADVECTION=1
             # (experimental, opt-in): each cell's PD scale, formed once.
+            from gpuwm.core import open_pd_fct
             from gpuwm.core.dycore_fast import ADVECTION_ENV, requested
+            open_edges = open_pd_fct.open_domain(cfg)
             if requested(ADVECTION_ENV):
                 slots["pd_scale"] = m
-                # moist._fast_pd_stage: each cell's low-order divergence.
-                slots["pd_divlow"] = m
+                # moist._fast_pd_stage: each cell's low-order divergence.  Not
+                # on radiative-open domains, which that route never takes.
+                if not open_edges:
+                    slots["pd_divlow"] = m
+            # GPUWM_OPEN_PD_FCT=1 (experimental, opt-in): one limiter share per
+            # cell; the other borrows moist_rq_t.
+            if pd and open_edges and open_pd_fct.requested():
+                slots["pd_scale"] = m
         if chem_on and cfg.chem_adv_opt == 2:
             from gpuwm.core.chem_context import (
                 MONO_IMPLICIT_SLOT, MONO_SCRATCH_SLOTS,
@@ -7646,6 +7679,8 @@ def scratch_slot_registry(cfg: RunConfig, *,
             p3_flags=(2, ny, nx),
             refl_10cm=m,
         )
+        if getattr(cfg, "p3_wet_ice_refl", 0):
+            slots.update(p3_zwet=m, p3_fw=m)
         if not _p3_row.predict_nc:
             # The wrapper's zeroed specified-Nc array (module_mp_p3.F:847);
             # a predicted-Nc package passes its prognostic nc instead.
@@ -8161,6 +8196,9 @@ def scratch_slot_registry(cfg: RunConfig, *,
         if _os.environ.get("GPUWM_RK3_GRAPH", "").strip().lower() in ("1", "true", "yes", "on"):
             slots.update(rk3g_phy_ru=xs, rk3g_phy_rv=ys, rk3g_phy_rtheta=m, rk3g_phy_rqv=m, rk3g_phy_rqc=m,
                          rk3g_phy_rqr=m, rk3g_phy_rqi=m, rk3g_phy_rqs=m, rk3g_phy_rw=fl)
+        # ARWEN_PLUS (gpuwm.core.arwen_plus): the fused steps' planes, present only while it is on.
+        from gpuwm.core import arwen_plus
+        slots.update(arwen_plus.scratch_slots(cfg))
         if not cfg.moist:
             slots.update(physics_dry_qv=m, physics_dry_qc=m)
         # physics.py:1541-1550 substitutes a zero-filled scratch plane only
@@ -8930,6 +8968,24 @@ SCRATCH_SLOT_LIFETIME_AUDIT = (
         "and diagnosed in kloop1 -- none of them carries a value across a "
         "call boundary"),
     ScratchSlotLifetime(
+        ("pbl3d_qke",), "write_before_read",
+        "gpuwm/core/pbl3d.py:before_pbl",
+        "the kernel writes every cell of the slot and the next statement "
+        "copies it into the driver's QKE field; nothing reads it after"),
+    ScratchSlotLifetime(
+        ("cs3d_tau", "cs3d_source", "cs3d_qcb", "cs3d_qib", "cs3d_zero",
+         "cs3d_column", "cs3d_scattered", "cs3d_through", "cs3d_arriving",
+         "cs3d_east", "cs3d_north", "cs3d_cells"), "write_before_read",
+        "gpuwm/core/cloud_shadow3d.py:CloudShadow3D.after_radiation, redistribute",
+        "each radiation call fills every word of all twelve before a kernel "
+        "reads it, and the fluxes it returns are new arrays"),
+    ScratchSlotLifetime(
+        ("p3_zwet", "p3_fw"), "write_before_read",
+        "gpuwm/core/p3_wet_ice.py:after_p3",
+        "the kernel writes every cell of both; the reflectivity is copied "
+        "into the output slot in the same call and the liquid fraction is "
+        "a diagnostic nothing later reads"),
+    ScratchSlotLifetime(
         ("p3_vmi", "p3_di", "p3_rhopo", "p3_effc", "p3_effi", "p3_vmi2", "p3_di2", "p3_rhopo2"),
         "write_before_read",
         "gpuwm/core/p3.py:1749-1751 (allocation), :p3_main diagnostic pass; "
@@ -9516,6 +9572,12 @@ SCRATCH_SLOT_LIFETIME_AUDIT += (
     ScratchSlotLifetime(("rk3g_phy_*",), "excluded_unproven",
         "gpuwm/core/rk3_graph.py _stabilize_physics_tendencies",
         "Graph-captured pointers; never shared across domains"),)
+# ArWen+'s fused steps (gpuwm.core.arwen_plus): present only while the switch is on, on one domain, so there is
+# no other domain to share them with.
+SCRATCH_SLOT_LIFETIME_AUDIT += (
+    ScratchSlotLifetime(("arwen_plus_*",), "excluded_unproven",
+        "gpuwm/core/arwen_plus.py scratch_slots",
+        "Work planes of the fused steps; the switch runs one domain"),)
 SCRATCH_SLOT_LIFETIME_AUDIT += (
     ScratchSlotLifetime(patterns=("native_column_*",), kind="write_before_read",
         evidence="gpuwm.core.microphysics._apply_registered_column",
@@ -12889,8 +12951,15 @@ def estimate_experiment(
             return (4 in radiation_scheme_ids(dc.run)
                     and rrtmg_variant(dc.run) == RRTMG_VARIANT_LEGACY)
 
+        # The bytes of the module the run takes: fast numerics run
+        # GPUWM_RRTMG_FAST's fused kernels by default (3.0.13), which hold
+        # none of the ordinary solvers' per-g-point slots.  Priced as the
+        # ordinary pair, the 150 x 150 x 49 OKC case was charged 10.01 GiB
+        # on a card with room for a run that peaked at 5.32 GiB (RTX 5090,
+        # 15 Dec 2026).  The width rule below stays the call's own.
         legacy_calls = tuple(
-            legacy_radiation_vram_bytes(column_chunk=None, **legacy_terms(dc))
+            legacy_radiation_vram_bytes(column_chunk=None, fast=None,
+                                        **legacy_terms(dc))
             if is_legacy(dc) else 0 for dc in exp.domains)
         legacy_envelope = max(legacy_calls, default=0)
     from gpuwm.core.flg_radiation import flg_radiation_vram_bytes
@@ -13010,7 +13079,8 @@ def estimate_experiment(
 
     def at(widths):
         calls = tuple(
-            legacy_radiation_vram_bytes(column_chunk=width, **legacy_terms(dc))
+            legacy_radiation_vram_bytes(column_chunk=width, fast=None,
+                                        **legacy_terms(dc))
             if width else call
             for dc, width, call in zip(exp.domains, widths, legacy_calls))
         return replace(
@@ -17140,6 +17210,10 @@ def register_cli(subparsers) -> None:
                         "the producing namelist.input), the input of `gpuwm "
                         "run --met-em`, in place of CONFIG.  Reads no "
                         "WPS_GEOG: the met_em files carry the static fields")
+    p.add_argument("--tiles", choices=("on", "auto"), default=None,
+                   help="with --met-em: price the run that gpuwm run --met-em DIR --tiles MODE makes, with its [tiles] table")
+    p.add_argument("--tiles-vram-gib", type=float, default=None, metavar="GIB",
+                   help="with --met-em --tiles: the [tiles] vram_budget_bytes the run is given")
     p.add_argument("--prepared-root", type=Path, default=None, metavar="DIR",
                    help="verify prepared forecast inputs and price their "
                         "land cover and retained boundary tables; "

@@ -5171,6 +5171,11 @@ pub(crate) fn isolate_panics<T>(
 /// The run's total precipitation (`apcp`): RAINC + RAINNC + RAINSH, each plane that exists, by the shared sum
 /// ([`rustwx_calc::surface::total_precip`]) the any-point column store also writes, so a point forecast's
 /// precipitation is the map's.
+///
+/// A parent frame whose two-way child has moved carries [`RAIN_RELOCATION_CARRY`]: what each move's first feedback
+/// replaced in its totals there (the parent's own minus the nest's, WRF's "avg" rule), summed per cell. It is added
+/// back, so the run total and every window differenced from it are the rain that fell rather than the replacement.
+/// The counters in the file stay as WRF writes them.
 fn total_precip(file: &WrfFile, timeidx: usize, cells: usize) -> Option<Vec<f32>> {
     let planes: Vec<Vec<f64>> = ["RAINC", "RAINNC", "RAINSH"]
         .iter()
@@ -5180,7 +5185,75 @@ fn total_precip(file: &WrfFile, timeidx: usize, cells: usize) -> Option<Vec<f32>
         })
         .collect();
     let refs: Vec<&[f64]> = planes.iter().map(Vec::as_slice).collect();
-    rustwx_calc::surface::total_precip(&refs, cells)
+    let mut values = rustwx_calc::surface::total_precip(&refs, cells)?;
+    if let Ok(head) = file.global_attr_str(RAIN_RELOCATION_CARRY) {
+        // A carry this frame cannot apply is a defect in the writer: the map would show the replacement as rain
+        // lost, so no total is drawn from this frame and the reason is printed.
+        let chunk = |number: usize| file.global_attr_str(&format!("{RAIN_RELOCATION_CARRY}_{number:04}")).ok();
+        if let Err(error) = add_rain_relocation_carry(&head, chunk, &mut values) {
+            eprintln!("apcp: {RAIN_RELOCATION_CARRY} refused, no precipitation total from this frame: {error}");
+            return None;
+        }
+    }
+    Some(values)
+}
+
+/// The global attribute of a parent frame whose two-way child moved (gpuwm.core.nest_rain_relocation): a JSON head;
+/// the cells follow in `GPUWM_RAIN_RELOCATION_CARRY_0001`, `_0002`, ... as hex of little-endian (u32 flat cell, f32
+/// mm) records, so no attribute passes HDF5's 65,535-byte compact-message limit however many moves a run makes.
+pub const RAIN_RELOCATION_CARRY: &str = "GPUWM_RAIN_RELOCATION_CARRY";
+const RAIN_RELOCATION_CARRY_SCHEMA: &str = "gpuwm.rain-relocation-carry.v2";
+
+#[derive(Deserialize)]
+struct RainRelocationCarry {
+    schema: String,
+    ny: usize,
+    nx: usize,
+    cells: usize,
+    chunks: usize,
+}
+
+fn hex_bytes(text: &str) -> Result<Vec<u8>, String> {
+    if text.len() % 2 != 0 {
+        return Err("odd-length hex".to_string());
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).map_err(|error| error.to_string()))
+        .collect()
+}
+
+/// Add a frame's carry to its precipitation total (row-major cells of the mass grid, mm). `chunk(n)` reads the
+/// frame's `GPUWM_RAIN_RELOCATION_CARRY_000n` attribute.
+fn add_rain_relocation_carry(
+    head: &str,
+    chunk: impl Fn(usize) -> Option<String>,
+    values: &mut [f32],
+) -> Result<(), String> {
+    let carry: RainRelocationCarry = serde_json::from_str(head).map_err(|error| error.to_string())?;
+    if carry.schema != RAIN_RELOCATION_CARRY_SCHEMA {
+        return Err(format!("schema {} is not {RAIN_RELOCATION_CARRY_SCHEMA}", carry.schema));
+    }
+    if carry.ny * carry.nx != values.len() {
+        return Err(format!("{}x{} grid against a {}-cell plane", carry.ny, carry.nx, values.len()));
+    }
+    let mut raw = Vec::with_capacity(carry.cells * 8);
+    for number in 1..=carry.chunks {
+        let text = chunk(number).ok_or_else(|| format!("{RAIN_RELOCATION_CARRY}_{number:04} is missing"))?;
+        raw.extend(hex_bytes(&text)?);
+    }
+    if raw.len() != carry.cells * 8 {
+        return Err(format!("{} cells named, {} bytes carried", carry.cells, raw.len()));
+    }
+    for record in raw.chunks_exact(8) {
+        let cell = u32::from_le_bytes(record[..4].try_into().unwrap()) as usize;
+        let mm = f32::from_le_bytes(record[4..].try_into().unwrap());
+        let value = values.get_mut(cell).ok_or_else(|| format!("cell {cell} is off the plane"))?;
+        if value.is_finite() {
+            *value = (f64::from(*value) + f64::from(mm)) as f32;
+        }
+    }
+    Ok(())
 }
 
 fn clean_values(values: &[f64]) -> Vec<f32> {
@@ -7661,5 +7734,45 @@ mod cartesian_plane_tests {
         let mut as_degrees = bump.clone();
         display_mslp_on_grid(&mut as_degrees, &terrain, &grid, None);
         assert_ne!(on_plane, as_degrees, "the plane's km must not be read as degrees");
+    }
+}
+
+#[cfg(test)]
+mod rain_relocation_carry_tests {
+    use super::*;
+
+    fn records(cells: &[(u32, f32)]) -> String {
+        cells
+            .iter()
+            .flat_map(|(cell, mm)| cell.to_le_bytes().into_iter().chain(mm.to_le_bytes()))
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    /// A parent frame after a two-way nest move: the cells the move's feedback replaced get the parent-minus-nest
+    /// amount back across chunk attributes, every other cell is untouched, and a carry for another grid, a missing
+    /// chunk or a cell off the plane is refused rather than misplaced.
+    #[test]
+    fn a_moves_replaced_totals_are_added_back_on_their_cells_only() {
+        let mut values = vec![1.0_f32, 2.0, 0.0, 4.0, f32::NAN, 6.0];
+        let head = r#"{"schema":"gpuwm.rain-relocation-carry.v2","ny":2,"nx":3,"cells":3,"chunks":2}"#;
+        let first = records(&[(2, 5.5646e-05), (4, 1.0)]);
+        let second = records(&[(5, -0.25)]);
+        let chunk = |n: usize| match n {
+            1 => Some(first.clone()),
+            2 => Some(second.clone()),
+            _ => None,
+        };
+        add_rain_relocation_carry(head, chunk, &mut values).unwrap();
+        assert_eq!(&values[..2], &[1.0, 2.0]);
+        assert_eq!(values[2], 5.5646e-05_f32);
+        assert_eq!(values[3], 4.0);
+        assert!(values[4].is_nan(), "an off-domain cell stays off the map");
+        assert_eq!(values[5], 5.75);
+        let other_grid = r#"{"schema":"gpuwm.rain-relocation-carry.v2","ny":3,"nx":3,"cells":1,"chunks":1}"#;
+        assert!(add_rain_relocation_carry(other_grid, |_| Some(records(&[(2, 1.0)])), &mut values.clone()).is_err());
+        assert!(add_rain_relocation_carry(head, |n| (n == 1).then(|| first.clone()), &mut values.clone()).is_err());
+        let off = r#"{"schema":"gpuwm.rain-relocation-carry.v2","ny":2,"nx":3,"cells":1,"chunks":1}"#;
+        assert!(add_rain_relocation_carry(off, |_| Some(records(&[(6, 1.0)])), &mut values.clone()).is_err());
     }
 }

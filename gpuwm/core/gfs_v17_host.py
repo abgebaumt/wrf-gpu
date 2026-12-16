@@ -20,6 +20,7 @@ Nothing here runs unless the gfs_v17 row sets physics_order = "gfs_v17_group".
 """
 from __future__ import annotations
 
+import calendar
 import json
 import math
 from datetime import timedelta
@@ -328,6 +329,8 @@ class GfsV17Host:
         f["forecast_utc_hour"] = valid.hour + valid.minute / 60.0 + valid.second / 3600.0
         doy = valid.timetuple().tm_yday
         f["forecast_julian_day"] = (doy - 1) + f["forecast_utc_hour"] / 24.0
+        # the pool template is of 2024: a run in another year kept its 366 days
+        f["number_of_days_in_current_year"] = 366 if calendar.isleap(valid.year) else 365
         f["date_and_time_of_forecast_in_united_states_order"] = self.cp.asarray(
             np.array([valid.year, valid.month, valid.day, 0, valid.hour, valid.minute, valid.second, 0], np.int32))
         s = self.start_time

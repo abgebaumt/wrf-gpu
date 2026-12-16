@@ -1504,9 +1504,15 @@ def _history_identity_attribute(name: str) -> bool:
     # own series, so a windowed product never had a second whole-hour frame
     # to fold: the default HRRR v4 recipe's go render exited 1 on its
     # windowed pass ("'windowed' names no product these frames can draw").
+    # The rain-relocation carry (gpuwm.core.nest_rain_relocation) grows at
+    # each move of a two-way child, so it is per-frame state too. Counted as
+    # identity it cut a moving nest's parent series at every move, and no
+    # 1 h window across a move had both its frames: the wet case's d01
+    # qpf_1h at F001 and F002 drew nothing ("missing stored frame(s) at F000").
     return (name in names or name.endswith("_PHYSICS")
             or name.startswith("GPUWM_") and not name.startswith("GPUWM_CARRIER_")
-            and not name.endswith("_LEDGER"))
+            and not name.endswith("_LEDGER")
+            and not name.startswith("GPUWM_RAIN_RELOCATION_CARRY"))
 
 
 #: What one moving nest's history frames differ by and nothing else: where
@@ -3768,6 +3774,11 @@ def render_main(args: argparse.Namespace) -> int:
               + " name separate comparison inputs; choose one comparison",
               file=sys.stderr)
         return 2
+    if getattr(args, "strip", None) and not getattr(args, "compare", None):
+        print("render: --strip sets a run beside its references; name them "
+              "with --compare, observations and forecasts in one list (for "
+              "example --compare mrms,hrrr --strip)", file=sys.stderr)
+        return 2
     if getattr(args, "compare", None):
         # A run beside a reference model's own fields: its own engine
         # (rw_compare), its own product names and its own inputs (frames
@@ -4137,7 +4148,9 @@ def register_cli(subparsers) -> None:
     parser.add_argument("--bounds", dest="cf_bounds", metavar="W,E,S,N",
                         help="zoom: draw the map over this geographic extent in degrees, e.g. "
                              "--bounds=-94.6,-92.8,45.45,46.55; the engine lays out the title and "
-                             "colour bar for the zoomed frame (wrfout, --diff and --cf renders)")
+                             "colour bar for the zoomed frame (wrfout, --diff and --cf renders). On a "
+                             "canvas sized from the domain, a box that is the whole domain written in "
+                             "degrees draws the domain's own frame")
     parser.add_argument("--cf-table", type=Path, metavar="FILE.json",
                         help="CF variable product table (default: packaged production rows)")
     parser.add_argument("--contours", dest="cf_contours", metavar="NAME[,NAME]",
@@ -4216,7 +4229,10 @@ def register_cli(subparsers) -> None:
     parser.add_argument(
         "--size", default="auto", metavar="WxH|auto",
         help="output pixels, rust engine; 'auto' (the default) sizes each "
-             "canvas from its domain's shape, WxH draws a fixed canvas")
+             "canvas from its domain's shape, WxH draws a canvas W wide and "
+             "H tall, taller only by the rows a header needs to be drawn whole; "
+             "a product of several panels fills exactly W x H, or is left out "
+             "by name with the smallest size that holds it")
     parser.add_argument(
         # None, not the string: the default is resolved at render time
         # by `default_source_label()`, which asks provenance which tree

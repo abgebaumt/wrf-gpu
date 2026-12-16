@@ -2148,8 +2148,8 @@ def _wrfbdy_hydrometeor_plan(cache: PreparedCache, inventory,
     Now: every hydrometeor mass and paired number the prepared boundary
     carries and the wrfbdy contract has a table for is written as the ring
     SERVES it -- the same function, at the cache's own
-    ``lbc_hydrometeor_envelope_km`` and grid spacing (held: value at the
-    smaller frame eroded along the edge, zero tendency; at 0 the linear
+    ``lbc_hydrometeor_envelope_km`` and grid spacing (held: each frame
+    capped at its stretch's median, linear between them; at 0 the linear
     table).  Stock WRF reads them only under ``&bdy_control have_bcs_moist
     = .true.`` (masses) and ``have_bcs_scalar = .true.`` (numbers); at its
     default ``.false.`` it ignores them (WRF run/README.namelist).  The
@@ -2193,8 +2193,9 @@ def _wrfbdy_hydrometeor_plan(cache: PreparedCache, inventory,
     rule = ("the linear table as prepared (lbc_hydrometeor_envelope_km = 0)"
             if radius == 0 else
             f"held as the forecast serves them (lbc_hydrometeor_envelope_km = "
-            f"{km:g}: the smaller of the two bracketing frames, the minimum "
-            f"over {radius} columns either way along the edge, zero tendency)")
+            f"{km:g}: each bracketing frame capped at the median, over {radius} "
+            "columns either way along the edge, of the two frames' mean; linear "
+            "between them)")
     # The key is preparation-inert (prepared_cache), so one cache serves
     # forecasts at any envelope; this file is written once, from the
     # cache's own value, and says so (item 10 review: it claimed to be what

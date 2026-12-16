@@ -544,8 +544,35 @@ __device__ __forceinline__
 )
 
 
+def _reconstruct_pre_guards(text: str) -> str:
+    """Keep the off arm of the two 3.0.16 guards, as a compiler without the
+    define does: GPUWM_RUC_SNOW_CLOSURE (``ruc_snow_closure``, opt-in) and
+    GPUWM_RUC_CANOPY_DRIP (the closed canopy drip of a fast run).  Every
+    ``#else`` and ``#endif`` of theirs names its guard, so no other
+    conditional is read and an unnamed arm stays and breaks the digest."""
+    for guard in ("GPUWM_RUC_CANOPY_DRIP", "GPUWM_RUC_SNOW_CLOSURE"):
+        kept, keep = [], None
+        for line in text.splitlines(keepends=True):
+            word = line.strip()
+            if word in (f"#ifdef {guard}", f"#ifndef {guard}"):
+                assert keep is None, line
+                keep = word.startswith("#ifndef")
+            elif word == f"#else /* {guard} */":
+                assert keep is not None, line
+                keep = not keep
+            elif word in (f"#endif /* {guard} */", f"#endif /* ! {guard} */"):
+                assert keep is not None, line
+                keep = None
+            elif keep is not False:
+                kept.append(line)
+        assert keep is None, guard
+        text = "".join(kept)
+    return text
+
+
 def _reconstruct_pre_libm_words(text: str) -> str:
-    """Undo the libm-words edit, hunk by hunk."""
+    """Undo the 3.0.16 guards, then the libm-words edit, hunk by hunk."""
+    text = _reconstruct_pre_guards(text)
     for shipped, original in LIBM_WORDS_EDITS:
         assert text.count(shipped) == 1, shipped
         text = text.replace(shipped, original)

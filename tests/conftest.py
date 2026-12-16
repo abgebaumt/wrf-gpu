@@ -26,6 +26,7 @@ import ast
 import functools
 import os
 import pathlib
+import sys
 import re
 
 # Kernel numerics for the battery (owner ruling 2026-10-16: fast is the default, strict the opt-in).  The
@@ -984,6 +985,20 @@ def _door_written_environment_restored():
 
 
 @pytest.fixture(autouse=True)
+def _explain_pointer_forgotten():
+    """Forget the command line a test handed the go door directly.
+
+    THE BREAKAGE THIS PREVENTS (3.0.16 cut, Stage 1 with every test file on it): cli._dispatch_argv records its argv for
+    the "--explain" pointer, and a test that called it without cli.main's scope left it there, so later refusals on the
+    same worker named that test's command (seven tests of five files failed in the full suite only).
+    """
+    yield
+    explain = sys.modules.get("gpuwm.explain")
+    if explain is not None:
+        explain._INVOCATION, explain._EXPLAIN_ACTIVE = None, False
+
+
+@pytest.fixture(autouse=True)
 def _isolated_fetch_store(tmp_path_factory, monkeypatch):
     """Give every test its own box fetch store (gpuwm.fetch_store).
 
@@ -1065,6 +1080,32 @@ def _hydro_door_tools_unprobed_outside_hydro_tests(request, monkeypatch):
     from gpuwm.hydro import door as hydro_door
     monkeypatch.setattr(hydro_door, "probe", lambda row: [
         "hydro provider tools not probed outside the hydro test modules"])
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _reader_probe_answered_by_the_real_reader():
+    """The door's rw_netcdf probe is asked once, of the real reader, before any test doubles Popen.
+
+    Since 387b4d3d2a (3.0.15) every forecast door checks the selected native
+    bridges before it starts (gpuwm.bridges.check_startup_bridges).  With
+    natives staged, the reader's ``--abi`` probe ran through the tests'
+    stage-counting Popen doubles (test_a_failing_stage_replays_its_output_and_stops
+    returned 2, not 3), and gpuwm.netcdf_bridge keeps each binary's answer for
+    the process, so every later `gpuwm go` in that worker was refused as "cannot
+    report its capabilities": 36 cases in four files on one worker, by test order
+    alone (a test host, 15 Dec 2026).  The real answer is the one a run gets; asked
+    here first, it is the one kept.  A reader that really fails still fails.
+    """
+
+    try:
+        from gpuwm.netcdf_bridge import netcdf_candidates, reader_abi_problem
+
+        reader = next((p for p in netcdf_candidates() if p.is_file()), None)
+        if reader is not None:
+            reader_abi_problem(reader.resolve())
+    except Exception:                                   # noqa: BLE001
+        pass
+    yield
 
 
 @pytest.fixture(autouse=True)

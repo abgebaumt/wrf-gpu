@@ -175,6 +175,9 @@ def test_every_start_hour_the_guidance_offers_is_one_the_fetchs_lead_resolver_ta
 
     now = datetime(2026, 9, 26, 20, 28)
     route = fetch_routes.table_route(source)
+    # The hours of an archive that has ended (GEFS v11) are those of its last whole day.
+    closed = fetch_routes.record_closed_at(route)
+    day = now if closed is None else min(now, closed - timedelta(days=1))
     from route_fixture_windows import analysis_only
     single_time = analysis_only(source)
     for hours in (1, 2, 3, 6, 9, 12, 24, 36, 48, 72, 120, 168, 240, 384):
@@ -186,7 +189,7 @@ def test_every_start_hour_the_guidance_offers_is_one_the_fetchs_lead_resolver_ta
             continue
         assert document["last_hour"] % document["cadence_hours"] == 0
         for hour in document["cycle_hours"]:
-            fetch_routes.resolve_leads(route, now.replace(hour=hour), document["last_hour"],
+            fetch_routes.resolve_leads(route, day.replace(hour=hour), document["last_hour"],
                                        cadence=document["cadence_hours"])
 
 

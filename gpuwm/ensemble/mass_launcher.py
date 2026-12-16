@@ -210,6 +210,8 @@ class BranchInitialization:
         self.restored_at = time.perf_counter()
         for node in model.walk_parent_first():
             self.capture.initial_rain[node.cfg.grid_id] = self.capture.rain(node.state)
+            self.capture.rain_since[node.cfg.grid_id] = (
+                kwargs['start_time']+timedelta(seconds=float(node.state.elapsed_seconds)))
             if self.amplitude > 0:
                 self.receipt.append(initialize_member_winds(state=node.state, cfg=node.cfg.run,
                     member_indices=(self.member['member_id'],), seeds=(self.member['seed'],),
@@ -245,6 +247,9 @@ class ThinCapture:
         self.root, self.member, self.pool = Path(root), member, pool
         self.frames, self.pending = [], []
         self.initial_rain = {}
+        #: The instant each grid's rain is counted from: the branch, one history interval before this member's first
+        #: frame (a resume does not write its parent's instant again). Every frame's row carries it, for its maps' titles.
+        self.rain_since = {}
         self.common = None
         self.cyclone_request = cyclone_request
         if cyclone_request is not None:
@@ -331,7 +336,7 @@ class ThinCapture:
         coords = {name: np.asarray(metadata[key], dtype=np.float32) for name, key in
                   (('latitude', 'XLAT'), ('longitude', 'XLONG'))}
         row = {'grid_id': grid_id, 'episode': episode, 'valid_time': valid_time.isoformat(),
-               'path': str(path), 'track': None}
+               'path': str(path), 'track': None, 'totals_since': self.rain_since[key].isoformat()}
         def write():
             from gpuwm.core.storm_tracking import locate_signal
             shape = arrays['refl'].shape

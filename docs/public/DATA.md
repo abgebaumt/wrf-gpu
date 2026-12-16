@@ -8,7 +8,7 @@ geography tree `gpuwm fetch-geog` downloads and stages. `gpuwm fetch
 | | sources |
 |---|---|
 | hand-written transports (this page, in detail) | `gfs`, `gdas`, `hrrr`, `era5` |
-| [packaged route table](#every-other-source-the-packaged-route-table) | `hrrr-prs`, `hrrr-native`, `rap`, `rap-native`, `rrfs`, `rrfs-ens`, `gefs`, `aigfs`, `aigefs`, `ecmwf-open-data`, `ecmwf-ens`, `aifs`, `icon-global`, `icon-eu`, `icon-d2`, `gem-gdps` |
+| [packaged route table](#every-other-source-the-packaged-route-table) | `hrrr-prs`, `hrrr-native`, `rap`, `rap13`, `rap-native`, `rap-native-na`, `rrfs`, `rrfs-ens`, `gefs`, `aigfs`, `aigefs`, `ecmwf-open-data`, `ecmwf-ens`, `aifs`, `icon-global`, `icon-eu`, `icon-d2`, `gem-gdps` |
 | native CF subset (NOAA PSL THREDDS, annual per-variable files, 1836 to 2015) | `20crv3-cf` |
 | refused by name, with a remedy | `era5-l137`, `20crv3`, `mapped` -- no bytes at a path a fetch can resolve; the refusal prints the `gpuwm prep` line that runs on a folder you fill (`--source-root DIR`), or for `mapped` on your own mapping (see [SOURCES.md](SOURCES.md#sources-with-no-fetch-door)) |
 
@@ -463,7 +463,9 @@ every row. Adding a model's front door is a row in that file.
 # one command per source; --cycle is explicit (these producers' lags
 # differ by hours, so there is no accurate 'latest' to resolve)
 gpuwm fetch --source rap      --cycle 2026-08-16T00 --hours 6 --out data/rap
+gpuwm fetch --source rap13    --cycle 2026-12-14T18 --hours 6 --out data/rap13
 gpuwm fetch --source rap-native --cycle 2026-10-02T18 --hours 3 --cadence 3 --out data/rap-native
+gpuwm fetch --source nam218   --cycle 2021-12-10T18 --hours 12 --out data/nam218
 gpuwm fetch --source hrrr-native --cycle 2026-10-02T18 --hours 0 --out data/hrrr-native
 gpuwm fetch --source icon-eu  --cycle 2026-08-17T12 --hours 6 --out data/icon
 gpuwm fetch --source icon-d2  --cycle 2026-09-27T12 --hours 3 --out data/icon-d2
@@ -892,8 +894,8 @@ default set carries only permissively licensed sources: soil categories
 are the SoilGrids250m tiles (CC BY 4.0) WPS selects with `soilgrids`,
 and deep-soil temperature is built on your machine from the ERA5
 climatology (Licence to Use Copernicus Products). WPS's own defaults for
-those two fields are held out for their licences (see *Provenance and
-attribution* below). One command downloads and stages all of it:
+those two fields, and the BNU soil pair, are held out for their licences
+(see *Provenance and attribution* below). One command downloads and stages all of it:
 
 ```bash
 gpuwm fetch-geog
@@ -906,11 +908,11 @@ gpuwm fetch-geog
   `~/Downloads` on Windows and to the XDG data directory
   (`$XDG_DATA_HOME/gpuwm`, usually `~/.local/share/gpuwm`) everywhere
   else.
-- **Size:** ~2.7 GB download, ~34 GB unpacked for the default set.
-  `--datasets wrf` stages what the WRF static builder opens (~2.6 GB
-  download, ~28 GB unpacked) and leaves out the other eight default
-  datasets (~6 GB unpacked): the two land-use archives only `gpuwm mesh`
-  reads, and the lake-depth, BNU soil and orographic-drag sets that a
+- **Size:** ~2.7 GB download, ~32 GB unpacked for the default set.
+  `--datasets wrf` stages what a regional forecast reads (~2.6 GB
+  download, ~28 GB unpacked) and leaves out the other six default
+  datasets (~4 GB unpacked): the two land-use archives only `gpuwm mesh`
+  reads, and the lake-depth and orographic-drag sets that a
   namelist option selects; `--datasets mesh` narrows the other way. Both
   include the `soilgrids` archive (864 MB, ~13 GB unpacked), which
   holds the default soil categories. `--list` previews the per-dataset table (and what is already
@@ -1029,6 +1031,7 @@ sources and licences:
 | `soiltemp_era5_1deg` | 1-degree annual-mean deep-soil temperature (2 m temperature reduced to sea level) | ERA5 (Hersbach et al. 2020, doi:10.1002/qj.3803), 1990-2019 hourly climatology as published by WeatherBench 2 (Rasp et al. 2024, doi:10.1029/2023MS004019), built locally by `gpuwm fetch-geog`; Licence to Use Copernicus Products (<https://cds.climate.copernicus.eu/api/v2/terms/static/licence-to-use-copernicus-products.pdf>): free, worldwide, commercial use allowed, attribution required | yes |
 | `soiltype_top_30s`, `soiltype_bot_30s` | 16-category top-/bottom-layer soil texture (WPS's default) | STATSGO inside CONUS (USDA NRCS, public domain) + the FAO-UNESCO Digital Soil Map of the World elsewhere. The DSMW's own notes (Version 3.6, Jan 2003, <https://swat.tamu.edu/media/116411/notes.txt>) say "(C) FAO/UNESCO, 1995 All rights reserved worldwide", "All proprietary rights ... shall remain the property of FAO" and "The user shall not reproduce for the benefit of third parties the data", with permission required from FAO's Publications Division. **Not permissive.** | no: by name only (`30s`, `--soilcat-data STATSGO`) |
 | `soiltemp_1deg` | 1-degree annual-mean deep-soil temperature (WPS's default) | The Noah-MP TBOT READ_ME (<https://ral.ucar.edu/sites/default/files/public/product-tool/noah-multiparameterization-land-surface-model-noah-mp-lsm/tbot/READ_ME>): 1-degree annual-mean 2 m air temperature from ISLSCP-I (ECMWF 1987-88 analyses, adjusted to 1000 mb). The ISLSCP-I Vol. 4 record at CEDA (<https://catalogue.ceda.ac.uk/uuid/b9c3effaab9fe9a2206b58af500f157d>) states Permitted Use "Unstated" and links a missing licence file; NCAR states none. **Licence unclear, so not cleared.** | no: by name only (`islscp_soiltemp`, `--soiltemp-data ISLSCP`) |
+| `bnu_soiltype_top`, `bnu_soiltype_bot` | 16-category top-/bottom-layer soil texture, the one HRRR's soil moisture is made on | NCAR lists both with no source, citation or terms. The likely origin is Beijing Normal University's Global Soil Dataset for Earth System Modeling (<http://globalchange.bnu.edu.cn/research/soilw>; Shangguan et al. 2014, doi:10.1002/2013MS000293), which asks for acknowledgement, states no licence, and is built partly on the FAO-UNESCO Soil Map of the World. **Licence unclear, so not cleared.** | no: by name only (`bnu_soil_30s`). An HRRR start off HRRR's own grid reads the pair where the geography tree holds it; elsewhere it builds on SoilGrids and prints one line with the command that fetches the pair |
 
 If you publish work built on these fields, credit NCAR/UCAR's WPS
 geographical data distribution and the underlying providers: USGS for
@@ -1038,7 +1041,8 @@ the deep-soil temperature, "Contains modified Copernicus Climate Change
 Service information (ERA5); neither the European Commission nor ECMWF is
 responsible for any use of this information", which the Copernicus
 licence requires. A run that opts into a held-out dataset should also
-credit FAO/UNESCO or ISLSCP-I, and is bound by their terms.
+credit FAO/UNESCO, ISLSCP-I or Shangguan et al. (2014), and is bound by
+their terms.
 
 Against the held-out WPS field, the ERA5 deep-soil temperature is 1.9 K
 warmer on average over common land cells (median 1.8 K, 5th to 95th
@@ -1150,7 +1154,7 @@ bridges, the case data and the card locks can be shared.
 - **Case data.** `GPUWM_CASE_DATA_ROOT` (above) points every account at
   one geography and data tree.
 - **Geography.** `GPUWM_WPS_GEOG` points every account at one WPS_GEOG
-  archive (about 34 GB on disk), for `gpuwm fetch-geog` and every command
+  archive (about 32 GB on disk), for `gpuwm fetch-geog` and every command
   that reads it. One account stages it once; the others then find it
   complete and fetch nothing:
 
@@ -1184,11 +1188,11 @@ bridges, the case data and the card locks can be shared.
 
 | item | size | when |
 |---|---|---|
-| WPS_GEOG static tree (`gpuwm fetch-geog`) | ~2.7 GB download, ~34 GB unpacked; `--datasets wrf` stages ~2.6 GB download, ~28 GB unpacked and leaves out the other eight default datasets (~6 GB unpacked) | once |
+| WPS_GEOG static tree (`gpuwm fetch-geog`) | ~2.7 GB download, ~32 GB unpacked; `--datasets wrf` stages ~2.6 GB download, ~28 GB unpacked and leaves out the other six default datasets (~4 GB unpacked) | once |
 | CGLC-MODIS-LCZ land cover (`[static.highres]`, default) | 2.28 GB | once per `cache_root` |
 | GFS subsets | ~3.3 KB/deg2/h (e.g. ~3 MB/h at 30x30 deg) | per case |
-| HRRR, default whole files | ~1.1 GB/h (~21 GB for f00..f18) -- `wrfnat` 704 MB + `wrfprs` 427 MB, measured | per case |
-| HRRR, `--mode idx-subset` | ~0.44 GB/h (~8.4 GB for f00..f18), measured; saves bandwidth, costs wall clock | per case |
+| HRRR, `--mode full-file` | ~1.1 GB/h (~21 GB for f00..f18) -- `wrfnat` 704 MB + `wrfprs` 427 MB, measured | per case |
+| HRRR, the default record subset | ~0.5 GB/h (~9.5 GB for f00..f18), measured. HRRR's own vertical velocity and cloud, ice and rain numbers are 8 to 10 % of an analysis hour and about 16 % of a forecast hour; `--native-extras none` leaves them out, and a start from that has no vertical motion and no numbers | per case |
 | ERA5 retrieval | tens of MB per valid time (regional box) | per case |
 | Output frames (`wrfout`) | grid-dependent; ~198 MB/frame on a 250x200x49 domain; 20.1 GB for the four-domain 6 h reference run | per run |
 | Restart checkpoints | ~5.7 GB per four-domain checkpoint on the reference case | per `restart_interval_s` |

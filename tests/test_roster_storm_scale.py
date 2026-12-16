@@ -37,7 +37,9 @@ run_seconds = 194400.0
 def config(tmp_path, monkeypatch):
     path = tmp_path / "areaA54.toml"
     path.write_text(EXPERIMENT + CONFIG, encoding="utf-8")
-    experiment = SimpleNamespace(start_time=datetime(2026, 9, 18, 12), run_seconds=54 * 3600.0, domains=[object()])
+    experiment = SimpleNamespace(start_time=datetime(2026, 9, 18, 12), run_seconds=54 * 3600.0,
+                                 projection=SimpleNamespace(ref_lat=30.5, ref_lon=-80.5),
+                                 domains=[SimpleNamespace(run=SimpleNamespace(nx=518, ny=380, dx=3000.0, dy=3000.0))])
     import gpuwm.experiment
     monkeypatch.setattr(gpuwm.experiment, "load_experiment", lambda _path: experiment)
     return path

@@ -139,6 +139,12 @@ MOVED = {
     # (8) or k-epsilon (17) PBL reads it.
     "pbl_boulac_down_sign": (dict(bl_pbl_physics=8, sf_sfclay_physics=1),
                              {"pbl_boulac_down_sign"}),
+    # MY2 (3.0.16): on by default, echoed only under a MYNN generation that
+    # reads it.
+    "mynn_column_mass": (dict(bl_pbl_physics=5, sf_sfclay_physics=5,
+                              bl_mynn_version="gsd_41"),
+                         {"mynn_column_mass", "mynn_boulac_down_sign",
+                          "bl_mynn_version"}),
     "cycling": (dict(bl_mynn_version="gsd_41", cycling=True),
                 {"bl_mynn_version", "cycling"}),
     "diff_6th_form": (dict(diff_6th_form="noaa_wrf39", diff_6th_factor2=0.04),
@@ -181,10 +187,13 @@ DEFAULT_OFF = frozenset({
     # 2.9.10: WRF's ghg_input at the engine's fixed gases (0), absent as in
     # a header written before the key (checkpoint_identity).
     "ghg_input",
+    "rain_mix6_off",
     # 3.0.2: the boundary hydrometeor envelope at 25 km, the constant every
     # earlier run served with, is absent as in a header written before the
     # key (checkpoint_identity).
     "lbc_hydrometeor_envelope_km",
+    "ruc_snow_closure",
+    "qv_relaxation_mass",
     "umove", "vmove",
     # 2.9.11: the Fitch wind-farm controls with farm physics off
     # (labs/windfarm, gpuwm.wind_table.drop_inert_config).
@@ -251,6 +260,8 @@ DEFAULT_OFF = frozenset({
     # SNICAR incident spectrum, band count and solver, and the Noah-MP wetland
     # option: absent at their defaults (fold/noahmp-clean wetland/spectra/Toon).
     "snicar_solarspec_opt", "snicar_bandnumber_opt", "snicar_solver_opt", "noahmp_wetland",
+    # The experimental physics options, absent while off.
+    "pbl3d_opt", "cloud_shadow_3d", "p3_wet_ice_refl",
     # Noah-MP snow conductivity at option 1 and the snow-layer cold-start
     # profile while Noah-MP is off: absent (gpuwm.checkpoint_identity).
     "opt_tksno", "noahmp_snow_tinit",
@@ -324,6 +335,8 @@ DEFAULT_OFF = frozenset({
     # 3.0.3 ML1's second key (BouLac and k-epsilon PBL length sign): read by
     # those PBLs only, so absent here.
     "pbl_boulac_down_sign",
+    # 3.0.16 MY2 (MYNN column water): read by MYNN only, so absent here.
+    "mynn_column_mass",
     # 2.9.7 tc/nest: the nest accumulation archive is echoed only on a nested
     # domain with the archive on (restart._drop_inert_nest_archive); this
     # fixture is not nested, so it is absent, as in a 2.9.6 header.

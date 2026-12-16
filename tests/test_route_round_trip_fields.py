@@ -210,6 +210,15 @@ def test_a_field_the_forecast_reads_from_the_toml_emits(tmp_path):
     assert paths["namelist_input"].is_file()
 
 
+def test_the_mynn_column_water_correction_can_be_turned_off_on_the_hrrr_route(tmp_path):
+    """``mynn_column_mass`` (correct-mode MY2) moves the HRRR recipes' MYNN, so a run that wants
+    the fork's transport, or a 3.0.15 checkpoint continued, has to be able to say so here."""
+
+    exp, paths = _emit(tmp_path, "column-mass", mynn_column_mass=False)
+    assert exp.root.run.mynn_column_mass is False
+    assert paths["namelist_input"].is_file()
+
+
 def test_a_chem_switch_the_forecast_reads_from_the_toml_emits(tmp_path):
     """The chem operator's switches are group (b) too.
 

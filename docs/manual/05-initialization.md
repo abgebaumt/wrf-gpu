@@ -8,9 +8,9 @@ per-model adapter file fails the test (section 1.6).
 
 ## 5.1 The source registry: ids, coverage, horizons
 
-The registry (`gpuwm/source_adapters.py`) holds 92 rows. 65 are runnable;
-63 of them launch through `gpuwm go` (62 on the prepared route, `era5` on the
-experiment chain; section 5.8), and 73 ids have a `gpuwm fetch --source` door. The other
+The registry (`gpuwm/source_adapters.py`) holds 97 rows. 70 are runnable;
+68 of them launch through `gpuwm go` (67 on the prepared route, `era5` on the
+experiment chain; section 5.8), and 78 ids have a `gpuwm fetch --source` door. The other
 29 rows are registered and refused at the door with their own reason. Every
 count here is a live read of the registry through the functions the doors use
 (`gpuwm.source_drivability.intent_drivability`, `gpuwm.fetch_routes.all_fetchable_sources`),
@@ -48,9 +48,14 @@ held to the text by [tests/test_manual_registry_counts.py].
 | `hrrr-native` | `hrrr-mapped-native` | 1 h | f048 | `prepared:staged` | yes | HRRR native hybrid analysis (mapped) |
 | `nam218` | `nam-218`, `nam218-analysis`, `namanl` | 6 h | analysis only | `prepared:staged` | yes | NAM 12 km analyses (AWIPS grid 218, CONUS) |
 | `rap` | `rap-awip32` | 1 h | f051 | `prepared:staged` | yes | RAP (32 km North America) |
+| `rap13` | `rap-wrfprs` | 1 h | f051 | `prepared:staged` | yes | RAP (13 km North America, rotated lat-lon) |
+| `rap-native-na` | `rap-wrfnat` | 1 h | f051 | `prepared:staged` | yes | RAP hybrid levels (13 km North America, rotated lat-lon) |
 | `nam` | `nam-12km`, `nam12`, `nam-awphys` | 3 h | f084 | `prepared:staged` | yes | NAM 12 km forecasts (AWIPS grid 218, CONUS) |
 | `rrfs` | `rrfs-ops` | 1 h | f084 | `prepared:staged` | yes | RRFS (operational 3 km CONUS) |
 | `rrfs-ens` | `rrfsens` | 1 h | f060 | `prepared:staged` | yes | RRFS ensemble (public member subset) |
+| `rrfs-ens-ak` | `rrfsens-ak`, `refs-ak` | 1 h | f060 | `prepared:staged` | yes | RRFS ensemble, Alaska (public member subset) |
+| `rrfs-ens-hi` | `rrfsens-hi`, `refs-hi` | 1 h | f060 | `prepared:staged` | yes | RRFS ensemble, Hawaii (public member subset) |
+| `rrfs-ens-pr` | `rrfsens-pr`, `refs-pr` | 1 h | f060 | `prepared:staged` | yes | RRFS ensemble, Puerto Rico (public member subset) |
 | `rrfs-public` | `rrfs-retro`, `rrfs-retrospective` | 1 h | f084 | `prepared:staged` | yes | RRFS v1 public retrospectives (3 km CONUS) |
 | `era5` |  | 6 h | analysis only | `experiment (`[case_data]`)` | yes | ERA5 reanalysis (ECMWF) |
 | `era5-l137` | `era5-model-level`, `era5-ml` | 1 h | analysis only | `prepared:staged` (local bytes only) | no | ERA5 reanalysis (native 137 model levels) |
@@ -92,12 +97,12 @@ directions [tests/test_documented_source_spellings.py].
 
 ## 5.2 Fetch: which sources download, which refuse by name
 
-`gpuwm fetch --source` accepts 73 ids (`gpuwm.fetch_routes.all_fetchable_sources`, read live; the table in 5.1 marks which). `era5` downloads keyless from the ARCO
+`gpuwm fetch --source` accepts 78 ids (`gpuwm.fetch_routes.all_fetchable_sources`, read live; the table in 5.1 marks which). `era5` downloads keyless from the ARCO
 store with `--era5-provider arco`. With the CDS provider, it emits the exact
 two-part `cdsapi` request (pressure-level z/t/u/v/r at all 37 levels plus 16
 single-level fields), or retrieves it with `--retrieve` and configured
 credentials. Validate the CDS retrieval with `--validate`
-[docs/public/SOURCES.md; docs/public/DATA.md]. 33 sources ride a packaged route
+[docs/public/SOURCES.md; docs/public/DATA.md]. 38 sources ride a packaged route
 table (`gpuwm/authorities/rw-wps-fetch-routes.v1.json`, one engine;
 `gpuwm.fetch_routes.table_route_sources`, read live); `gfs`, `gdas`,
 `hrrr`, and `era5` keep hand-written transports predating the table.
@@ -418,12 +423,12 @@ in section 6.6.
 The single-command chain (`gpuwm go`, fetch through render) launches a source
 through the chain its registry row declares, not through a list of model names
 [gpuwm/runplan.py `prepared_chain_for_source`; gpuwm/source_drivability.py
-`intent_drivability`]. Read from the registry, of its 92 source rows:
+`intent_drivability`]. Read from the registry, of its 97 source rows:
 
-- **62 sources launch on the prepared route**: `gfs` on its own preparation
-  chain (`prepared:go`), `hrrr` on its own (`prepared:hrrr`), and 60 on the
+- **67 sources launch on the prepared route**: `gfs` on its own preparation
+  chain (`prepared:go`), `hrrr` on its own (`prepared:hrrr`), and 65 on the
   mapped preparation chain (`prepared:staged`) from their packaged profiles.
-  2 of the 62 (`20crv3`, `era5-l137`) take local bytes only: `data_dir` in the
+  2 of the 67 (`20crv3`, `era5-l137`) take local bytes only: `data_dir` in the
   plan, `gpuwm go --data-dir DIR`, or `[fetch].source_root`.
 - **1 source (`era5`) launches on the experiment chain** (`[case_data]`
   inputs).

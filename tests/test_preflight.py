@@ -703,9 +703,12 @@ def test_scratch_registry_feature_matrix(d01_cfg):
     assert kessler["smag_ru"] == (4, 6, 9) and kessler["smag_rqv"] == (4, 6, 8)
     assert kessler["diff6_x"] == (4, 6, 9) and kessler["diff6_y"] == (4, 7, 8)
     assert kessler["physics_validation_status"] == (1,)
-    # Open boundaries: PD final stage disabled -> no pd_* slots; not
-    # specified -> no LBC residents.
-    assert "pd_fxl" not in kessler and "lbc_relax_u" not in kessler
+    # Open boundaries run the PD final stage (3.0.16) -> its six face
+    # buffers and the folded scalar; not specified -> no LBC residents.
+    assert kessler["pd_fxl"] == kessler["pd_fxc"] == (4, 6, 9)
+    assert kessler["pd_fyl"] == (4, 7, 8) and kessler["pd_fzl"] == (5, 6, 8)
+    assert kessler["moist_pd_q0"] == (4, 6, 8)
+    assert "pd_divlow" not in kessler and "lbc_relax_u" not in kessler
     assert "cu_nca" not in kessler
 
     dry_phys = pf.scratch_slot_registry(
@@ -1435,7 +1438,12 @@ def test_every_scratch_call_site_is_classified(d01_cfg, monkeypatch):
                 # the whole global_rk_ family: build_stepper's padded
                 # profiles and scalars, GlobalHydrostaticStepper's work and
                 # PolarFFT buffers, history_fields' zero planes.
-                RunConfig(**_TINY, polar=True)):
+                RunConfig(**_TINY, polar=True),
+                # The experimental physics options (gpuwm.core.pbl3d,
+                # cloud_shadow3d, p3_wet_ice) and the slots each draws.
+                RunConfig(**_TINY, pbl3d_opt=1, cloud_shadow_3d=1),
+                RunConfig(**_TINY, moist=True, mp_physics=50,
+                          p3_wet_ice_refl=1)):
         known |= set(pf.scratch_slot_registry(cfg, n_lbc_intervals=2))
     # Every implemented option of every registry component, under the three
     # companion bases scheme slots hang off: plain moist, theta-m, and
@@ -1498,6 +1506,15 @@ def test_every_scratch_call_site_is_classified(d01_cfg, monkeypatch):
             RunConfig(**_TINY, moist=True, mp_physics=mp,
                       thompson_cloud_surface_booking=True), n_lbc_intervals=2))
     monkeypatch.delenv("GPUWM_THOMPSON_F32")
+    # ARWEN_PLUS (gpuwm.core.arwen_plus, experimental): its fused steps' planes, priced with every part on, on
+    # the HRRR family's physics with TEMPO (whose number concentrations the fused MYNN mixes).
+    from gpuwm.core import arwen_plus
+    with pytest.MonkeyPatch.context() as switch:
+        switch.setenv(arwen_plus.ENV, "1")
+        switch.setattr(arwen_plus, "on", lambda part: True)
+        known |= set(pf.scratch_slot_registry(
+            RunConfig(**_TINY, moist=True, mp_physics=900, km_opt=4, diff_opt=2, bl_pbl_physics=5,
+                      sf_sfclay_physics=5, scalar_pblmix=1), n_lbc_intervals=2))
     monkeypatch.delenv("GPUWM_DYCORE_FAST_ACOUSTIC")
     monkeypatch.delenv("GPUWM_DYCORE_FAST_ADVECTION")
     known_prefixes = {"cu_", "smag_r", "lbc_weights_",
@@ -1518,6 +1535,9 @@ def test_every_scratch_call_site_is_classified(d01_cfg, monkeypatch):
                       # REBUILT_SCRATCH_PREFIXES entry.
                       "mp_tempo_absent_"}
     allowed_variable_sites = {
+        # ArWen+ (experimental): the held mixing and filter rows of dycore._smag2d_specs, their slots as named there.
+        ("gpuwm/core/arwen_plus_mixing.py", "compute_smag_hd_fast"),
+        ("gpuwm/core/arwen_plus_mixing.py", "apply_diff6_rows_batched"),
         ("gpuwm/core/dycore.py", "add_smag2d_tendencies"),
         ("gpuwm/core/dycore.py", "_compute_wrf_smag_tendencies"),
         ("gpuwm/core/dycore.py", "prepare_fixed_tendencies"),
@@ -1731,6 +1751,9 @@ def test_every_scratch_call_site_is_classified(d01_cfg, monkeypatch):
     # anywhere else (``mp_`` and ``physics_`` are far too wide to admit
     # globally).  The generated names are checked after the scan.
     allowed_prefix_sites = {
+        # ArWen+ (experimental): one rate plane per mixed species and four solve rows, registered under the switch
+        # (gpuwm.core.arwen_plus.scratch_slots, priced above).
+        ("gpuwm/core/arwen_plus_mynn.py", "scalar_pblmix_rates", "arwen_plus_pblmix_"),
         ("gpuwm/core/lightning.py", "initialize_lightning", "ltng_"),
         ("gpuwm/core/lightning.py", "update_lightning", "ltng_"),
         ("gpuwm/core/fast_sbm_runtime.py", "apply", "fsbm_frame_"),
@@ -1759,6 +1782,8 @@ def test_every_scratch_call_site_is_classified(d01_cfg, monkeypatch):
         # (slot, shape, dtype) to the registry's polar rows both ways.
         ("gpuwm/core/global_state.py", "build_stepper", "global_rk_padded_"),
         ("gpuwm/core/global_step.py", "allocate", "global_rk_"),
+        # cloud_shadow3d.scratch_shapes' names, the registry's own source.
+        ("gpuwm/core/cloud_shadow3d.py", "after_radiation", "cs3d_"),
     }
     # The one sanctioned hand-off of the bound allocator: fast_sbm_runtime
     # .apply passes state.scratch to fast_sbm_cuda.launch, whose own literal

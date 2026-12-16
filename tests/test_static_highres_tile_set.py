@@ -76,9 +76,10 @@ def test_a_failed_tile_stops_the_queue_and_is_raised(monkeypatch):
 def test_copernicus_tiles_go_through_the_tile_set(monkeypatch, tmp_path):
     seen = []
 
-    def fake_set(tiles, url_for, path_for, *, urlopen=None):
+    def fake_set(tiles, url_for, path_for, *, urlopen=None, remember_absent=False):
         tiles = list(tiles)
         seen.append((url_for(tiles[0]), path_for(tiles[0])))
+        assert remember_absent, "GLO-30 is a closed release: its 404 answers are kept"
         return (), tuple(tiles)
 
     monkeypatch.setattr(highres_fetch, "_fetch_tile_set", fake_set)

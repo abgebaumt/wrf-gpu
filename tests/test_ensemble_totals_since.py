@@ -59,3 +59,24 @@ def test_the_stamp_is_spelled_as_an_aggregates_valid_time():
     assert totals_stamp(dt.datetime(2026, 12, 12, 0)) == "2026-12-12_00:00:00"
     assert totals_stamp("2026-12-12T06:00:00") == "2026-12-12_06:00:00"
     assert totals_stamp("2026-12-12_06:00:00") == "2026-12-12_06:00:00"
+
+
+def test_a_branched_member_counts_its_rain_from_the_branch_not_from_its_first_frame(tmp_path):
+    """THE BREAKAGE THIS PREVENTS: a branched set's rain maps named no period. The count starts at the checkpoint, one
+    history interval before the first frame, so a start read off the frames would be one interval late."""
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace as N
+
+    import numpy as np
+
+    from gpuwm.ensemble.mass_launcher import BranchInitialization, ThinCapture
+
+    with ThreadPoolExecutor(1) as pool:
+        capture = ThinCapture(tmp_path, {"member_id": 0}, pool)
+        member = {"member_id": 0, "seed": 1, "provenance": {}}
+        micro = N(rainnc=np.full((2, 2), 7.0))
+        node = N(cfg=N(grid_id=1), state=N(elapsed_seconds=6 * 3600.0, physics=N(microphysics=micro, fields={})))
+        BranchInitialization(None, member, 0.0, capture).after_restore(
+            model=N(walk_parent_first=lambda: [node]), start_time=dt.datetime(2026, 12, 12, 0))
+    assert capture.rain_since == {1: dt.datetime(2026, 12, 12, 6)}
+    assert float(capture.initial_rain[1][0, 0]) == 7.0

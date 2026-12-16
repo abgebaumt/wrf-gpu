@@ -367,3 +367,34 @@ def test_a_mapped_proof_carrying_the_soil_temperature_rebuild_passes_the_invento
             manifest=manifest,
             manifest_sha256=fixtures._sha256(fixture.source_manifest),
             experiment_config=None, wps_namelist=None, source="mapped")
+
+
+@pytest.mark.parametrize("where", ["both", "identity-only", "proof-only", "differs"])
+def test_a_roster_members_anomaly_binds_its_prepared_cache_to_the_proof(tmp_path, where):
+    # A roster member's prepared cache names its anomaly (gpuwm.ensemble.roster_anomaly); the forecast
+    # reader takes it only when the proof names the same one. Before the reader knew the key,
+    # every perturbed member was refused at the forecast.
+    fixture = _generic_fixture(tmp_path)
+    proof, manifest = _json(fixture.proof), _json(fixture.source_manifest)
+    paths, authority, _ = runner._validate_packaged_mapped_evidence(
+        prepared_root=fixture.prepared, proof=proof, manifest=manifest,
+        manifest_sha256=fixtures._sha256(fixture.source_manifest),
+        experiment_config=None, wps_namelist=None, source="mapped")
+    identity = _json(fixture.domain_bundle / "prepared-cache" / "header.json")["identity"]["source_identity"]
+    identity.update(grid_id=1, target_contract=authority["target_contract"],
+                    nested_source_orography={}, hierarchy_implementation_sha256={})
+    anomaly = {"schema": "gpuwm.member-anomaly.v1", "declaration_sha256": "e" * 64,
+               "donor_store_sha256": "f" * 64, "member": "p20", "sign": 1, "scale": 1.0,
+               "at": ["start", "boundaries"]}
+    if where != "proof-only":
+        identity["member_anomaly"] = anomaly
+    if where != "identity-only":
+        proof["member_anomaly"] = dict(anomaly, sign=-1) if where == "differs" else anomaly
+    kwargs = dict(source="mapped", manifest_sha256=fixtures._sha256(fixture.source_manifest),
+                  manifest_files={}, proof=proof, layout="mapped-hierarchy-d01-v1",
+                  mapped_authority=authority, grid_id=1)
+    if where == "both":
+        runner._validate_source_identity(identity=identity, **kwargs)
+    else:
+        with pytest.raises(ValueError, match="member anomaly differs"):
+            runner._validate_source_identity(identity=identity, **kwargs)

@@ -947,6 +947,29 @@ pub struct MapRenderRequest {
     /// renderer's generic note. See `render::empty_map_note`.
     #[serde(default)]
     pub empty_note: Option<String>,
+    /// A key naming the map's line sets (an ensemble's members on a paintball or spaghetti map), each label in its
+    /// own colour. A map with no colour bar draws it in the bar's slot beside the map (`crate::line_key`), never over
+    /// the map, and keeps a colour-bar map's map box. Empty -- every other map -- draws and serialises nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub line_key: Vec<LineKeyEntry>,
+    /// The layout of this map as one cell of a sheet (`LayoutTable::plan_sheet`, `LayoutTable::plan_sheet_on`), set by
+    /// whoever builds the sheet's members. It travels with the map. Registered for the process (`register_canvas_plan`), or
+    /// kept for the thread, it was also the layout of any other map whose canvas is a whole multiple of the cell, or
+    /// that a render worker picked up in the middle of the sheet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_plan: Option<crate::layout_plan::CanvasPlan>,
+    /// What `field` is, when the title names the map's other fields too: `MSLP / 10m Winds` fills the 10 m wind speed
+    /// and draws the pressure as contours. A run difference subtracts `field` alone and is titled by this
+    /// (`crate::difference::difference_title`). `None` for a map whose title names its fill. Nothing else reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_title: Option<String>,
+}
+
+/// One label of a map's line key and the colour its text is drawn in.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LineKeyEntry {
+    pub label: String,
+    pub color: Color,
 }
 
 const fn default_supersample_factor() -> u32 {
@@ -998,7 +1021,15 @@ impl MapRenderRequest {
             wind_streamlines: Vec::new(),
             semantics: None,
             empty_note: None,
+            line_key: Vec::new(),
+            member_plan: None,
+            fill_title: None,
         }
+    }
+
+    /// The plan this map is laid out by: its own as a sheet's cell, else the one registered for its canvas.
+    pub fn canvas_plan(&self) -> Option<crate::layout_plan::CanvasPlan> {
+        self.member_plan.or_else(|| crate::layout_plan::canvas_plan_for(self.width, self.height))
     }
 
     pub fn from_core_field(field: core::Field2D, scale: ColorScale) -> Self {

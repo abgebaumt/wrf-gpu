@@ -264,6 +264,8 @@ class RadiationHaloExchange:
                 arrived.append(cp.cuda.Event(disable_timing=True))
         self._events = dict(arrived=arrived, packed=per_device(), unpacked=per_device(),
                             rounds=[per_device() for _ in range(max(0, len(phases) - 1))])
+        # Built inside the last rank's step, with the others at the barrier.
+        multigpu.settle_new_buffers(run.devices)
         self.channels, self._phases = channels, phases
         self.halo_bytes = sum(ch.nbytes for ch in channels) + (
             0 if self.remote is None else

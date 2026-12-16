@@ -45,9 +45,7 @@ def test_a_time_still_to_come_and_an_hour_the_model_does_not_run_are_said_plainl
 
 
 
-#: NAM 218 analyses: NCAR's copy starts 2012-01-01 and NCEI's older copy (the
-#: second door) has no measured start yet (NCEI answered 503 when the row was
-#: written), so a 1999 start is "unknown", not "yes" and not "no".
+#: Analysis archives one of whose doors has no measured start, so an old start is "unknown", not "yes" and not "no".
 # nam218 left this set in 3.0.11: its publication eras begin 2012-01-01 on every door, so 1999 is a plain no.
 _ANALYSIS_SERIES_START_UNRECORDED: set[str] = set()
 

@@ -2591,6 +2591,12 @@ def _stage_configuration_wif(args: argparse.Namespace) -> str | None:
     (it was left to the preparation's own refusal, after decoding);
     ``gpuwm.preparation_assets.wif_staging_refusal`` names the breakage, the
     command and the offline ways in.
+
+    A dry run stages nothing and refuses nothing, as `gpuwm go`'s dry run
+    (``_stage_wif_before_the_run``): it says in a note that the run stages
+    the dataset.  It used to download it (215 MB) and, where it could not,
+    stop with exit 78, so every `gpuwm prep ... --dry-run` line `gpuwm
+    domain --source hrrr` prints failed on a machine without the dataset.
     """
     path = getattr(args, "experiment_config", None)
     source = getattr(args, "source", None)
@@ -2599,7 +2605,7 @@ def _stage_configuration_wif(args: argparse.Namespace) -> str | None:
     import tomllib
     from gpuwm.config_authority import read_config_authority
     from gpuwm.experiment import load_experiment
-    from gpuwm.preparation_assets import wif_fetch_domains
+    from gpuwm.preparation_assets import wif_fetch_domains, wif_pending_note
 
     try:
         experiment = load_experiment(path)
@@ -2615,6 +2621,11 @@ def _stage_configuration_wif(args: argparse.Namespace) -> str | None:
     from gpuwm.ingest.wif_dataset import resolve_wif_data_root
     from gpuwm.preparation_assets import wif_staging_refusal
 
+    if getattr(args, "dry_run", False):
+        note = wif_pending_note(domains)
+        if note is not None:
+            print(f"prep: note: {note}", file=sys.stderr)
+        return None
     labels = ", ".join(f"d{int(d):02d}" for d in domains)
     print(f"prep: staging the WIF aerosol climatology mp_physics=28 needs "
           f"on {labels}", file=sys.stderr)
@@ -2679,7 +2690,9 @@ def main(argv: list[str] | None = None) -> int:
     invoked = Path(sys.argv[0]).stem if sys.argv and sys.argv[0] else ""
     parser = (_parser(prog=invoked) if invoked in _CONSOLE_SCRIPTS
               else _parser())
-    with licence_scope(_values(tokens, "--accept-licence")):
+    from gpuwm.fetch_folder import prep_folders, reading
+
+    with licence_scope(_values(tokens, "--accept-licence")), reading(prep_folders(tokens)):
         return dispatch(parser.parse_args(tokens), parser=parser)
 
 

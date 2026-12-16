@@ -37,10 +37,17 @@ real.exe seeds no Morrison number, and a flow-dependent Morrison ring
 brought the analysed mass in at N = 0, which Morrison sizes at its slope
 limit (2.8 mm rain, 2 mm snow and graupel): 469-518 such columns per hour
 in a hex-forced 3 km child's outer rows, drawn as 40-55 dBZ edge bands.
+TEMPO (mp=900) is Thompson's successor with the same three moments and the
+same entry bounds, and real.exe seeds nothing for it (WRF v4.8.0
+module_initialize_real.F:4808-4812 names THOMPSON, THOMPSONAERO and RCON):
+its start and its ring take Thompson's three seeds
+(:data:`HANDOVER_SEEDED_NUMBERS`).  So do Thompson graupel-hail (mp=38),
+which the same block leaves out, and P3 (mp=50 to 53) and ISHMAEL (mp=55),
+which hold a mass at N = 0 at their largest particle.
 Exact mode (correct-mode key hydrometeor_handover_numbers off) and a strict
-WRF process keep real.exe's flow-dependent Morrison ring.  A
-scheme whose cold start seeds no number (WSM6, WDM6, NSSL, Milbrandt-Yau,
-P3) keeps its numbers flow-dependent, which is the zero the start state
+WRF process keep real.exe's flow-dependent rings for all of them.  A
+scheme whose cold start seeds no number (WSM6, WDM6, NSSL, Milbrandt-Yau)
+keeps its numbers flow-dependent, which is the zero the start state
 gives them too.
 """
 from __future__ import annotations
@@ -66,6 +73,89 @@ COLD_START_SEEDED_NUMBERS = {
     28: (("qc", "nc"), ("qr", "nr"), ("qi", "ni")),
 }
 
+#: The same pairs for a scheme real.exe seeds no number for, seeded under
+#: correct-mode finding HN1 (:func:`gpuwm.ingest.handover_numbers.
+#: closure_active`) only.  TEMPO: a cloud, rain or ice mass that arrived with
+#: no number was sized by TEMPO's first call at its limits (droplets at
+#: twice D0r, 100 um, which rain out; 1 mm rain; 5 um ice).  NOAA's TEMPO
+#: driver closes the same three before TEMPO's first call, with TEMPO's own
+#: copies of these relations (ccpp-physics 8b1a00854f mp_tempo_init:
+#: calc_cloud_number, calc_rain_number, calc_ice_number).
+#: Thompson graupel-hail (38) is aerosol-aware Thompson with graupel number
+#: and volume added: the same module, the same make_ functions, the same
+#: limits on its first call (module_mp_thompson.F entry block).
+#: P3 (50 to 53) and ISHMAEL (55) have no rule at all for a mass without a
+#: number: they hold it at their largest particle, 48.8 mg of ice in P3 and
+#: 5 mm rain.  A P3 start from HRRR masses alone (6 May 2024 21Z) drew 37,569
+#: cells above 50 dBZ and 71 dBZ at its first frame; 179 and 55 dBZ with these.
+#: The mass a convection scheme feeds them in every step takes the same
+#: relations (:mod:`gpuwm.core.fed_numbers`).
+HANDOVER_SEEDED_NUMBERS = {
+    38: (("qc", "nc"), ("qr", "nr"), ("qi", "ni")),
+    50: (("qr", "nr"), ("qi", "ni")),
+    51: (("qc", "nc"), ("qr", "nr"), ("qi", "ni")),
+    52: (("qc", "nc"), ("qr", "nr"), ("qi", "ni")),
+    53: (("qc", "nc"), ("qr", "nr"), ("qi", "ni")),
+    55: (("qr", "nr"), ("qi", "ni")),
+    900: (("qc", "nc"), ("qr", "nr"), ("qi", "ni")),
+}
+
+
+#: The graupel moments of such a scheme, number then volume, beside ``qg``.
+#: HRRR and the other packaged analyses hold neither.  TEMPO's first call gives a graupel mass
+#: that has neither a 5 mm median size whatever its mass, so the trace graupel
+#: of an HRRR winter stratus drew 10 mm hail and more over 15 % of a 3 km Ohio
+#: Valley domain in the first hour (2 % with these); on the ring it is never
+#: asked, and at 4 h 214 edge cells held such stones, up to 26 mm (24, 11 mm).
+#: Graupel-hail's (38) first call works with one 1.5 mm median size for such a
+#: mass, writes no number back, and so ends at the scheme's largest, 25.4 mm
+#: at 800 kg m^-3: one-inch hail wherever the analysis has graupel, its
+#: traces included.
+#: :func:`gpuwm.ingest.handover_numbers.graupel_moments` gives both, each
+#: scheme's by its own relation.
+HANDOVER_GRAUPEL_MOMENTS = {38: ("ng", "qvolg"), 900: ("ng", "volg")}
+
+
+def graupel_volume_field(mp_physics) -> str | None:
+    """The state name of the graupel volume such a scheme carries, or None."""
+    moments = HANDOVER_GRAUPEL_MOMENTS.get(int(mp_physics or 0))
+    return moments[1] if moments else None
+
+
+def handover_graupel_moments(cfg) -> tuple[str, ...]:
+    """The graupel number and volume ``cfg``'s start and ring seed from qg."""
+    moments = HANDOVER_GRAUPEL_MOMENTS.get(
+        int(getattr(cfg, "mp_physics", 0) or 0), ())
+    if not moments:
+        return ()
+    from gpuwm.ingest.handover_numbers import closure_active
+    from gpuwm.core.tempo_profile import is_gfs_v17
+    return moments if closure_active(cfg) and not is_gfs_v17(cfg) else ()
+
+
+def cold_start_number_pairs(cfg) -> tuple[tuple[str, str], ...]:
+    """The (mass, number) pairs ``cfg``'s cold start seeds, in closure order.
+
+    real.exe's own rows (:data:`COLD_START_SEEDED_NUMBERS`) hold in every
+    mode; :data:`HANDOVER_SEEDED_NUMBERS` only where HN1 is on, and only for
+    the numbers the scheme carries (``tempo_profile = "gfs_v17"`` has no
+    prognostic droplet number).  Morrison's closure is its own
+    (:mod:`gpuwm.ingest.handover_numbers`), so it is not a row here.
+    """
+    mp = int(getattr(cfg, "mp_physics", 0) or 0)
+    if mp in COLD_START_SEEDED_NUMBERS:
+        return COLD_START_SEEDED_NUMBERS[mp]
+    if mp not in HANDOVER_SEEDED_NUMBERS:
+        return ()
+    from gpuwm.ingest.handover_numbers import closure_active
+    if not closure_active(cfg):
+        return ()
+    from gpuwm.core.tempo_profile import GFS_V17_ABSENT, is_gfs_v17
+    absent = GFS_V17_ABSENT if is_gfs_v17(cfg) else ()
+    return tuple((mass, number) for mass, number
+                 in HANDOVER_SEEDED_NUMBERS[mp] if number not in absent)
+
+
 #: The supplied boundary scalars WRF carries in its ``scalar`` array rather
 #: than ``moist``.  WRF's end-of-step ``spec_bdy_final`` forces a
 #: scalar-array species back onto its boundary value only on a NESTED domain
@@ -78,8 +168,8 @@ SCALAR_ARRAY_BOUNDARY_FIELDS = (*AEROSOL_BOUNDARY_FIELDS, "nc", "nr", "ni", "qke
 
 def scalar_array_boundary_fields(cfg):
     """Active WRF scalar package fields, with the hail package extension."""
-    return SCALAR_ARRAY_BOUNDARY_FIELDS + (("ng", "qvolg")
-        if int(getattr(cfg, "mp_physics", 0)) == 38 else ())
+    return SCALAR_ARRAY_BOUNDARY_FIELDS + HANDOVER_GRAUPEL_MOMENTS.get(
+        int(getattr(cfg, "mp_physics", 0)), ())
 
 #: The supplied scalars whose specified-domain lateral tendency is captured
 #: once per model step into a held full-domain array
@@ -116,14 +206,18 @@ def boundary_hydrometeor_fields(cfg, species) -> tuple[str, ...]:
     if not getattr(cfg, "moist", False) or not getattr(cfg, "specified", True):
         return ()
     masses = _carried_masses(cfg, species)
-    # The seeded numbers: real.exe's Thompson rows, and the Morrison
-    # handover closure (gpuwm.ingest.handover_numbers), so a ring that
-    # brings a mass in brings its number too.
+    # The seeded numbers: real.exe's Thompson rows, TEMPO's and
+    # graupel-hail's, and the Morrison handover closure (gpuwm.ingest.handover_numbers), so a ring
+    # that brings a mass in brings its number too.
     from gpuwm.ingest.handover_numbers import handover_number_pairs
     numbers = tuple(
         number for mass, number in handover_number_pairs(
             int(getattr(cfg, "mp_physics", 0)), cfg)
         if mass in masses)
+    if "qg" in masses:
+        # The graupel volume rides with its number.
+        numbers += tuple(name for name in handover_graupel_moments(cfg)
+                         if name not in numbers)
     return (*masses, *numbers)
 
 
@@ -235,7 +329,12 @@ def admissible_boundary_inventory(cfg, scalars) -> bool:
         expected = boundary_hydrometeor_fields(cfg, masses)
     except (AttributeError, TypeError, ValueError):
         return False
-    return set(expected) == rest
+    # Such a scheme's ring sealed before 3.0.16 holds the masses alone: a known
+    # inventory, refused by name where a forecast starts on it
+    # (gpuwm.prepared_single_domain_forecast.refuse_ring_without_numbers).
+    return set(expected) == rest or (
+        int(getattr(cfg, "mp_physics", 0)) in HANDOVER_SEEDED_NUMBERS
+        and set(masses) == rest)
 
 
 def mapping_boundary_species(mapping: Mapping[str, object]) -> tuple[str, ...]:

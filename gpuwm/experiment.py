@@ -345,6 +345,7 @@ _DOMAIN_RUN_OVERRIDES = (
     # WRF Registry.EM_COMMON:2889 declares moist_mix6_off max_domains, so it
     # is per domain here for the same reason diff_6th_factor is.
     "moist_mix6_off",
+    "rain_mix6_off",
     # The NOAA WRFV3.9 fork declares diff_6th_factor2 max_domains
     # (Registry.EM_COMMON:2629), beside diff_6th_factor.
     "diff_6th_factor2",
@@ -419,12 +420,16 @@ _DOMAIN_RUN_OVERRIDES = (
     "min_time_step", "min_time_step_den",
     # Per domain for the reason the steep-terrain rules set it: one
     # domain's ground needs six substeps and its neighbour's does not.
-    "min_time_step_sound",
+    "min_time_step_sound", "time_step_sound",
     # WRF declares slope_rad and topo_shading max_domains
     # (Registry.EM_COMMON), and a namelist commonly shades only the nests
     # fine enough to resolve the ridges (topo_shading = 0, 1, 1).  shadlen
     # is scope 1 in WRF and stays [shared].
     "slope_rad", "topo_shading",
+    # Both act where the grid resolves the cloud or the front, so a tree can
+    # run them on its storm-scale nests only (gpuwm.core.pbl3d,
+    # gpuwm.core.cloud_shadow3d).
+    "pbl3d_opt", "cloud_shadow_3d",
     # Where Noah mosaic runs the urban canopy (gpuwm/config.py
     # MOSAIC_URBAN_CANOPY_RULES): a gpuwm key with no WRF spelling, per
     # domain so a tree can run the town rule on the nest fine enough to

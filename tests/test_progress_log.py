@@ -1476,7 +1476,7 @@ def test_the_worker_doors_carry_the_progress_flags(tmp_path, monkeypatch):
                         lambda run, path: None)
     monkeypatch.setattr(metem_forecast, "prepare_metem_run",
                         lambda run, directory, **kwargs: inputs)
-    monkeypatch.setattr(metem_forecast, "MetemInitialization", lambda inputs: object())
+    monkeypatch.setattr(metem_forecast, "MetemInitialization", lambda inputs, **_: object())
 
     def run_prepared_tree(inputs, *, output_directory, **kwargs):
         recorded["options"] = kwargs.get("progress_options")
@@ -1557,7 +1557,7 @@ def test_the_worker_doors_publish_markers_with_no_flags_at_all(tmp_path, monkeyp
                         lambda run, path: None)
     monkeypatch.setattr(metem_forecast, "prepare_metem_run",
                         lambda run, directory, **kwargs: inputs)
-    monkeypatch.setattr(metem_forecast, "MetemInitialization", lambda inputs: object())
+    monkeypatch.setattr(metem_forecast, "MetemInitialization", lambda inputs, **_: object())
     monkeypatch.setattr(
         prepared_domain_tree_forecast, "run_prepared_tree",
         lambda inputs, *, output_directory, **kwargs: recorded.__setitem__(

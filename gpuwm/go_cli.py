@@ -359,19 +359,25 @@ def managed_download_key(fetch_table: dict) -> str:
     return _managed_download_request(fetch_table)[-1]
 
 
-def managed_download_dir(case_root: Path, fetch_table: dict) -> Path:
+def managed_download_dir(case_root: Path, fetch_table: dict, *,
+                         cache_root: Path | None = None) -> Path:
     """Select a reusable cache for this request without changing existing data.
 
     Quick Forecast can launch different cycles and areas into one workspace.
     Sharing one flat download directory made the second request hit fetch's
     correct wrong-input refusal. Keep requests separate here; the downloader
     still locks its selected directory and verifies every reused payload.
+
+    ``cache_root`` is the folder the request-keyed children live in:
+    ``<case_root>/downloads`` unless the configuration's ``[fetch].out``
+    names one (:func:`configured_download_dir`).
     """
     from gpuwm import fetch, fetch_guard, fetch_routes
     request, source, cycle, area, key = _managed_download_request(fetch_table)
     # A separate namespace preserves the flat data directory created by older
     # versions, including a prior request that the user may still need.
-    cache_root = Path(case_root) / "downloads"
+    cache_root = (Path(case_root) / "downloads" if cache_root is None
+                  else Path(cache_root))
     attempt = 0
     while True:
         name = key if attempt == 0 else f"{key}-{attempt}"
@@ -427,6 +433,46 @@ def managed_download_dir(case_root: Path, fetch_table: dict) -> Path:
         attempt += 1
 
 
+def configured_download_dir(fetch_table, request: dict, *, config_dir: Path,
+                            outdir_given: bool) -> Path | None:
+    """``<[fetch].out>/<request key>`` when the configuration's out is honoured; else ``None``.
+
+    The breakage it prevents (1 km domains prepared on one machine from one
+    HRRR cycle, 14 Dec 2026): ``gpuwm go`` read ``[fetch].out`` and then
+    never used it, so each run downloaded its HRRR cycle (3.5 GiB) into its
+    own run folder, and deleting the run deleted the download.  An honoured out is the download ROOT: each
+    distinct request (source, cycle, area, hours, host) lands in its own
+    request-keyed folder under it, exactly as under the managed cache, so two
+    places on one cycle never share a receipt (the fetch's wrong-input
+    refusal); the objects themselves are shared through the box store
+    (:mod:`gpuwm.fetch_store`).  A relative out is relative to the
+    configuration (D-11).
+
+    Not honoured, and the managed cache under the run's own folder is used:
+    a relative out on a run given ``--outdir`` (a configuration's own folder
+    is not written into by a run whose output is elsewhere: the breakage
+    :func:`gpuwm.runplan.declared_forcing_fetch` names for ERA5), and an out
+    this account cannot write (a read-only configuration folder).
+    ``--data-dir`` wins over both, as a flag over its table.
+    """
+
+    raw = fetch_table.get("out") if isinstance(fetch_table, dict) else None
+    if not raw:
+        return None
+    path = Path(str(raw)).expanduser()
+    if not path.is_absolute():
+        if outdir_given:
+            return None
+        from gpuwm.case_data import resolve_fetch_out
+        path = resolve_fetch_out(raw, base_dir=Path(config_dir))
+    anchor = Path(os.path.abspath(path))
+    while not anchor.exists() and anchor.parent != anchor:
+        anchor = anchor.parent
+    if not (anchor.is_dir() and os.access(anchor, os.W_OK | os.X_OK)):
+        return None
+    return managed_download_dir(path, request, cache_root=path)
+
+
 def _stage_cwd() -> Path:
     """Where the stage subprocesses run.
 
@@ -465,14 +511,16 @@ def _stage_env() -> dict:
     so it passes each one on instead of keeping it to its own log.
     """
 
+    from gpuwm.fetch_folder import HELD_ENV
     from gpuwm.parent_death import child_environment
     from gpuwm.progress import PREP_EVENT_PARENT_ENV
 
     # child_environment(): the stage's parent-pid watchdog watches THIS
     # process (gpuwm.parent_death), so a chain killed by pid takes its
     # stage with it instead of leaving it on the card as an orphan.
+    # HELD_ENV: this process says who reads the fetch folder, for every stage.
     return _with_git_handle({**os.environ, "PYTHONSAFEPATH": "1",
-                             PREP_EVENT_PARENT_ENV: "1",
+                             PREP_EVENT_PARENT_ENV: "1", HELD_ENV: "1",
                              **child_environment()})
 
 
@@ -716,6 +764,9 @@ def plan_from_config(config: Path, *, outdir: Path | None = None,
     from dataclasses import replace
     experiment = replace(experiment, devices=override_device_count(
         experiment.devices, devices)) if devices is not None else experiment
+    # ARWEN_PLUS=1 or --arwen-plus: what it does not run is refused before the download.
+    from gpuwm.core import arwen_plus
+    arwen_plus.validate_experiment(experiment)
     # Before the download: a multi-card split on an interpreter whose lock
     # is on runs its ranks one at a time (gpuwm.free_threading).
     from gpuwm.free_threading import refuse_multi_card_under_gil
@@ -784,23 +835,12 @@ def plan_from_config(config: Path, *, outdir: Path | None = None,
     case_root = (Path(outdir) if outdir is not None
                  else base / f"{config.stem}-go")
     root = case_root
-    # `[fetch].out` is deliberately NOT used, and this is not an
-    # oversight in either direction.
-    #
-    # Configurations written before 2.8.8 carry that key relative to the
-    # directory the wizard was run in, not to the config file (D-11 made
-    # it config-relative), so a config emitted from one directory could
-    # record a download path that means something else -- or nothing --
-    # read from another.  A config emitted from a checkout root and read
-    # from /tmp resolved to `C:/AppData/...`, six `..` hops having walked
-    # past the drive root and clamped there.
-    #
-    # The table declares itself "advisory ... validated, not executed",
-    # and the values that are essential are the ones the domain was
-    # SIZED against -- cycle, hours, area -- which are absolute facts
-    # and are honoured exactly.  Where the bytes land is this command's
-    # own business, so they land under its own root unless `--data-dir`
-    # names an existing download to reuse.
+    # `[fetch].out` is honoured as the download root
+    # (configured_download_dir): `--data-dir` first, then the table's out,
+    # then the managed cache under this command's own root.  It used to be
+    # ignored because a pre-2.8.8 config carried it relative to the folder
+    # the wizard ran in; D-11 reads it against the configuration now, with
+    # that legacy reading in case_data.resolve_fetch_out.
     # NOT stamped, on purpose.  This directory holds INPUTS -- the GRIB
     # the fetch stage downloads -- and inputs are cached across runs
     # while artifacts are separated by run.  Putting it inside the run
@@ -808,7 +848,9 @@ def plan_from_config(config: Path, *, outdir: Path | None = None,
     # of one config, which is the opposite of the complaint the stamping
     # answers.
     data = (Path(data_dir) if data_dir is not None
-            else managed_download_dir(case_root, request))
+            else configured_download_dir(fetch_table, request, config_dir=base,
+                                         outdir_given=outdir is not None)
+            or managed_download_dir(case_root, request))
     # E-07.  The default puts the download INSIDE the run root, so the
     # two are related by construction and only an explicit --data-dir can
     # make them equal.  When it does, the run claims the directory the
@@ -1462,7 +1504,38 @@ def forecast_command(plan: dict, digests: dict, *,
             # the early picture and the late one land in one tree under
             # one layout rather than two.
             *_early_render_flags(plan, early_render),
+            *_arwen_plus_flags(),
             "--io-mode", "history", "--outdir", str(plan["run"])]
+
+
+def _refuse_arwen_plus(args, request) -> None:
+    """ArWen+ (gpuwm.core.arwen_plus) runs one trajectory of one domain on one card.  An ensemble, or a configuration
+    its fused kernels hold no terms for, is refused by name at go's door: every source's chain fetches after this."""
+    from gpuwm.core import arwen_plus
+    if not arwen_plus.requested():
+        return
+    if request is not None and (getattr(request, "recipe", None) is not None
+                                or int(getattr(request, "members", 1) or 1) > 1):
+        raise GoRefusal(f"{arwen_plus.ENV}=1 does not run an ensemble: its members share launches that have no "
+                        f"fused form; unset {arwen_plus.ENV}")
+    config = Path(args.config)
+    if not config.is_file():
+        return
+    from gpuwm.experiment import load_experiment
+    try:
+        experiment = load_experiment(config)
+    except Exception:  # a configuration that does not load is refused by the launch, in its own words
+        return
+    try:
+        arwen_plus.validate_experiment(experiment)
+    except ValueError as refusal:
+        raise GoRefusal(str(refusal)) from None
+
+
+def _arwen_plus_flags() -> list[str]:
+    """``--arwen-plus`` for the forecast command when this ``go`` asked for it (gpuwm.core.arwen_plus)."""
+    from gpuwm.core import arwen_plus
+    return [arwen_plus.OPTION] if arwen_plus.requested() else []
 
 
 def tree_forecast_command(plan: dict, *,
@@ -2146,9 +2219,14 @@ def unknown_render_products(spec) -> list[str]:
     # to case (rw-wrfbatch section.rs, split_product_spec); product names
     # are matched as written.
     groups = {str(word).casefold() for word in catalog.get("group_keywords") or ()}
+    # ``percentile`` asks for the ensemble percentile maps (production.products_percentile); the single-run renderer
+    # never sees it (rustwx.single_run_products), so it is a known word whatever the renderer's catalog lists.
+    # THE BREAKAGE THIS PREVENTS: `gpuwm go --members 8 --products ...,percentile` refused at plan review because the
+    # renderer's own group keywords do not name it.
+    from gpuwm.rustwx import PERCENTILE_KEYWORD
     return [token for token in tokens
             if ":" not in token and token not in known
-            and token.casefold() not in groups]
+            and token.casefold() not in groups and token.casefold() != PERCENTILE_KEYWORD]
 
 
 def render_section_value(section, *, base: Path | None = None) -> str | None:
@@ -2302,6 +2380,12 @@ def _render_stage(plan: dict, *, explain: bool,
     # pictures, where a status that reads only its last events finds it.
     announce_missing_basemap(_stage_warn(observer), plan["render"],
                              stage="finalize")
+    # The batch below holds its scales in <render>/colour-scales, as every
+    # render of the run does; a resumed run's folder starts with the scales
+    # the run held before its checkpoint (a no-op when the frames drawn as
+    # they landed have already given it them).
+    from gpuwm.colour_scales import run_hold
+    run_hold(plan)
 
     # A run that reaches this stage through another door (run-plan's
     # config route, downscale, a WRF-input run) has no start-of-run
@@ -2908,7 +2992,9 @@ def _progress_payload(progress: Path | None) -> dict | None:
     if progress is None:
         return None
     try:
-        payload = json.loads(Path(progress).read_text(encoding="utf-8"))
+        # A callable names a file whose folder the stage itself chooses.
+        path = progress() if callable(progress) else progress
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     return payload if isinstance(payload, dict) else None
@@ -2929,7 +3015,9 @@ def _progress_note(progress: Path | None) -> str:
     if progress is None:
         return ""
     try:
-        payload = json.loads(Path(progress).read_text(encoding="utf-8"))
+        # A callable names a file whose folder the stage itself chooses.
+        path = progress() if callable(progress) else progress
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return ""
     if not isinstance(payload, dict):
@@ -3631,6 +3719,21 @@ def posting_folder(plan: dict) -> Path:
     return Path(plan["data"]) / POSTING_DIRNAME
 
 
+def follow_fetch_folder(plan: dict, chosen, observer=None) -> bool:
+    """Point the plan at the folder its fetch chose, once the fetch has said.
+
+    The breakage it prevents: :mod:`gpuwm.fetch_folder`.
+    """
+
+    if not chosen.settled():
+        return False
+    if Path(plan["data"]) != chosen.folder:
+        plan["data"] = chosen.folder
+    if observer is not None:
+        _notify(observer, "fetch_folder", folder=chosen.folder)
+    return True
+
+
 def posts_beside_preparation(plan: dict) -> bool:
     """Whether this chain fetches and prepares at once (DESIGN A136 2.5).
 
@@ -3699,6 +3802,13 @@ def _record_fetch_end(folder: Path, plan: dict, *, since: float,
         if (not _fresh_schedule(folder, plan, since=since)
                 or (folder / POSTING_FAILED_NAME).exists()):
             return
+        from gpuwm.fetch_folder import readers
+
+        if stopped and any(one["pid"] != os.getpid() for one in readers(folder.parent)):
+            # Another run of the same request shares this folder, and its own
+            # fetch goes on from here: a record written for this run's end
+            # would end that run's preparation too.
+            return
         schedule = read_replaced_json(folder / POSTING_SCHEDULE_NAME)
         leads = [int(row["lead"]) for row in schedule.get("leads") or ()]
         missing = [lead for lead in leads
@@ -3766,9 +3876,12 @@ class _BesideStage:
     """
 
     def __init__(self, label: str, command: list[str], *, plan: dict,
-                 explain: bool, observer=None, progress: Path | None = None):
+                 explain: bool, observer=None, progress: Path | None = None,
+                 run_folder=None):
         import contextvars
 
+        #: The folder the fetch chooses (gpuwm.fetch_folder.RunFolder).
+        self.run_folder = run_folder
         self.label = label
         self.command = list(command)
         self.plan = plan
@@ -3794,7 +3907,9 @@ class _BesideStage:
             _run_stage(self.label, self.command, explain=explain,
                        observer=observer, progress=self.progress,
                        stopped=self._stopped.is_set,
-                       secondary_failure=self._secondary_failure.is_set)
+                       secondary_failure=self._secondary_failure.is_set,
+                       **({} if self.run_folder is None
+                          else {"env": self.run_folder.env()}))
         except BaseException as failure:  # noqa: BLE001 - see result()
             error = failure
             if not self._stopped.is_set():
@@ -3902,12 +4017,17 @@ def _await_posting(beside: _BesideStage, plan: dict) -> Path | None:
     whole window as before.  A fetch that failed first raises its failure.
     """
 
-    folder = posting_folder(plan)
+    chosen = getattr(beside, "run_folder", None)
     try:
         while True:
-            if _fresh_schedule(folder, plan, since=beside.launched):
+            # The fetch says which folder it fetches into before it schedules
+            # anything; a schedule seen before that is another run's.
+            running = beside.running()
+            told = chosen is None or follow_fetch_folder(plan, chosen)
+            folder = posting_folder(plan)
+            if told and _fresh_schedule(folder, plan, since=beside.launched):
                 return folder
-            if not beside.running():
+            if not running:
                 if _fresh_schedule(folder, plan, since=beside.launched):
                     return folder
                 beside.result()
@@ -4744,6 +4864,11 @@ def _planner_machine(probe, profile=None):
         name="gpuwm go probe", device_profile=profile)
 
 
+#: The datasets lines this process has printed, so a launch that asks twice
+#: (the review, then the launch) says each once.
+_UNSTAGED_SAID: set[str] = set()
+
+
 def geography_refusal(geog_root: Path, *, config=None) -> str | None:
     """Why the prepare stage cannot build static fields, or ``None``.
 
@@ -4774,7 +4899,8 @@ def geography_refusal(geog_root: Path, *, config=None) -> str | None:
 
     if config is not None:
         from gpuwm.geog_assets import geography_for_run, archive_for
-        required = geography_for_run(Path(config))["datasets"]
+        plan = geography_for_run(Path(config), geog_root=Path(geog_root))
+        required = plan["datasets"]
         # The tree is named once in the platform's own spelling, the way
         # `gpuwm doctor` names it; each missing index is named inside it
         # as `<dataset>/index`, the spelling the WPS tree and every pin
@@ -4787,6 +4913,12 @@ def geography_refusal(geog_root: Path, *, config=None) -> str | None:
         missing = [index for index in indexes
                    if not (Path(geog_root) / index).is_file()]
         if not missing:
+            for source, absent in plan.get("unstaged_recipe", {}).items():
+                from gpuwm.static.build import unstaged_recipe_line
+                line = unstaged_recipe_line(source, absent, geog_root)
+                if line not in _UNSTAGED_SAID:
+                    _UNSTAGED_SAID.add(line)
+                    print("warning: " + line, file=sys.stderr, flush=True)
             return None
         return layered(
             "the selected static fields require missing geography indexes "
@@ -5444,8 +5576,10 @@ def _registered_launch(args, *, config: Path, payload: dict,
     elif local_input:
         data_dir = None
     elif acquires:
-        data_dir = managed_download_dir(
-            case_root, pin_request(config_fetch_request(payload), pinned))
+        request = pin_request(config_fetch_request(payload), pinned)
+        data_dir = (configured_download_dir(fetch, request, config_dir=config.parent,
+                                            outdir_given=args.outdir is not None)
+                    or managed_download_dir(case_root, request))
     else:
         data_dir = case_root / "data"
     if (not declared_inputs and prepared_root is None and data_dir is not None
@@ -7226,6 +7360,8 @@ def _go_config_main(args, *, observer=None) -> int:
         validate_member_contract(bool(getattr(args, "grib2", False)), request)
     except ValueError as refusal:
         raise GoRefusal(str(refusal)) from None
+    # ARWEN_PLUS=1 or --arwen-plus (experimental): what it does not run is refused here, before anything is fetched.
+    _refuse_arwen_plus(args, request)
     if getattr(args, "command", None) == "ensemble" and request is None and Path(args.config).is_file():
         raise GoRefusal("ensemble requires --members N or [ensemble].members in CONFIG")
     if getattr(args, "restart_roster", None) is not None:
@@ -7737,6 +7873,17 @@ def _prepare_only_launch(args, *, config, payload, observer=None):
         return _go_prepared_main(args, observer=observer)
     if chain not in ("prepared:hrrr", "prepared:staged"):
         raise GoRefusal("--prepare-only requires a native prepared source route")
+    # A root the source's grid does not reach, refused before anything is
+    # fetched, as plan review refuses it on every other go route
+    # (plan_from_config).  The breakage it prevents (14 Dec 2026, its own
+    # prepare log): this route skipped that review, so a 1,024 km root
+    # centred at 45.54 N, 122.65 W fetched 3.3 GiB of HRRR in 207.5 s and
+    # was refused only then, by the root preparation.
+    from gpuwm.source_coverage import config_source_coverage_refusal
+
+    uncovered = config_source_coverage_refusal(load_experiment(config), str(source))
+    if uncovered is not None:
+        raise GoRefusal(uncovered)
     # This source-only route bypasses _registered_launch, so ask its same
     # geography check before claiming output or starting any acquisition.
     from gpuwm.geog_assets import config_geog_root
@@ -7768,6 +7915,17 @@ def _prepare_only_launch(args, *, config, payload, observer=None):
                                       enabled=stamp, create=False)
     options = {key: str(Path(getattr(args, key)).resolve()) for key in
                ("data_dir", "geog_root", "initial_inputs") if getattr(args, key, None) is not None}
+    from gpuwm.source_drivability import local_input_requested
+    if "data_dir" not in options and not local_input_requested(fetch):
+        # The table's out, as every other go route honours it
+        # (configured_download_dir); otherwise the run plan's managed cache.
+        pinned, _pinned_from = pinned_transport(fetch, getattr(args, "transport", None))
+        configured = configured_download_dir(
+            fetch, pin_request(config_fetch_request(payload), pinned),
+            config_dir=config.parent, outdir_given=args.outdir is not None)
+        if configured is not None:
+            options["data_dir"] = str(configured.resolve())
+            print(f"go: downloads land under [fetch] out: {configured}")
     if getattr(args, "storm_merge", None):
         from gpuwm.storm_merge import command_arguments as merge_arguments
         options["storm_merge_arguments"] = merge_arguments(args)
@@ -8349,6 +8507,12 @@ def _go_prepared_main(args, *, observer=None) -> int:
         # found its window already here whole schedules nothing, and the
         # chain binds the whole window as before.
         posting = None
+        from gpuwm.fetch_folder import RunFolder, say_go
+
+        # Files already in the folder stay where they are: the fetch says
+        # which folder this run's files go in, and every later stage reads
+        # that one (gpuwm.fetch_folder names the breakage).
+        chosen = RunFolder(plan["root"], plan["data"], what="a gpuwm go run", say=say_go)
         if posts_beside_preparation(plan):
             from gpuwm.source_posting import POSTING_SCHEDULE_NAME
 
@@ -8356,12 +8520,13 @@ def _go_prepared_main(args, *, observer=None) -> int:
             # and the lead it waits for (_posting_note).
             beside = _BesideStage(
                 "fetch", fetch_command(plan), plan=plan, explain=explain,
-                observer=observer,
-                progress=posting_folder(plan) / POSTING_SCHEDULE_NAME)
+                observer=observer, run_folder=chosen,
+                progress=lambda: posting_folder(plan) / POSTING_SCHEDULE_NAME)
             posting = _await_posting(beside, plan)
         else:
             _run_stage("fetch", fetch_command(plan), explain=explain,
-                       observer=observer)
+                       observer=observer, env=chosen.env())
+        follow_fetch_folder(plan, chosen, observer)
         chem_fetch = chem_fetch_command(plan)
         if chem_fetch is not None:
             _run_stage("chem fetch", chem_fetch, explain=explain,
@@ -8446,6 +8611,8 @@ def _go_prepared_main(args, *, observer=None) -> int:
             except BaseException as error:
                 _failing("prepare", error)
                 raise
+            finally:
+                chosen.release()
 
         # `--keep-checkpoints`, or its default of one set when this chain
         # was typed rather than hosted.  Every other `go` route hands the
@@ -8972,8 +9139,12 @@ def _add_go_arguments(parser) -> None:
                              "by a single-domain portable bundle")
     parser.add_argument("--data-dir", type=Path, default=None, metavar="DIR",
                         dest="data_dir",
-                        help="download routes only: use this existing download "
-                             "instead of the automatically managed request cache")
+                        help="download routes only: use the files in DIR that "
+                             "match this run and download the rest, instead of "
+                             "the automatically managed request cache. A file "
+                             "there is never moved: one that does not match is "
+                             "named, and this run's files go in a request-* "
+                             "folder in DIR")
     from gpuwm.geog_assets import add_geog_root_argument
     add_geog_root_argument(parser)
     from gpuwm.fetch import FETCH_TRANSPORTS

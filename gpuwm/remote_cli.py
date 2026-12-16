@@ -475,10 +475,10 @@ def register_cli(subparsers) -> None:
             command.add_argument("--profile", choices=("viewer-2d-v1", "full-science-v1"), default=None,
                                  help="native processing profile the gallery draws from; omit for the compact viewer profile")
             command.add_argument("--products", help="render catalog selectors separated by commas; omit for this run's own selection, empty for the node's default set")
-            command.add_argument("--width", type=int, help="panel width in pixels, 256..4096; default 1200")
-            command.add_argument("--height", type=int, help="panel height in pixels, 256..4096; default 900")
+            command.add_argument("--width", type=int, help="panel width in pixels, 256..4096; with neither size each canvas follows its domain (a height alone takes 1200)")
+            command.add_argument("--height", type=int, help="panel height in pixels, 256..4096; with neither size each canvas follows its domain (a width alone takes 900)")
             command.add_argument("--theme", help="built-in theme or theme JSON path on the node; files may extend woof-light or woof-dark")
-            command.add_argument("--layout", choices=("auto", "fixed"), help="auto sizes each canvas from its domain; fixed keeps the requested size, default 1200x900")
+            command.add_argument("--layout", choices=("auto", "fixed"), help="auto (the default when no size is given) sizes each canvas from its domain; fixed keeps the requested size, 1200x900 when none is given")
         if action == "sync-processed-frame":
             command.add_argument("--cache-root", required=True, help="owned local directory for immutable native processed stores")
             command.add_argument("--sequence", type=int, help="exact native output commit sequence; omit for latest")

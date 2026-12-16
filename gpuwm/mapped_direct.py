@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+import functools
 import hashlib
 import json
 import os
@@ -82,6 +83,8 @@ from gpuwm.ingest.land_state import land_state_context
 from gpuwm.ingest.ruc_soil import preprocess_land_surface_soil
 from gpuwm.ingest.water_temperature import WaterTemperatureStatics
 from gpuwm.mapped_composition import (
+    PostedFrames,
+    posted_composition_bundle,
     MappedSourceBundle,
     _decoder_inventory,
     _path_inventory,
@@ -755,6 +758,274 @@ def _naive_time(value):
     return moment
 
 
+#: Host bytes one companion-composition valid time holds, and each engine
+#: worker beside it.  Measured on REFS m001 2026-12-08T06Z f000 (the RRFS
+#: CONUS companion decoded whole, a 240 x 220 target box) through
+#: ``gpuwm source-intermediate``: maximum resident set 11,299,884, 11,442,168
+#: and 11,057,932 kB with 1, 4 and 8 workers, so the valid time is the price
+#: and a worker adds little;
+#: the worker price is kept at a quarter GiB as a margin.
+COMPANION_TIME_BASE_BYTES = 12 * 1024**3
+COMPANION_WORKER_BYTES = 256 * 1024**2
+
+
+def companion_compose_workers(requested=None, *, available_bytes=None,
+                              cpus=None) -> int:
+    """Engine workers for one valid time of a companion composition.
+
+    ``--preprocess-workers`` wins when it is given.  Otherwise the count is
+    what the host's headroom holds: the share of available memory the
+    preparation workers take (``WORKER_MEMORY_SHARE``), less one valid
+    time's resident composition, divided by one worker's price, and never
+    more than the cores this process may run on, nor fewer than one.
+    """
+
+    from gpuwm.ingest.preparation_workers import (
+        WORKER_MEMORY_SHARE, cpu_budget, host_available_bytes)
+
+    if requested is not None:
+        return max(1, int(requested))
+    cores = cpu_budget()["available_cpus"] if cpus is None else int(cpus)
+    available = host_available_bytes() if available_bytes is None else available_bytes
+    if available is None:
+        return max(1, min(cores, 4))
+    spare = int(available * WORKER_MEMORY_SHARE) - COMPANION_TIME_BASE_BYTES
+    return max(1, min(cores, spare // COMPANION_WORKER_BYTES))
+
+
+def companion_compose_plan(leads, requested=None, *, available_bytes=None,
+                           cpus=None) -> tuple[int, int]:
+    """``(valid times composed at once, engine workers each)`` for a companion composition.
+
+    As many valid times run side by side as the host's headroom holds at one
+    valid time's price (and no more than the leads or the cores); the cores
+    are then shared among them, each engine taking the workers its share of
+    the headroom holds (:func:`companion_compose_workers`), or the
+    ``--preprocess-workers`` count when it is given.  A host whose headroom
+    holds one valid time composes them one after another.
+    """
+
+    from gpuwm.ingest.preparation_workers import (
+        WORKER_MEMORY_SHARE, cpu_budget, host_available_bytes)
+
+    cores = cpu_budget()["available_cpus"] if cpus is None else int(cpus)
+    available = host_available_bytes() if available_bytes is None else available_bytes
+    if available is None:
+        return 1, (max(1, int(requested)) if requested is not None
+                   else max(1, min(cores, 4)))
+    slots = int(available * WORKER_MEMORY_SHARE) // (
+        COMPANION_TIME_BASE_BYTES + COMPANION_WORKER_BYTES)
+    concurrent = max(1, min(int(leads), int(slots), cores))
+    workers = companion_compose_workers(
+        requested, available_bytes=available // concurrent,
+        cpus=max(1, cores // concurrent))
+    return concurrent, workers
+
+
+def _companion_roles(composition) -> frozenset[str]:
+    """The supplement roles whose files are a companion source's: its levels
+    are stacked onto the primary's columns, time by time."""
+
+    document = json.loads(Path(composition).read_text(encoding="utf-8"))
+    return frozenset(
+        str(binding["data_role"])
+        for binding in (document.get("field_sources") or {}).values()
+        if isinstance(binding, dict) and "companion" in binding)
+
+
+def _companion_lead_batches(composition, primary, supplements, input_manifest):
+    """``[(lead, primary, supplements)]`` per valid time, or ``None``.
+
+    Only for a composition that stacks a companion source's levels onto the
+    primary's columns (``gpuwm.source_intermediate._declares_companion``)
+    over a fetch whose manifest names every primary file's lead, with two
+    leads or more.  Breakage it prevents: one engine process decodes the
+    companion on its whole grid for every valid time its files carry and
+    holds them all to the end of the compose, so ``gpuwm go --source
+    rrfs-ens`` on a 200 x 160 3 km domain peaked at 47.5 GB over f000-f003
+    and a 30 GB host stopped it (exit -9), where ``gpuwm source-intermediate``
+    composes the same member one valid time per process at 11.4 GB.
+
+    A file's lead is its fetch row's, found by path, or by the SHA-256 the
+    input manifest binds it to when the preparation reads a verified copy
+    (the member tree ``gpuwm-member-prep`` publishes beside the fetch).  A
+    supplement file with no lead is read by every batch.
+    """
+
+    from gpuwm.source_intermediate import _declares_companion
+
+    if not _declares_companion(composition):
+        return None
+    primary = [Path(path).resolve() for path in primary]
+    if not primary:
+        return None
+    # The fetch that downloaded the files: the nearest folder above them
+    # whose manifest names their leads.
+    fetch_root = next((folder for folder in primary[0].parents
+                       if (folder / _FETCH_MANIFEST_NAME).is_file()), None)
+    if fetch_root is None:
+        return None
+    fetched = json.loads((fetch_root / _FETCH_MANIFEST_NAME).read_text(encoding="utf-8"))
+    by_path: dict[Path, int] = {}
+    by_digest: dict[str, set[int]] = {}
+    for entry in fetched.get("files") or ():
+        if not isinstance(entry, Mapping) or entry.get("lead") is None:
+            continue
+        if entry.get("relpath"):
+            by_path[(fetch_root / str(entry["relpath"])).resolve()] = int(entry["lead"])
+        if entry.get("sha256"):
+            by_digest.setdefault(str(entry["sha256"]), set()).add(int(entry["lead"]))
+    manifest_path = Path(input_manifest).resolve()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    rows = list(manifest.get("primary_files") or ())
+    for role_rows in (manifest.get("supplements") or {}).values():
+        rows += list(role_rows or ())
+    digests = {(manifest_path.parent / str(row["path"])).resolve(): str(row.get("sha256"))
+               for row in rows if isinstance(row, Mapping) and "path" in row}
+
+    def lead_of(path):
+        path = Path(path).resolve()
+        if path in by_path:
+            return by_path[path]
+        leads = by_digest.get(digests.get(path, ""), ())
+        return next(iter(leads)) if len(leads) == 1 else None
+
+    primary_leads = {path: lead_of(path) for path in primary}
+    if any(lead is None for lead in primary_leads.values()):
+        return None
+    held = sorted(set(primary_leads.values()))
+    if len(held) < 2:
+        return None
+    supplement_leads = {Path(path).resolve(): lead_of(path)
+                        for paths in supplements.values() for path in paths}
+    return [(lead,
+             [path for path in primary if primary_leads[path] == lead],
+             {role: [Path(path) for path in paths
+                     if supplement_leads[Path(path).resolve()] in (None, lead)]
+              for role, paths in supplements.items()})
+            for lead in held]
+
+
+def _side_by_side(calls, concurrent: int, *, discard) -> list:
+    """The results of ``calls`` in their order, ``concurrent`` at once.
+
+    When one fails the others are waited for, what they made is handed to
+    ``discard``, and the first failure is raised.
+    """
+
+    import contextvars
+    from concurrent.futures import ThreadPoolExecutor
+
+    made, failure = [], None
+    with ThreadPoolExecutor(max_workers=max(1, int(concurrent)),
+                            thread_name_prefix="companion-lead") as pool:
+        futures = [pool.submit(contextvars.copy_context().run, call)
+                   for call in calls]
+        for future in futures:
+            try:
+                made.append(future.result())
+            except BaseException as error:  # noqa: BLE001 - re-raised below
+                failure = failure or error
+    if failure is not None:
+        for result in made:
+            discard(result)
+        raise failure
+    return made
+
+
+class _LeadBatchFrames(PostedFrames):
+    """A lead-batched decode's frames; closing them removes the batch manifests."""
+
+    def __init__(self, valid_times, where, scratch):
+        super().__init__(valid_times, lambda index: where[index])
+        self._scratch = scratch
+
+    def close(self) -> None:
+        try:
+            super().close()
+        finally:
+            shutil.rmtree(self._scratch, ignore_errors=True)
+
+
+def _decode_companion_by_lead(batches, *, composition, mapping, supplements,
+                              provenance, contributing, decoders,
+                              input_manifest, input_manifest_sha256,
+                              output_root, grids, workers, source_format,
+                              concurrent=1):
+    """Compose one valid time per engine process; the bundle one decode returns.
+
+    Each lead is composed under its own sub-manifest (the same author the
+    whole window's manifest came from, with the same member binding), and
+    the batches are merged by :func:`posted_composition_bundle` against the
+    window's sealed manifest, as an as-posted preparation merges its lead
+    batches.
+    """
+
+    from gpuwm.mapped_authoring import author_input_manifest
+
+    manifest = json.loads(Path(input_manifest).read_text(encoding="utf-8"))
+    member = ({"member": manifest["member"],
+               "member_identity": manifest["member_identity"]}
+              if "member" in manifest else {})
+    scratch = Path(output_root).parent / f".lead-batches-{uuid.uuid4().hex[:8]}"
+    scratch.mkdir(parents=True, exist_ok=True)
+    def decode_one(batch):
+        lead, primary, lead_supplements = batch
+        authored = author_input_manifest(
+            scratch / f"lead-{lead:03d}.json", mapping_path=mapping,
+            composition_path=composition, primary_files=primary,
+            supplement_files=lead_supplements, provenance_files=provenance,
+            grib1_bridge=decoders.get("grib1_bridge"),
+            grib2_inventory=decoders.get("grib2_inventory"),
+            grib2_dump=decoders.get("grib2_dump"),
+            contributing_mappings=contributing,
+            expected_format=source_format, **member)
+        return decode_composed_source(
+            composition, mapping, primary, lead_supplements, provenance,
+            input_manifest=Path(authored["manifest"]["path"]),
+            input_manifest_sha256=str(authored["manifest"]["sha256"]),
+            contributing_mappings=contributing,
+            grib1_bridge=decoders.get("grib1_bridge"),
+            grib2_inventory=decoders.get("grib2_inventory"),
+            grib2_dump=decoders.get("grib2_dump"),
+            scratch_destination=output_root,
+            atmospheric_grids=grids, workers=workers, lead_batch=True)
+
+    bundles, where, times = [], [], []
+    try:
+        # Each valid time is its own engine process; ``concurrent`` of them
+        # run at once (companion_compose_plan), and the bundles are kept in
+        # lead order whatever order they finish in.
+        bundles = _side_by_side(
+            [functools.partial(decode_one, batch) for batch in batches],
+            concurrent, discard=lambda bundle: bundle.close())
+        for bundle in bundles:
+            frames = bundle.frames
+            decoded = tuple(getattr(frames, "valid_times", None)
+                            or (frame.valid_time for frame in frames))
+            for local, valid_time in enumerate(decoded):
+                where.append((frames, local))
+                times.append(valid_time)
+        steps = {later - earlier for earlier, later in zip(times, times[1:])}
+        if len(times) < 2 or len(steps) != 1 or min(steps).total_seconds() <= 0:
+            raise ValueError(
+                "the lead batches of a companion composition decoded valid "
+                f"times {[str(value) for value in times]}, not one series of "
+                "two or more times on one cadence")
+        frames = _LeadBatchFrames(times, where, scratch)
+        for bundle in bundles:
+            frames.add_part(bundle.frames)
+        return posted_composition_bundle(
+            bundles, frames, input_manifest_path=Path(input_manifest),
+            input_manifest_sha256=str(input_manifest_sha256),
+            supplement_files=supplements, shared_primary=False)
+    except BaseException:
+        for bundle in bundles:
+            bundle.close()
+        shutil.rmtree(scratch, ignore_errors=True)
+        raise
+
+
 #: The most leads one as-posted batch decodes when its caller names no bound
 #: (:meth:`_PostedMappedSource.through`): six hourly leads is one decode
 #: child per six forcing hours, decoded ahead of the builds that read them.
@@ -781,8 +1052,14 @@ class _PostedMappedSource:
     a batch without that lead decodes it again and keeps only its own
     times (:meth:`_needs_first_lead`).  A supplement role drawn from the
     primary inventory (a source whose own files carry its surface) follows
-    the batch; any other supplement is read whole by every batch and must
-    be there when the first batch is decoded.
+    the batch, and so do a companion source's files, which the route plans
+    lead by lead beside the primary's; any other supplement is read whole by
+    every batch and must be there when the first batch is decoded.
+
+    A companion composition decodes one lead per engine process, as many at
+    once as host memory holds (:func:`companion_compose_plan`).  Breakage it
+    prevents: an engine process holds the companion's whole grid for every
+    valid time its files carry, about 11 GB a lead on the RRFS grid.
 
     At the seal :meth:`finish` authors the window's input manifest through
     the one-shot author (``author_input_manifest``) and returns the bundle
@@ -831,6 +1108,7 @@ class _PostedMappedSource:
         self.primary = tuple(Path(path) for path in primary)
         self.supplements = {role: tuple(Path(path) for path in paths)
                             for role, paths in supplements.items()}
+        self.companion_roles = _companion_roles(composition)
         self.provenance = dict(provenance)
         self.contributing = dict(contributing)
         self.decoders = dict(decoders)
@@ -901,7 +1179,10 @@ class _PostedMappedSource:
         self.planned = {
             (self.fetch_root / str(name)).resolve()
             for name in (*(prep.get("primary_files") or ()),
-                         *(prep.get("supplement_files") or ()))}
+                         *(prep.get("supplement_files") or ()),
+                         *(name for row in prep.get("extra_supplements") or ()
+                           if row.get("role") in self.companion_roles
+                           for name in row.get("files") or ()))}
         if not self.planned:
             raise ValueError(
                 f"{path} names no planned file (prep.primary_files); an "
@@ -1113,6 +1394,14 @@ class _PostedMappedSource:
                 supplements[role] = tuple(
                     path for path in paths if path.resolve() in chosen)
                 continue
+            if role in self.companion_roles:
+                # Planned beside the primary, one set of files per lead.
+                # Read whole, the first batch asked for the companion files
+                # of leads not downloaded yet, and every batch decoded the
+                # companion for the whole window.
+                supplements[role] = tuple(
+                    path for path in paths if self._in_batch(path, leads))
+                continue
             late = [str(path) for path in paths if not self._available(path)]
             if late:
                 raise ValueError(
@@ -1124,6 +1413,38 @@ class _PostedMappedSource:
         return primary, supplements
 
     def _decode_batch(self, start: int, end: int) -> None:
+        started = time.perf_counter()
+        if not self.companion_roles or end == start:
+            parts = [self._decode_leads(start, end, len(self.batches),
+                                        self._engine_workers())]
+        else:
+            # While a forecast holds the card the decode runs under one
+            # process's reserved price (limit_future_decode), one at a time.
+            concurrent, workers = companion_compose_plan(
+                end + 1 - start, self.workers)
+            if self.decode_memory_budget_bytes is not None:
+                concurrent = 1
+            parts = _side_by_side(
+                [functools.partial(self._decode_leads, index, index,
+                                   len(self.batches) + index - start, workers)
+                 for index in range(start, end + 1)], concurrent,
+                discard=lambda part: part.bundle.close())
+        for part in parts:
+            self._keep_batch(part)
+        self.decode_seconds += time.perf_counter() - started
+
+    def _engine_workers(self):
+        """The engine's worker count: a companion's lead is held to what the
+        host's memory holds beside it, every other decode is the caller's."""
+
+        if not self.companion_roles:
+            return self.workers
+        return companion_compose_plan(1, self.workers)[1]
+
+    def _decode_leads(self, start: int, end: int, ordinal: int, workers):
+        """Decode ``leads[start:end + 1]`` in one engine process; nothing of
+        the window's state changes until :meth:`_keep_batch` takes it."""
+
         from gpuwm.mapped_authoring import author_input_manifest
 
         leads = self.leads[start:end + 1]
@@ -1138,10 +1459,9 @@ class _PostedMappedSource:
             member_verification = verify_posted_member_batch(
                 self.fetch_root, leads=(*self.leads[:again], *leads),
                 primary_files=primary, trajectory=self.physical_trajectory())
-        started = time.perf_counter()
         self._scratch.mkdir(parents=True, exist_ok=True)
         authored = author_input_manifest(
-            self._scratch / f"batch-{len(self.batches):03d}.json",
+            self._scratch / f"batch-{ordinal:03d}.json",
             mapping_path=self.mapping, composition_path=self.composition,
             primary_files=primary, supplement_files=supplements,
             provenance_files=self.provenance,
@@ -1171,7 +1491,7 @@ class _PostedMappedSource:
             grib2_dump=self.decoders.get("grib2_dump"),
             scratch_destination=self.output_root,
             atmospheric_grids=self.grids,
-            workers=self.workers,
+            workers=workers,
             # A batch may be one lead; the window's series rules are held
             # over the planned times (prepare_mapped_wrf) and each batch's
             # times are held to them below.
@@ -1189,6 +1509,17 @@ class _PostedMappedSource:
                 f"the lead batch {', '.join(f'f{lead:03d}' for lead in leads)} "
                 f"decoded valid times {[str(value) for value in decoded]}, not "
                 "the ones the posting schedule names for those leads")
+        return SimpleNamespace(
+            start=start, end=end, again=again, bundle=bundle, frames=frames,
+            authored=authored, manifest_path=manifest_path, manifest=manifest,
+            member_verification=member_verification)
+
+    def _keep_batch(self, part) -> None:
+        start, end, again = part.start, part.end, part.again
+        bundle, frames, authored = part.bundle, part.frames, part.authored
+        manifest_path, manifest = part.manifest_path, part.manifest
+        member_verification = part.member_verification
+        leads = self.leads[start:end + 1]
         for local, index in enumerate(range(start, end + 1)):
             self._where[index] = (frames, local + again)
         if again:
@@ -1201,7 +1532,6 @@ class _PostedMappedSource:
         self.frames.add_part(frames)
         self.batches.append(bundle)
         self.batch_leads.append(tuple(leads))
-        self.decode_seconds += time.perf_counter() - started
         # Bind each physical knot to the actual ordinary batch decode. The
         # batch receipt is complete even while later raw leads are absent.
         from gpuwm.ingest.boundary_stream import posted_lead_marker_sha256
@@ -2099,6 +2429,8 @@ def prepare_mapped_wrf(
     if physical_provider is not None:
         if hierarchy:
             raise ValueError("posted physical providers require a single-domain as-posted preparation")
+        from gpuwm.correct_mode import resolution_of
+        physical_provider.physics_mode = resolution_of(cfg).mode
     if physical_input_store is not None or physical_output_store is not None:
         from gpuwm.ensemble.physical_store import NativePhysicalStore
         if hierarchy or physical_input_store is not None and as_posted is not None:
@@ -2220,28 +2552,48 @@ def prepare_mapped_wrf(
                 posted_source.close()
                 raise
         else:
-            bundle = decode_composed_source(
-                composition, mapping, primary, supplements, provenance,
-                input_manifest=input_manifest,
-                input_manifest_sha256=input_manifest_sha256,
-                contributing_mappings=contributing,
-                grib1_bridge=decoders.get("grib1_bridge"),
-                grib2_inventory=decoders.get("grib2_inventory"),
-                grib2_dump=decoders.get("grib2_dump"),
-                # The engine's compose scratch holds the whole composed frame
-                # stream; naming this run's destination keeps that stream on the
-                # output's disk-backed filesystem instead of a tmpfs system temp
-                # with a quota smaller than the biggest registered sources.
-                scratch_destination=output_root,
-                atmospheric_grids=grids,
-                **({"full_initial_frame": True}
-                   if storm_merge is not None or vortex_init is not None else {}),
-                # An explicit --preprocess-workers is the count every host
-                # step takes, the source decode included; without one the
-                # engine uses every core it may run on.  Either way the
-                # engine narrows to what free memory holds.
-                workers=preprocess_workers,
-            )
+            lead_batches = (
+                None if engine_binary is None or storm_merge is not None
+                or vortex_init is not None else _companion_lead_batches(
+                    composition, primary, supplements, input_manifest))
+            if lead_batches is not None:
+                # One valid time per engine process, as many at once and with
+                # as many workers as the host's memory holds
+                # (_companion_lead_batches names the breakage); gpuwm
+                # source-intermediate composes one valid time per process too.
+                bundle = _decode_companion_by_lead(
+                    lead_batches, composition=composition, mapping=mapping,
+                    supplements=supplements, provenance=provenance,
+                    contributing=contributing, decoders=decoders,
+                    input_manifest=input_manifest,
+                    input_manifest_sha256=input_manifest_sha256,
+                    output_root=output_root, grids=grids,
+                    **dict(zip(("concurrent", "workers"), companion_compose_plan(
+                        len(lead_batches), preprocess_workers))),
+                    source_format=str(mapping_contract["format"]))
+            else:
+                bundle = decode_composed_source(
+                    composition, mapping, primary, supplements, provenance,
+                    input_manifest=input_manifest,
+                    input_manifest_sha256=input_manifest_sha256,
+                    contributing_mappings=contributing,
+                    grib1_bridge=decoders.get("grib1_bridge"),
+                    grib2_inventory=decoders.get("grib2_inventory"),
+                    grib2_dump=decoders.get("grib2_dump"),
+                    # The engine's compose scratch holds the whole composed frame
+                    # stream; naming this run's destination keeps that stream on the
+                    # output's disk-backed filesystem instead of a tmpfs system temp
+                    # with a quota smaller than the biggest registered sources.
+                    scratch_destination=output_root,
+                    atmospheric_grids=grids,
+                    **({"full_initial_frame": True}
+                       if storm_merge is not None or vortex_init is not None else {}),
+                    # An explicit --preprocess-workers is the count every host
+                    # step takes, the source decode included; without one the
+                    # engine uses every core it may run on.  Either way the
+                    # engine narrows to what free memory holds.
+                    workers=preprocess_workers,
+                )
     decode_seconds = time.perf_counter() - decode_started
     if bundle.mapping_sha256 != mapping_snapshot.sha256:
         raise ValueError(

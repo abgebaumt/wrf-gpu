@@ -236,6 +236,11 @@ def publish(name, document):
     os.replace(staged, os.path.join(posting, name))
 
 
+# The fetch names the folder it chose before it schedules anything.
+with open(os.environ["GPUWM_FETCH_FOLDER_NOTE"] + ".tmp", "w", encoding="utf-8") as handle:
+    json.dump({"schema": "gpuwm-fetch-folder-v1", "folder": out, "asked": out,
+               "request": "r", "used": [], "left": {}, "why": None}, handle)
+os.replace(os.environ["GPUWM_FETCH_FOLDER_NOTE"] + ".tmp", os.environ["GPUWM_FETCH_FOLDER_NOTE"])
 publish("schedule.json", {
     "schema": "gpuwm.posting-schedule.v1", "source": "gfs", "cycle": cycle,
     "table_sha256": "7" * 64,

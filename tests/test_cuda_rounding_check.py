@@ -690,3 +690,17 @@ def test_every_compiled_source_keeps_its_sm100_sm120_rounding_diagnostics(compil
         "Target rounding diagnostics changed. Equal FFMA totals do not establish identity; "
         "review the operand DAG and replay changed weather kernels before refreshing the audit.\n"
         + "\n".join(changes[:30]))
+
+
+def test_every_unit_filter_names_a_unit():
+    from tools.cuda_rounding_check import select_units
+    zero_out = "operation:gpuwm/core/microphysics.py:_mp_zero_out_kernel[8448b705c1]"
+    units = [Unit("kernels:acoustic", "", ()), Unit(zero_out, "", ())]
+    assert [unit.key for unit in select_units(units, ["acoustic", "_mp_zero_out"], operations=True)] == [
+        "kernels:acoustic", zero_out]
+    # Without --operations the operation units are not in the list. The other pattern matching
+    # must not let this one drop out: that run would leave the row's native half unrecorded.
+    with pytest.raises(ValueError, match=r"_mp_zero_out_kernel.*--operations"):
+        select_units(units[:1], ["acoustic", zero_out], operations=False)
+    with pytest.raises(ValueError, match="matched no source: nothing$"):
+        select_units(units, ["nothing"], operations=True)

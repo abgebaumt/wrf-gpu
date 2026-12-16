@@ -409,6 +409,22 @@ class NestCoupler:
             for stagger in ("m", "x", "y")
         })
 
+    def remember_rain_window(self) -> None:
+        """Keep the feedback window this child leaves at a live move.
+
+        Called before :meth:`relocate` for a live move (never a checkpoint
+        rebuild). The next feedback then records what it replaces in the
+        parent's precipitation totals on the cells newly inside the window
+        (gpuwm.core.nest_rain_relocation). With two moves before one
+        feedback the earliest window is kept: the cells outside it are the
+        ones whose parent totals that feedback replaces.
+        """
+        if not self.feedback or getattr(self, "_rain_window_before_move", None) is not None:
+            return
+        from gpuwm.core.nest_interp import feedback_parent_bounds
+        self._rain_window_before_move = tuple(int(value) for value in feedback_parent_bounds(
+            self.registrations["m"], spec_zone=self.child_node.cfg.run.spec_zone))
+
     def relocate(self) -> dict:
         """Rebuild the SINT donor tables for a new placement generation.
 
@@ -1768,6 +1784,11 @@ class NestCoupler:
         after the prognostic restriction and its smoother.
         """
         parent, run = node.parent, node.cfg.run
+        from gpuwm.core.nest_rain_relocation import begin_move_capture
+        # The first feedback after a move replaces the parent's own
+        # precipitation totals on the cells newly inside the window with the
+        # nest's (WRF's "avg" rule); record what it replaces. None otherwise.
+        rain_move = None if start else begin_move_capture(self, node)
         self._feedback_surface(payload["surface"])
         if after_surface is not None:
             after_surface()
@@ -1794,6 +1815,8 @@ class NestCoupler:
             from gpuwm.core.pxlsm_runtime import feedback_surface
             feedback_surface(parent, node, self.registrations["m"],
                              spec_zone=run.spec_zone, skip_names=feedback_done)
+        if rain_move is not None:
+            rain_move.commit()
 
     def feedback_commit_beside_packed_edge(self, node, *, start: bool = False) -> None:
         """Everything feedback_commit writes besides the packed prognostics.

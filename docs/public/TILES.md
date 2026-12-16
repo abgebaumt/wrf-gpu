@@ -97,8 +97,13 @@ That combination is a refusal naming the key. To pin a tiling, say
 
 * **The answer.**  A streamed domain and a resident one produce identical
   bytes.  Held by `tilestream/test_gate.py` (51 physics cases, 14 rungs, every
-  negative control) and `tilestream/test_join.py` (a real forecast
-  configuration, 229 carriers).
+  negative control), `tilestream/test_join.py` (a real forecast
+  configuration, 229 carriers), `tests/test_tiled_first_step_gpu.py` (each
+  P3 scheme from a run's first step, and its first history frame) and
+  `tests/test_tiled_hail_size_gpu.py` (Thompson graupel-hail, `mp_physics = 38`:
+  its three hail-size rows, `GRAUPEL_MVD`, `GRAUPEL_MVD_MAX` and
+  `GRAUPEL_DENSITY`, carried by the tiles and published as a resident run
+  publishes them).
 * **The restart contract.**  `[tiles]` contributes nothing to the restart
   identity, deliberately: a checkpoint written by a resident run resumes
   streamed and one written streamed resumes resident.  That is the operation
@@ -107,6 +112,16 @@ That combination is a refusal naming the key. To pin a tiling, say
 * **The loop.**  Output cadence, restart cadence, diagnostics and nest
   coupling are the model's, unchanged.  Streaming replaces one thing: the
   callable that takes one model step.
+* **Noah-MP.**  From 3.0.12 to 3.0.15 `tilestream/test_gate.py` failed its
+  Noah-MP rows before they ran: the gate builds each tile buffer with one
+  warm-up step, which compacted Noah-MP's list of land columns on the
+  buffer's own surface, and the check that a tile holds only gathered
+  geography refused that list.  3.0.16 drops the list when a run takes its
+  buffers, and the gate passes every row.  `gpuwm go` builds its buffers
+  with no warm-up step, so its forecasts were not affected: a 3 km
+  HRRR-started Noah-MP run streamed in 96 x 96 tiles writes the resident
+  run's history, every field the same bytes at 1, 2 and 3 h, before this
+  fix and after it.
 
 ## The safety gate has to be told where the domain is
 
@@ -252,11 +267,12 @@ distinguishable from a run that never asked.
 
 | door | how the table gets there | `[tiles]` |
 |------|--------------------------|-----------|
-| `gpuwm run CONFIG.toml` | the `[tiles]` table written in `CONFIG.toml` beside its `[case_data]` table.  There is no `--case-data` flag and no `--tiles` flag on this door: the config IS the argument. | streams.  The single-domain arm builds through `standalone_domain_builder`; the tree arm builds the whole mapping through `builders_for_tree`, honouring the per-domain tables. |
+| `gpuwm run CONFIG.toml` | the `[tiles]` table written in `CONFIG.toml` beside its `[case_data]` table.  There is no `--case-data` flag and no `--tiles` flag on this door: the config IS the argument (`gpuwm import-namelist --tiles {on,auto}` writes the table into a translated config). | streams.  The single-domain arm builds through `standalone_domain_builder`; the tree arm builds the whole mapping through `builders_for_tree`, honouring the per-domain tables. |
 | `gpuwm go CONFIG.toml` | the `[tiles]` table written in `CONFIG.toml`.  The authority stage carries it into the hash-bound `experiment.toml` byte for byte, and the forecast stage reads it there -- no flag, no relay. | streams (the forecast stage is one of the two runners below).  The routing is said before any stage runs: the plan records it, the banner and `--dry-run` print it, and the memory gate prices the streamed envelope -- tile buffers, the measured RRTMGP per-call transient on top of them, and the pinned host store -- before the download.  All selected domains and coupling corridors share the same memory budget. |
 | `gpuwm-prepared-forecast` (`python -m gpuwm.prepared_single_domain_forecast`) | the hash-bound experiment's own `[tiles]` table (the `gpuwm go` route), or `--tiles JSON` -- the same keys as the table, as a JSON object, validated by the same `StreamingOptions.from_mapping`.  The flag exists for the native HRRR chain, whose preparer-published authority is rendered from tables built in code and cannot carry a user's `[tiles]`; supplied beside a declared table, the flag is the later statement and replaces it, out loud. | streams (`builders_for_tree`). |
 | `gpuwm-prepared-tree-forecast` (`python -m gpuwm.prepared_domain_tree_forecast`) | the hash-bound experiment's own `[tiles]` table. | streams (`builders_for_tree`). |
 | `gpuwm run-plan PLAN.json` | the plan's `config`, inline or by path. | relays whichever of the above the chain dispatches to; the `experiment` chain resolves as `tiles_delivery: tree`. |
+| `gpuwm run --met-em DIR --tiles {on,auto}` | the door translates `namelist.input` itself, so a table cannot be written beside it: `--tiles MODE` appends `[tiles] mode = "MODE"` to the translated configuration (`gpuwm.metem_door.with_tiles_table`, the one writer `gpuwm import-namelist --tiles` uses too).  Absent, no table is written and the run is unchanged.  `--tiles-vram-gib GIB` adds the table's `vram_budget_bytes` (a card shared with other work).  `gpuwm check --met-em DIR --tiles MODE` prices the same table. | streams through the prepared tree runner, which restores a streamed met_em domain straight into the pinned host store as it restores a native one.  Without `--tiles`, a met_em forecast the card cannot hold resident still streams on its own (`_external_door_streams`), with its restored state kept on the card beside the tiles (a tree with a nest that starts late goes to the host store instead).  A nest that starts late is born from a streamed parent, or into its own store, as it is resident. |
 
 The `gpuwm downscale` wizard authors the child TOML for you, so a `[tiles]`
 table you wrote by hand would be overwritten.  `--tiles {on,auto}` (with

@@ -138,13 +138,20 @@ gpuwm sim les-prepared --experiment-config les.toml --wps-namelist les.namelist.
 
 ### Experimental time-triggered birth
 
-Refused by default in 3.0.11: a nest born split over cards differs from the
-same nest on one card (up to 0.30 K; on an ERA5 12/3/1 km tree with strict
-numerics the born state matched in every history field and every interior
-cell differed from the first minute after the birth). Leave the grid out of
-`[devices] domains` and it is born on one card; a nest that starts with the
-run splits and matches one card. To run the experimental split birth anyway,
-set `GPUWM_EXPERIMENTAL_SPLIT_BIRTH=1`.
+A nest born split over cards takes the same steps as the same nest born on
+one card, from its first. Through 3.0.15 it did not (up to 2.6 K in 2 m
+temperature within 25 minutes on a summer afternoon), so 3.0.11 refused it
+unless `GPUWM_EXPERIMENTAL_SPLIT_BIRTH=1` was set; that variable is gone and
+needs no replacement. Measured on a 3 km HRRR parent (188 x 152 x 49) with a
+1 km nest (282 x 228) born at 300 s, two slabs on one card against one card:
+every history file of 30 minutes is the same bytes.
+
+Through 3.0.15, two slabs on one card in a process that had already run
+another forecast could differ from one card at rounding level or stop on an
+illegal memory access: the buffers of the first halo exchange were used
+before the slab's queued kernels had let go of that memory. They now wait
+once, at the first exchange of a run. In a small test tree with the adaptive
+clock, 60 of 60 such runs match one card.
 
 For a fixed one-way leaf nest with `spawn = { trigger = "time", at_s = 14400.0 }`,
 list its grid explicitly in `[devices] domains`. `gpuwm go` and `gpuwm prep`
@@ -354,7 +361,8 @@ Split grids with `slope_rad = 1` are refused before restoring or allocating
 ranks: terrain-shadow radiation needs full-domain terrain and held radiation
 state that slabs do not carry. It remains available on resident grids. Leave
 an affected grid out of `[devices] domains`, or run the experiment without a
-split.
+split. `cloud_shadow_3d = 1` and `pbl3d_opt = 1` (experimental) are refused the
+same way: both read neighbouring columns a slab does not hold.
 
 Noah mosaic (`sf_surface_mosaic = 1`) and the revised MM5 form drag
 (`kim_tofd = .true.`) split (experimental, 3.0.10). Each slab builds its

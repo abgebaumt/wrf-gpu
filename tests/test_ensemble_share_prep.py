@@ -194,7 +194,9 @@ def test_a_pattern_three_pair_runs_in_the_same_roster_process(tmp_path, monkeypa
     import gpuwm.experiment
     path = tmp_path / "areaA54.toml"
     path.write_text(CONFIG, encoding="utf-8")
-    experiment = SimpleNamespace(start_time=datetime(2026, 9, 18, 12), run_seconds=54 * 3600.0, domains=[object()])
+    experiment = SimpleNamespace(start_time=datetime(2026, 9, 18, 12), run_seconds=54 * 3600.0,
+                                 projection=SimpleNamespace(ref_lat=30.5, ref_lon=-80.5),
+                                 domains=[SimpleNamespace(run=SimpleNamespace(nx=518, ny=380, dx=3000.0, dy=3000.0))])
     monkeypatch.setattr(gpuwm.experiment, "load_experiment", lambda _path: experiment)
     asked = []
     real = R.roster_selection

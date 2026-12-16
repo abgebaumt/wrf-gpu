@@ -7,6 +7,7 @@ try:
     if cp.cuda.runtime.getDeviceCount()<1: raise RuntimeError('no device')
 except Exception:
     pytest.skip('no CUDA device',allow_module_level=True)
+pytestmark = pytest.mark.gpu
 from gpuwm.core.gsfcsw import packed_columns
 DATA=np.load(Path(__file__).resolve().parents[1]/'tools/gsfcsw_wrf461_oracle/columns.npz')
 

@@ -428,7 +428,7 @@ Supply `wrfinput_d0*`, `wrfbdy_d01`, and the producing `namelist.input`. For a W
 gpuwm run --met-em MET_EM_DIR --outdir runs/from-met-em
 ```
 
-Supply `met_em.d0*.nc` and the producing `namelist.input`. When its eta levels are absent and you intend native eta initialization, the met_em route accepts `--vertical-grid native`. `--run-seconds` can shorten a directory-input run within its forcing coverage.
+Supply `met_em.d0*.nc` and the producing `namelist.input`. When its eta levels are absent and you intend native eta initialization, the met_em route accepts `--vertical-grid native`. `--run-seconds` can shorten a directory-input run within its forcing coverage. `--tiles auto` streams a domain the card cannot hold through host memory, and `gpuwm check --met-em MET_EM_DIR --tiles auto` prices it first. A nest may start later than d01: give it its later `start_*` and its met_em at that time (WRF-INPUTS.md).
 
 The directory's geometry, times, and physics evidence are checked. `run --wrfinput` and `run --met-em` use the producing namelist rather than a separate positional TOML. Inspect any radiation substitution before explicitly changing `--rrtmg-variant`.
 
@@ -484,7 +484,7 @@ Replace the file operands with real paths. The second form combines compatible f
 Render a compact selection:
 
 ```text
-gpuwm render FRAME_00.nc FRAME_01.nc FRAME_02.nc --series --engine rust --products t2,refl,wind10 --size 1200x900 --out pictures
+gpuwm render FRAME_00.nc FRAME_01.nc FRAME_02.nc --series --engine rust --products t2,refl,wind10 --out pictures
 ```
 
 For hourly files forming a sufficient rain window, request `qpf_1h` or `qpf_6h`. A forecast directory containing separate hourly files must be supplied as actual file operands; the TUI's Plot history guide can discover and review them for you.
@@ -510,7 +510,8 @@ Replace `runs/case` with the actual run directory. Review the selection before d
 | `--products all` | Request the native catalog's available products; output can be large. |
 | `--timeidx N` | Select an index within each file, or each timeline with `--series`; default is all. |
 | `--source-label "Stock WRF"` | Label files produced by a model other than ArWen correctly. |
-| `--size 1600x1200` | Change native PNG dimensions. |
+| `--size 1600x1200` | Draw a fixed canvas of that many pixels. Without it every picture is sized from the domain, so a wide or tall domain fills its picture. |
+| `--compare hrrr` | Draw the run beside HRRR's own fields for the same time, with the difference. `--compare mrms,hrrr --strip` (experimental) draws the observations, HRRR and the run as one picture on one colour scale with one bar; docs/render-output-layout.md. |
 | `--barbs` / `--streamlines` | Choose a wind overlay style. |
 | `--heavy` | Compute additional heavy ECAPE diagnostics at import, with extra CPU cost; this does not supply every absent diagnostic. |
 | `--theme dark` | Use the built-in dark theme. |
@@ -559,13 +560,15 @@ forecast, `captured-config-<run id>.toml` for a supervised run. `--explain`
 prints which of those answered and which did not; when none of them is a
 readable configuration file the refusal names every path it tried.
 
-A downscaled child's run directory is refused instead of resumed. A child is
-integrated by `gpuwm downscale` from an archived parent, and no door
-continues one from its own checkpoint. A child that reached its last frame is
-told there is nothing to resume and given the render line for the frames it
-left; one that stopped inside its forecast is re-run with `gpuwm downscale`.
-Its checkpoints remain useful: they are what the next downscale reads as
-parent evidence.
+A downscaled child's run directory is refused by `gpuwm resume`. A child is
+integrated by `gpuwm downscale` from an archived parent, and that is the
+door that continues one from its own checkpoint: repeat the command that
+started it with `--restart latest` (DOWNSCALE.md, "Continuing a stopped
+child"). A child that reached its last frame is told there is nothing to
+resume and given the render line for the frames it left; one that stopped
+inside its forecast is sent to `gpuwm downscale --restart latest` when it
+wrote a checkpoint, and re-run with `gpuwm downscale` when it did not. Its
+checkpoints are also what the next downscale reads as parent evidence.
 
 The explicit direct-run form is:
 

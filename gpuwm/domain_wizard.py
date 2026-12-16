@@ -1558,17 +1558,17 @@ def hrrr_route_commands(out: "Path", exp: ExperimentConfig, *,
     profile_flag = ((f"--physics-profile {profile}",)
                     if profile is not None else ())
     # The hierarchy stage's corridor flag, on exactly the configs that
-    # need it.  Derived from the corridor module's own follow predicate
-    # -- the same function `gpuwm go`'s plan and run-plan's decision
-    # read -- so a config whose printed chain omits this flag is a
-    # config no door would have added it for.  A pasted chain that
-    # forgot it would prepare a bundle the last line of the same chain
-    # refuses.
+    # need it.  Taken from the corridor module's own selection -- the same
+    # function `gpuwm go`'s plan and run-plan's HRRR chain read -- so a
+    # config whose printed chain omits this flag is a config no door
+    # would have added it for.  A pasted chain that forgot it would
+    # prepare a bundle the last line of the same chain refuses.
     from gpuwm.stage_cli import staged_route_commands
-    from gpuwm.static.corridor import config_declares_follow_source
+    from gpuwm.static.corridor import configured_statics_corridor
 
-    corridor = (("--statics-corridor",)
-                if config_declares_follow_source(exp) else ())
+    selection = configured_statics_corridor(exp)
+    corridor = (() if selection is None else ("--statics-corridor",) if selection == "all"
+                else (f"--statics-corridor {selection}",))
     manifest = f"{source_root}/SHA256SUMS"
     manifest_digest = "<printed by gpuwm fetch>"
     prepare_arguments = (
@@ -6800,10 +6800,10 @@ def cumulus_gray_zone_headline(chain_km, cu_physics_by_domain
 
 
 def _print_geog_help() -> None:
-    from gpuwm.geog_assets import datasets_required_by, size_phrase
+    from gpuwm.geog_assets import datasets_staged_for, size_phrase
     print("  static geography: gpuwm reads a locally staged WPS_GEOG "
           "tree; `gpuwm fetch-geog` downloads and stages it ("
-          + size_phrase(datasets_required_by("wrf"))
+          + size_phrase(datasets_staged_for("wrf"))
           + " for the WRF door, resumable).  The geog_root "
           "directory must contain these dataset directories:")
     print("    " + ", ".join(GEOG_DATASETS))

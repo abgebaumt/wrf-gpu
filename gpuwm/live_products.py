@@ -1436,9 +1436,10 @@ class LiveProducts:
             shutil.rmtree(fs_path(scratch, descend=True))
         scratch.mkdir(parents=True)
         # Each frame is drawn in its own scratch folder; the colour scales
-        # it holds are the run's (gpuwm.colour_scales), so the loop keeps one.
-        from gpuwm.colour_scales import hold_folder
-        hold = hold_folder(render_dir)
+        # it holds are the run's (gpuwm.colour_scales), so the loop keeps one;
+        # a resumed run's start with the scales the run held before it.
+        from gpuwm.colour_scales import run_hold
+        hold = run_hold(self._plan)
         baselines = self._imported_baselines(context)
         try:
             # A small native import for the headline set starts before the

@@ -1616,9 +1616,15 @@ class RankedRun(multigpu.MultiGPUDomain):
         self.scalars.clear()
         self.scalars.update(self._clock)
 
-    def impose_domain_clock(self, seconds):
-        """Integer ticks are the domain authority between model operations."""
+    def impose_domain_clock(self, seconds, *, start_offset=None):
+        """Integer ticks are the domain authority between model operations.
+
+        ``start_offset``: the model second the domain started at, which every
+        slab numbers its physics steps from (StreamedDomain.impose_clock).
+        """
         self._clock["elapsed_seconds"] = float(seconds)
+        if start_offset is not None:
+            self._clock["domain_start_offset"] = float(start_offset)
 
     def impose_nwp_itimestep(self, step):
         """The domain's NWP step counter (WRF ITIMESTEP) for the next sweep.
@@ -1845,8 +1851,10 @@ class RankedRun(multigpu.MultiGPUDomain):
         import hashlib
         import json
         from gpuwm.core import multihost
+        from tilestream.physics_inventory import SCHEME_STEP_COUNTERS
         keys = ("elapsed_seconds", "call_counts", "microphysics_updates",
-                "wrf_mass_carriers_cold", "radiation_owned", "lightning_clock")
+                "wrf_mass_carriers_cold", "radiation_owned", "lightning_clock",
+                *SCHEME_STEP_COUNTERS)
         digest = hashlib.sha256(json.dumps({k: after.get(k) for k in keys}, sort_keys=True,
                                            default=repr).encode()).hexdigest()
         fires = (int(after.get("ysu_nan_guard_fires", 0)) - int(before.get("ysu_nan_guard_fires", 0))

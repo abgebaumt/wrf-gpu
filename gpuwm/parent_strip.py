@@ -380,7 +380,10 @@ def _resume_index(path, expected, step):
     first = int(expected["delay"] / _step(expected))
     if not path.exists():
         if step >= first:
-            raise ValueError(f"cannot resume parent strip {path}: missing matching child box")
+            raise ValueError(
+                f"cannot resume parent strip {path}: missing matching child box; the strip "
+                "began before this checkpoint, so the run continues with --restart in its "
+                "own --outdir, where the strip is kept")
         return None
     try:
         saved = _header(path)
@@ -557,11 +560,12 @@ class _Writer:
 class StripOutput:
     def __init__(self, request, directory, cfg, start, latlon, *, resume_step=None, review=False):
         from gpuwm.offline_child import OfflineChildPlacement
-        from gpuwm.downscale import _centered_placement, _nearest_parent_index
+        from gpuwm.downscale import _centered_placement, _fractional_parent_index
 
         declarations = list(request["boxes"])
         for lat, lon, nx, ny, ratio in request["points"]:
-            j, i = _nearest_parent_index(*latlon(), lat, lon)
+            # The same position downscale --point centres on.
+            j, i = _fractional_parent_index(*latlon(), lat, lon)
             p = _centered_placement(dict(nx=cfg.nx, ny=cfg.ny), i0=i, j0=j,
                                     child_nx=nx, child_ny=ny, ratio=ratio)
             declarations.append(((p.i_parent_start, p.j_parent_start, nx, ny, ratio), 0))
@@ -826,6 +830,116 @@ def strip_candidate(choice, contract, placement):
     return Path(choice).resolve()
 
 
+def _point_offset(start, span, position):
+    """Child centre minus the point, in parent cells, along one axis.
+
+    ``position`` is the point's 0-based parent mass coordinate.  A child
+    ``span`` parent cells wide whose corner is the parent's staggered point
+    ``start`` (WPS: ``parent_ll_x = real(i_parent_start)``) is centred at
+    1-based mass coordinate ``start - 1/2 + span/2``.
+    """
+    return (start - 0.5 + span / 2.0) - (position + 1.0)
+
+
+def serves_point(placement, position):
+    """Whether the point lies in the child's central parent cell(s).
+
+    One cell for an odd span, whose centre is a parent mass point; the two
+    cells either side of the centre edge for an even span.  Every rounding
+    of "centre the child on this point" lands here: WPS's nearest edge or
+    mass point, either side of an exact tie, and the 3.0.15 rule, which
+    centred an even span on the high edge of the point's nearest cell.  A
+    child one more cell away is centred somewhere else.
+    """
+    from gpuwm.downscale import PLACEMENT_TIE_CELLS
+
+    j, i = position
+    ratio = placement.parent_grid_ratio
+    for start, cells, where in ((placement.i_parent_start, placement.child_nx, i),
+                                (placement.j_parent_start, placement.child_ny, j)):
+        span = cells // ratio
+        reach = (1.0 if span % 2 == 0 else 0.5) + PLACEMENT_TIE_CELLS
+        if abs(_point_offset(start, span, where)) > reach:
+            return False
+    return True
+
+
+def point_strip_placement(choice, contract, placement, position, *, point):
+    """The placement a ``--point`` child runs at when a parent strip is given.
+
+    ``placement`` is the one the point gives on its own.  A strip written
+    for the same parent grid, child size and ratio at another start whose
+    central parent cells hold the point (:func:`serves_point`) was written
+    for this point under another rounding -- an outside runner's WPS
+    origin, or 3.0.15's own ``--strip-point``.  The child then takes the
+    strip's placement, so its terrain, surface and boundaries all come
+    from one place, and the door says so.  Any other strip is left to
+    :func:`select_strip`, which refuses it and names what differs.
+    """
+    from gpuwm.offline_child import OfflineChildContractError, OfflineChildPlacement
+
+    if choice == "off":
+        return placement
+    want = asdict(placement)
+    if choice == "auto":
+        directory = contract.frames[0].path.parent
+        if (directory / _basename(placement)).exists():
+            return placement
+        options = []
+        for di in (-1, 0, 1):
+            for dj in (-1, 0, 1):
+                if di == dj == 0:
+                    continue
+                try:
+                    other = replace(placement,
+                                    i_parent_start=placement.i_parent_start + di,
+                                    j_parent_start=placement.j_parent_start + dj)
+                except (ValueError, OfflineChildContractError):
+                    continue  # off the parent's interior
+                if serves_point(other, position) and (directory / _basename(other)).exists():
+                    options.append(other)
+        if not options:
+            return placement
+
+        def distance(p):
+            j, i = position
+            off = (abs(_point_offset(p.i_parent_start, p.child_nx // p.parent_grid_ratio, i)),
+                   abs(_point_offset(p.j_parent_start, p.child_ny // p.parent_grid_ratio, j)))
+            return max(off), sum(off), p.j_parent_start, p.i_parent_start
+
+        chosen = min(options, key=distance)
+        path = directory / _basename(chosen)
+    else:
+        path = Path(choice).resolve()
+        try:
+            stored = _header(path)["placement"]
+        except (KeyError, OSError, TypeError, ValueError, ArithmeticError):
+            return placement  # select_strip says why the strip cannot be read
+        if not isinstance(stored, dict) or stored == want or set(stored) != set(want):
+            return placement
+        if any(stored[key] != want[key] for key in want
+               if key not in ("i_parent_start", "j_parent_start")):
+            return placement  # another grid or child: select_strip names it
+        try:
+            chosen = OfflineChildPlacement(**stored)
+        except (TypeError, ValueError, OfflineChildContractError):
+            return placement
+        if not serves_point(chosen, position):
+            return placement
+    j, i = position
+    lat, lon = point
+    off_i = _point_offset(chosen.i_parent_start, chosen.child_nx // chosen.parent_grid_ratio, i)
+    off_j = _point_offset(chosen.j_parent_start, chosen.child_ny // chosen.parent_grid_ratio, j)
+    print(f"gpuwm downscale: parent strip {path.name} was written at parent start "
+          f"({chosen.i_parent_start}, {chosen.j_parent_start}); --point ({lat:g}, {lon:g}) "
+          f"alone gives ({placement.i_parent_start}, {placement.j_parent_start}). "
+          f"The point lies in that child's central parent cells (its centre is "
+          f"{abs(off_i):.2f} parent cells from the point in i and {abs(off_j):.2f} in j), "
+          "so the child takes the strip's placement: terrain, surface and boundaries "
+          f"all at ({chosen.i_parent_start}, {chosen.j_parent_start}).", flush=True)
+    return chosen
+
+
 def initial_strip_history(path, binding, cadence):
     """One full frame starts the child even before the next history is due."""
     from gpuwm.offline_child import ParentHistoryContract, inspect_parent_history_frame
@@ -859,12 +973,20 @@ def point_child_step(path, parent_step, ratio):
         return None if parent_step is None else parent_step / ratio
     try:
         header = _header(path)
-        if parent_step is not None and parent_step != _step(header):
-            raise ValueError(f"exact parent step {_step(header)} s vs restart {parent_step} s")
+        differences = _step_differences(header, parent_step)
+        if differences:
+            raise ValueError("; ".join(differences))
         return (Fraction(header["child_step"]) if "child_step" in header
                 else _step(header) / ratio)
     except (KeyError, OSError, TypeError, ValueError, ArithmeticError) as error:
         raise OfflineChildContractError(f"invalid parent strip {path}: {error}") from error
+
+
+def _step_differences(header, parent_step):
+    """The parent step the strip was written on against the parent restart's, both named."""
+    if parent_step is None or parent_step == _step(header):
+        return []
+    return [f"parent step differs: strip {_step(header)} s, parent restart {parent_step} s"]
 
 
 def aligned_interval(seconds, step, label, *, whole_seconds=False):
@@ -893,6 +1015,46 @@ def point_boundary_clocks(path, health_seconds, frame_seconds):
         raise OfflineChildContractError(f"invalid parent strip {path}: {error}") from error
 
 
+def strip_differences(header, placement, contract, cfg):
+    """Each way the strip differs from the child asking for it, both values named."""
+    saved, want = header["placement"], asdict(placement)
+    found = []
+
+    def pair(*keys, sep=","):
+        return (sep.join(str(saved.get(k)) for k in keys),
+                sep.join(str(want[k]) for k in keys))
+
+    for keys, label, sep in ((("parent_nx", "parent_ny"), "parent grid differs: strip {}, request {}", "x"),
+                             (("parent_grid_ratio",), "ratio differs: strip {}, request {}", ","),
+                             (("child_nx", "child_ny"), "child size differs: strip {}, request {}", "x"),
+                             (("i_parent_start", "j_parent_start"),
+                              "child placement differs: strip i,j start {}, request {}", ",")):
+        if any(saved.get(k) != want[k] for k in keys):
+            found.append(label.format(*pair(*keys, sep=sep)))
+    extra = sorted(set(saved) ^ set(want))
+    for key in extra:
+        # A placement field one side carries and the other does not (a
+        # strip from another release's placement record): both values.
+        found.append(f"child placement field {key} differs: "
+                     f"strip {saved.get(key, 'absent')}, request {want.get(key, 'absent')}")
+    if saved != want and not found:
+        # A placement field none of the clauses above names: still a mismatch.
+        found.append(f"child placement differs: strip {saved}, request {want}")
+    levels = contract.frames[0].dimensions["bottom_top"]
+    if header["nz"] != levels:
+        found.append(f"vertical levels differ: strip {header['nz']}, parent history {levels}")
+    if header["mp"] != contract.source_mp_physics:
+        found.append(f"microphysics differs: strip mp_physics {header['mp']}, "
+                     f"parent history {contract.source_mp_physics}")
+    if not cfg.spec_bdy_width <= header["width"] <= min(cfg.nx, cfg.ny):
+        found.append(f"width does not fit: strip {header['width']} columns, child needs "
+                     f"{cfg.spec_bdy_width} to {min(cfg.nx, cfg.ny)}")
+    if cfg.use_theta_m and not header["moist"]:
+        found.append("moisture differs: strip carries no moist theta (THM), "
+                     "child runs use_theta_m")
+    return found
+
+
 def select_strip(choice, contract, placement, cfg, *, until_end=False, parent_step=None,
                  child_step=None):
     """Auto falls back only when the requested box has no archive."""
@@ -907,24 +1069,29 @@ def select_strip(choice, contract, placement, cfg, *, until_end=False, parent_st
         return None
     try:
         header = _header(path)
-        if parent_step is not None and parent_step != _step(header):
-            raise ValueError(f"exact parent step {_step(header)} s vs restart {parent_step} s")
-        if (header["placement"] != asdict(placement)
-                or header["nz"] != contract.frames[0].dimensions["bottom_top"]
-                or header["mp"] != contract.source_mp_physics
-                or not cfg.spec_bdy_width <= header["width"] <= min(cfg.nx, cfg.ny)
-                or (cfg.use_theta_m and not header["moist"])):
-            raise ValueError("parent grid, child placement, width or physics mismatch")
+        differences = _step_differences(header, parent_step) + strip_differences(
+            header, placement, contract, cfg)
+        if differences:
+            raise ValueError("; ".join(differences))
         interval = Fraction(header["interval"])
         origin = datetime.fromisoformat(header["origin"])
         elapsed = (contract.start_time - origin).total_seconds() - header["delay"]
         first = _fraction(elapsed) / interval
         count = math.ceil(_fraction(cfg.run_seconds) / interval)
         dt = child_step if child_step is not None else _fraction(cfg.dt)
-        if float(dt) != float(cfg.dt) or interval % dt:
-            raise ValueError(f"strip interval must span whole child steps ({interval} s vs dt {dt} s)")
+        if float(dt) != float(cfg.dt):
+            raise ValueError(f"child step differs: strip child step {dt} s, "
+                             f"child dt {_fraction(cfg.dt)} s")
+        if interval % dt:
+            raise ValueError(f"strip interval does not span whole child steps: strip interval "
+                             f"{interval} s, child dt {dt} s")
         if first < 0 or first % 1:
-            raise ValueError("strip does not cover the child start on a record boundary")
+            records = origin + timedelta(seconds=float(header["delay"]))
+            raise ValueError(
+                ("strip starts after the child: " if first < 0 else
+                 "child start is between two strip records: ")
+                + f"strip records every {interval} s from {records.isoformat()}Z, "
+                f"child start {contract.start_time.isoformat()}Z")
         available = len(header["index"]) - 1 - int(first)
         if available < 1 or (available < count and not until_end):
             requested = contract.start_time + timedelta(seconds=float(cfg.run_seconds))
@@ -1177,7 +1344,7 @@ def use_strip(strip, cfg, *, announce):
                    run_seconds=min(cfg.run_seconds, float(strip.count * strip.interval)))
 
 
-def plan_boundary_source(strip, cfg, frame_seconds, transport, *, announce):
+def plan_boundary_source(strip, cfg, frame_seconds, transport, *, announce, source_mp=None):
     """Resolve the same forcing for plan review and execution.
 
     A strip carries consecutive donor states. Both frame overrides belong
@@ -1190,5 +1357,6 @@ def plan_boundary_source(strip, cfg, frame_seconds, transport, *, announce):
         frame_seconds = float(strip.interval)
         transport = "linear"
     edge, summary = plan_child_edge(
-        cfg, frame_seconds, transport, announce=announce and strip is None)
+        cfg, frame_seconds, transport, source_mp=source_mp if strip is None else None,
+        announce=announce and strip is None)
     return cfg, edge, summary

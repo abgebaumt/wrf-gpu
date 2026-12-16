@@ -189,11 +189,15 @@ FULL_SWEEP_SCHEDULED = (
 
 
 def _run_census(args, *, cwd, timeout):
-    """Run the census tool in its own session; on timeout stop its whole pool.
+    """Run the census tool in its own session; stop its whole pool however the wait ends.
 
     ``subprocess.run`` kills only the tool on timeout and leaves its
     ProcessPoolExecutor workers running as orphans that hold the host's
-    memory, so the process group is killed instead.
+    memory, so the process group is killed instead, on this wait's own timeout
+    and on anything else that ends it.  Breakage it prevents: pytest-timeout
+    raised its own exception inside the wait, only TimeoutExpired was caught,
+    and ten orphaned workers held about 28 GB until a 123 GB host had 5 GB
+    left (15 Dec 2026).
     """
     proc = subprocess.Popen(
         [sys.executable, str(TOOL), *args], cwd=str(cwd),
@@ -202,9 +206,12 @@ def _run_census(args, *, cwd, timeout):
         start_new_session=(os.name == "posix"))
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except BaseException:
         if os.name == "posix":
-            os.killpg(proc.pid, signal.SIGKILL)
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass  # the whole session had already ended
         else:
             proc.kill()
         proc.communicate()
@@ -281,6 +288,58 @@ def neighbourhood_census(tmp_path_factory):
     assert completed.returncode == 0, (
         f"the census failed:\n{completed.stderr[-4000:]}")
     return json.loads(completed.stdout)
+
+
+class _Interrupted(BaseException):
+    """What a test runner raises inside a wait it ends."""
+
+
+@pytest.mark.skipif(os.name != "posix", reason="process groups and SIGALRM are POSIX")
+@pytest.mark.parametrize("ended_by", ["timeout", "interrupt"])
+def test_an_interrupted_census_leaves_no_worker_behind(tmp_path, monkeypatch, ended_by):
+    """The pool is gone whether the wait times out or a test runner ends it."""
+    import time
+
+    pids = tmp_path / "pids"
+    tool = tmp_path / "pool_tool.py"
+    tool.write_text(
+        "import os, subprocess, sys, time\n"
+        "workers = [subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+        "           for _ in range(2)]\n"
+        f"open({str(pids)!r}, 'w').write(' '.join(str(w.pid) for w in workers))\n"
+        "time.sleep(120)\n")
+    monkeypatch.setitem(globals(), "TOOL", tool)
+
+    def interrupt(signum, frame):
+        raise _Interrupted
+
+    previous = signal.signal(signal.SIGALRM, interrupt)
+    try:
+        if ended_by == "interrupt":
+            signal.setitimer(signal.ITIMER_REAL, 5.0)
+        with pytest.raises(_Interrupted if ended_by == "interrupt" else subprocess.TimeoutExpired):
+            _run_census([], cwd=tmp_path, timeout=60 if ended_by == "interrupt" else 5)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0.0)
+        signal.signal(signal.SIGALRM, previous)
+
+    def running(pid):
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        except (FileNotFoundError, ProcessLookupError):
+            # a worker that ends between the open and the read gives ESRCH
+            return False
+        return state != "Z"
+
+    workers = [int(pid) for pid in pids.read_text().split()]
+    assert len(workers) == 2
+    deadline = time.monotonic() + 10.0
+    while any(running(pid) for pid in workers) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    left = [pid for pid in workers if running(pid)]
+    for pid in left:
+        os.kill(pid, signal.SIGKILL)
+    assert not left, f"census workers still running: {left}"
 
 
 def _child_rows(report):

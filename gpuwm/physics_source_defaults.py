@@ -313,8 +313,25 @@ def gsd41_admitted(settings) -> bool:
 #: the per-domain admission question of one shared table, and they already
 #: state the generation where they mean it (the HRRR route's named suite,
 #: the HRRR recipes, the hrrr_wrf.nl namelist row).
+#: RUC's snow scheme (``ruc_snow``) is one too, on trees whose every
+#: domain runs RUC: an HRRR start hands over HRRR's snow depth, snow water
+#: and the soil temperatures under them, which HRRR's own snow scheme made
+#: (conductivity 0.265 W/m/K, depth-based cover), and a hand-written file
+#: that omitted the key ran WRF v4.6.1's density-dependent snow on them.
+#: On the Arctic front of 18 Dec 2025 (2.5 km, 480 x 480, 6 h, about 445
+#: stations) that one key warmed the 2 m air behind the front by about 1 F:
+#: station RMSE 2.85 2.90 2.89 2.82 2.80 2.75 F at +1..+6 h against 2.48
+#: 2.37 2.35 2.20 2.19 2.24 with HRRR's snow and 2.41 2.29 2.31 2.14 2.16
+#: 2.22 in HRRR's own forecast.  Every door that authors an HRRR
+#: configuration already wrote it.
+#: RUC's 2 m diagnostic (``ruc_2m_diagnostic``) is deliberately not one,
+#: though the request table's gsl_wrf39_ruc row names log_profile for the
+#: HRRR sources and HRRR's own T2 is that form (gpuwm.core.ruc_tier): with
+#: the same state, stations scored the flux default as well or better
+#: (3.0.16 contents 13), so a data source alone keeps public WRF's form.
 GENERATION_SELECTORS = ("mynn_sfclay_variant", "thompson_version",
-                        "thompson_fork_snow_fall", "bl_mynn_version")
+                        "thompson_fork_snow_fall", "bl_mynn_version",
+                        "ruc_snow")
 
 
 def _resolved_per_domain(key, shared, domain_tables, chosen) -> set:
@@ -340,8 +357,10 @@ def omitted_generation_selectors(shared: dict, domain_tables, source) -> dict:
     scheme), and ``thompson_fork_snow_fall`` only when, in addition, every
     domain resolves ``thompson_version = "wrf_39_noaa"`` (written, or
     filled here; gpuwm.config refuses the fork snow fall under
-    ``wrf_461``).  Unknown or absent sources, and sources with no table
-    row, give an empty dict; the caller writes nothing then.
+    ``wrf_461``).  ``ruc_snow`` is returned only when every domain resolves
+    ``sf_surface_physics = 3``, the one land surface that reads it.  Unknown
+    or absent sources, and sources with no table row, give an empty dict;
+    the caller writes nothing then.
     """
     if not isinstance(shared, dict) or not isinstance(source, str) or not source:
         return {}
@@ -360,6 +379,9 @@ def omitted_generation_selectors(shared: dict, domain_tables, source) -> dict:
         if _resolved_per_domain("thompson_version", shared, domain_tables,
                                 chosen) != {"wrf_39_noaa"}:
             chosen.pop("thompson_fork_snow_fall")
+    if "ruc_snow" in chosen and _resolved_per_domain(
+            "sf_surface_physics", shared, domain_tables, {}) != {3}:
+        chosen.pop("ruc_snow")
     if "bl_mynn_version" in chosen:
         tables = [table for table in (domain_tables or ())
                   if isinstance(table, dict)] or [{}]

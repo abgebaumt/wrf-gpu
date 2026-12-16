@@ -878,9 +878,8 @@ def test_tree_runner_reads_the_split_beside_the_bound_config():
     assert args.devices == 2
 
 
-def test_ranked_time_spawn_requires_explicit_grid_and_resident_parent(monkeypatch):
-    from gpuwm.core.devices import SPLIT_BIRTH_ENV, validate_tree_devices
-    monkeypatch.setenv(SPLIT_BIRTH_ENV, "1")
+def test_ranked_time_spawn_requires_explicit_grid_and_resident_parent():
+    from gpuwm.core.devices import validate_tree_devices
     from gpuwm.core.nest_spawn import SpawnConfig
     from gpuwm.experiment import active_experiment
 

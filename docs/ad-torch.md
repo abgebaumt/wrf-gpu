@@ -86,7 +86,14 @@ python -m gpuwm.ad.torch.check --steps 1,6 --json r.json --reference-python PY
 
 `PY` is the interpreter of an environment holding the released gpuwm wheel with the same NVRTC as this one
 (the reference for the forward and for finite differences); without it this installation run in a separate process, with nothing of the
-adjoint or of PyTorch imported, is the reference.
+adjoint or of PyTorch imported, is the reference. Use a wheel of the same version: one before 3.0.16 runs WRF's Thompson
+limiter, so its forward differs on every Thompson case.
+
+**Which forecast the front runs.** On `arwen-regional`, the physics a plain `gpuwm run` runs in fast numerics, its
+defect fixes included (Thompson's closed limiter among them); no variable has to be set. The five fast parts of
+docs/regional-fast.md run their ordinary kernels, the ones the adjoint has derivatives for, so the forward is byte for
+byte the forecast of `GPUWM_FAST_DEFAULTS=0 gpuwm run` and differs from the default one by those parts' rounding. The
+check's reference process runs with that setting. `GPUWM_THOMPSON_CLOSED=0` gives WRF's limiter in both.
 
 In Python:
 

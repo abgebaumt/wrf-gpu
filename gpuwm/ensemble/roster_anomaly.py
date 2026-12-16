@@ -22,7 +22,9 @@ points at the start or :data:`~gpuwm.ensemble.roster.BOUNDARY_REFUSE_SHARE`
 at an edge time, or humidity clipped on more than
 :data:`~gpuwm.ensemble.roster.MOISTURE_REFUSE_SHARE` of the points of the
 median level, refuses the member (a donor, unit or alignment fault, not a
-perturbation).  A scale of 0 returns the mapped fields untouched.
+perturbation).  A scale of 0 returns the mapped fields untouched.  Forcing
+times may be built on several threads: each time judges its own levels, and
+the shared receipt is written under a lock.
 
 Humidity: with ``moisture_bound = "pair"`` (every declaration the roster door
 writes) the specific-humidity increment is bounded at each point by the room
@@ -40,6 +42,7 @@ from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
+import threading
 
 import numpy as np
 
@@ -57,6 +60,19 @@ def _module(array):
         return cupy.get_array_module(array)
     except ImportError:
         return np
+
+
+def _isobaric(pressure):
+    """Every level of ``pressure`` flat over the domain, by the initializer's own rule.
+
+    The initializer reads a source's levels off ``PRES``
+    (:func:`gpuwm.ingest.real.source_column_assembly`); once the anomaly has
+    scaled an isobaric ``PRES`` with its surface the field no longer says, so
+    this reads it first.
+    """
+    from gpuwm.ingest.real import COLUMN_ASSEMBLY_ISOBARIC_TOLERANCE_PA
+    return all(float(plane.max()) - float(plane.min()) <= COLUMN_ASSEMBLY_ISOBARIC_TOLERANCE_PA
+               for plane in pressure)
 
 
 def _utc(value):
@@ -93,6 +109,17 @@ class MemberAnomaly:
         self.receipt = {"schema": RECEIPT_SCHEMA, "declaration": str(self.path),
                         "identity": self.identity, "times": []}
         self._weights = None
+        # Forcing times are built on several threads (gpuwm.mapped_direct, forcing_time_workers): the receipt is
+        # shared, so it is appended and written under one lock.  THE BREAKAGE THIS PREVENTS: the per-time moisture
+        # detail lived on the instance, so a time judged its moisture refusal on another time's levels (a card run
+        # of 2026-12-10 with 3 workers: one receipt time held 3 details, the next 1).
+        self._lock = threading.Lock()
+
+    def _record(self, row, *, write=False):
+        with self._lock:
+            self.receipt["times"].append(row)
+            if write:
+                self._write_locked()
 
     # -- the increment on the donor grid ------------------------------------
     def donor_increment(self, valid_time):
@@ -155,7 +182,7 @@ class MemberAnomaly:
         valid_time = _utc(met.valid_time)
         row = {"valid_time": valid_time.isoformat(), "applied": False}
         if not self.applies(valid_time, start_time) or self.scale == 0.0:
-            self.receipt["times"].append(row)
+            self._record(row)
             return met
         fields = dict(met.fields)
         reference = fields["TT"]
@@ -164,8 +191,16 @@ class MemberAnomaly:
         planes = {key: increment[value] for key, value in self.store.planes.items()}
         levels_pa = self.store.levels_pa
         psfc = xp.asarray(fields["PSFC"], dtype=xp.float64)
+        source_levels = getattr(met, "source_levels", None)
         if "PRES" in fields:
             pressure = xp.asarray(fields["PRES"], dtype=xp.float64)
+            if source_levels is None and _isobaric(pressure):
+                # A pressure-level source (RRFS, HRRR pressure levels): its
+                # PRES is scaled with the surface below like every other, and
+                # the snapshot keeps saying it is isobaric, so the initializer
+                # still assembles its columns as real.exe does
+                # (gpuwm.ingest.real.source_column_assembly).
+                source_levels = "isobaric"
         else:
             levels = np.asarray(met.levels_hpa, dtype=np.float64)
             pressure = xp.asarray(levels[:, None, None] * 100.0, dtype=xp.float64) * xp.ones_like(psfc)[None]
@@ -174,6 +209,7 @@ class MemberAnomaly:
                 pressure[xp.asarray(np.flatnonzero(surface))] = psfc[None]
         vertical = _VerticalPlan(xp, levels_pa, pressure)
         stats = {}
+        detail = []
         limit = self.refuse_share if valid_time == _utc(start_time) else self.boundary_refuse_share
 
         def capped(name, values):
@@ -185,8 +221,7 @@ class MemberAnomaly:
                            "increment_sum": float(xp.sum(raw)), "increment_l1": float(xp.sum(xp.abs(raw))),
                            "increment_max_abs": float(xp.max(xp.abs(raw))) if raw.size else 0.0}
             if share > limit:
-                self.receipt["times"].append(dict(row, refused=True, fields=dict(stats)))
-                self.write_receipt()
+                self._record(dict(row, refused=True, fields=dict(stats)), write=True)
                 raise ValueError(f"member anomaly refused: {name} is capped at {share:.2%} of its points "
                                  f"at {valid_time:%Y-%m-%dT%H}Z (above {limit:.1%}): a donor or "
                                  "alignment fault, not a perturbation")
@@ -220,14 +255,14 @@ class MemberAnomaly:
             new_pressure = mirror_pressure = pressure
         dq = capped("SPFH", vertical.apply(mass("SPFH")))
         clipped = self._humidity(xp, fields, "SPFH", "RH", old_t, new_t, pressure, new_pressure, dq,
-                                 mirror=(mirror_t, mirror_pressure))
+                                 detail=detail, mirror=(mirror_t, mirror_pressure))
         old_t2 = xp.asarray(fields["T2"], dtype=xp.float64) if "T2" in fields else None
         if old_t2 is not None:
             new_t2 = old_t2 + capped("T2", xp.asarray(planes["T2"][0], dtype=xp.float64))
             fields["T2"] = new_t2.astype(xp.float32)
             dq2 = capped("Q2", xp.asarray(planes["Q2"][0], dtype=xp.float64))
             clipped2 = self._humidity(xp, fields, "Q2", "RH2", old_t2[None], new_t2[None], psfc[None],
-                                      new_psfc[None], dq2[None], surface=True,
+                                      new_psfc[None], dq2[None], surface=True, detail=detail,
                                       mirror=((2.0 * old_t2 - new_t2)[None], mirror_psfc[None]))
         else:
             clipped2 = []
@@ -235,8 +270,6 @@ class MemberAnomaly:
             if key in fields:
                 inc = _stagger(xp, xp.asarray(planes[key], dtype=xp.float64), key)
                 fields[key] = (xp.asarray(fields[key], dtype=xp.float64) + capped(key, inc[0])).astype(xp.float32)
-        detail = getattr(self, "_humidity_detail", [])
-        self._humidity_detail = []
         # Levels below 100 hPa only: above it the increment tapers to nothing.
         judged = [level["clipped_at_zero"] + level["clipped_at_saturation"] for row_detail in detail
                   for level in row_detail["levels"] if level["pressure_hpa_median"] >= 100.0]
@@ -256,20 +289,22 @@ class MemberAnomaly:
                                   "clip: each member is clipped to its own [0, saturation]; at clipped points the "
                                   "pair's mean departs from the centre (the clipped shares above)"))
         if typical > self.moisture_refuse_share:
-            self.receipt["times"].append(dict(row, refused=True))
-            self.write_receipt()
+            self._record(dict(row, refused=True), write=True)
             raise ValueError(f"member anomaly refused: humidity clipped at {typical:.2%} of the points of the "
                              f"median level at {valid_time:%Y-%m-%dT%H}Z (above {self.moisture_refuse_share:.0%}; "
                              f"the worst level {worst:.2%}): a unit or donor fault, not a perturbation")
-        self.receipt["times"].append(row)
+        self._record(row)
+        if source_levels != getattr(met, "source_levels", None):
+            return replace(met, fields=fields, source_levels=source_levels)
         return replace(met, fields=fields)
 
-    def _humidity(self, xp, fields, specific, relative, old_t, new_t, old_p, new_p, dq, *, surface=False,
+    def _humidity(self, xp, fields, specific, relative, old_t, new_t, old_p, new_p, dq, *, detail, surface=False,
                   mirror=None):
         """Add the specific-humidity increment, kept within [0, saturation]; returns clipped shares per level.
 
         ``mirror`` is the other sign's ``(temperature, pressure)``: with ``moisture_bound = "pair"`` the
         increment is bounded by the room both members have, so the pair's mean is the centre's.
+        Each level's clipped shares are appended to ``detail``, the calling time's own list.
         """
         if specific in fields:
             base = xp.asarray(fields[specific], dtype=xp.float64)
@@ -303,8 +338,7 @@ class MemberAnomaly:
         changed = (q_new != raw) & ~outside
         shares = [float(xp.count_nonzero(changed[k])) / max(1, int(changed[k].size)) for k in range(changed.shape[0])]
         size = max(1, int(changed[0].size))
-        self._humidity_detail = getattr(self, "_humidity_detail", [])
-        self._humidity_detail.append({"field": specific if specific in fields else relative, "levels": [
+        detail.append({"field": specific if specific in fields else relative, "levels": [
             {"level": k, "pressure_hpa_median": round(float(xp.median(new_p[k])) / 100.0, 1),
              "clipped_at_zero": round(float(xp.count_nonzero((raw[k] < 0.0) & ~outside[k])) / size, 6),
              "clipped_at_saturation": round(float(xp.count_nonzero((raw[k] > q_sat[k]) & ~outside[k])) / size, 6),
@@ -327,9 +361,17 @@ class MemberAnomaly:
         return self.path.with_name(self.path.stem + "-receipt.json")
 
     def write_receipt(self, path=None):
+        with self._lock:
+            return self._write_locked(path)
+
+    def _write_locked(self, path=None):
         path = Path(path or self.receipt_path())
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        Path(path).write_text(json.dumps(self.receipt, indent=1) + "\n", encoding="utf-8")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Times in time order, whichever thread built each first.
+        document = dict(self.receipt, times=sorted(self.receipt["times"], key=lambda row: row["valid_time"]))
+        staging = path.with_name(path.name + ".tmp")
+        staging.write_text(json.dumps(document, indent=1) + "\n", encoding="utf-8")
+        staging.replace(path)
         return path
 
 

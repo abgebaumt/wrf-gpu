@@ -806,6 +806,49 @@ def boundary_interval_seconds(*, interval_seconds=None, boundary=None) -> int:
     return int(interval_seconds)
 
 
+def _dfi_rows(exp, runs):
+    """WRF's digital-filter controls for a config that turns the filter on.
+
+    Breakage this closes: the HRRR route prepares from namelists written
+    from the TOML and refused every ``dfi_opt`` start (``d01 dfi_opt:
+    config 1 vs namelist 0``), because no ``&dfi_control`` was written.
+    The rows are what :func:`gpuwm.dfi_control.import_dfi` reads back:
+    the stop offsets as stop dates from the start, ``time_step_dfi`` in
+    ``&domains``, ``moist_adv_dfi_opt`` in ``&dynamics`` and
+    ``constant_bc`` in ``&bdy_control``.  Returns four row lists (domains,
+    dynamics, bdy_control, the section); all empty with the filter off, so
+    every other emission keeps its bytes.
+    """
+
+    run = exp.root.run
+    if not int(run.dfi_opt):
+        return [], [], [], []
+    domains = ([f" time_step_dfi                       = {int(run.time_step_dfi)},"]
+               if int(run.time_step_dfi) != -1 else [])
+    dynamics = ([f" moist_adv_dfi_opt                   = "
+                 f"{_column(int(r.moist_adv_dfi_opt) for r in runs)}"]
+                if any(int(r.moist_adv_dfi_opt) for r in runs) else [])
+    bdy = ([" constant_bc                         = .true.,"]
+           if run.dfi_constant_bc else [])
+    section = [
+        "&dfi_control",
+        f" dfi_opt                             = {int(run.dfi_opt)},",
+        f" dfi_savehydmeteors                  = {int(run.dfi_savehydmeteors)},",
+        f" dfi_nfilter                         = {int(run.dfi_nfilter)},",
+        f" dfi_cutoff_seconds                  = {int(run.dfi_cutoff_seconds)},",
+        f" dfi_write_filtered_input            = {_logical(run.dfi_write_filtered_input)},",
+        f" dfi_write_dfi_history               = {_logical(run.dfi_write_dfi_history)},",
+        f" dfi_time_dim                        = {int(run.dfi_time_dim)},",
+    ]
+    for prefix, offset in (("dfi_bckstop", run.dfi_bckstop_seconds),
+                           ("dfi_fwdstop", run.dfi_fwdstop_seconds)):
+        moment = exp.start_time + timedelta(seconds=int(offset))
+        for unit in ("year", "month", "day", "hour", "minute", "second"):
+            section.append(f" {prefix + '_' + unit:<35} = {getattr(moment, unit)},")
+    section += ["/", ""]
+    return domains, dynamics, bdy, section
+
+
 def render_namelist_input(exp, *, stock: bool = False,
                           num_land_cat: int = 21,
                           interval_seconds=None, boundary=None) -> str:
@@ -1037,6 +1080,8 @@ def render_namelist_input(exp, *, stock: bool = False,
     ])
     for key, value in clock.items():
         lines.append(f" {key:<35} = {value},")
+    dfi_domains, dfi_dynamics, dfi_bdy, dfi_section = _dfi_rows(exp, runs)
+    lines.extend(dfi_domains)
     lines.extend([
         f" max_dom                             = {count},",
         f" e_we                                = "
@@ -1368,6 +1413,7 @@ def render_namelist_input(exp, *, stock: bool = False,
         *([f" w_crit_cfl                          = "
            f"{_f(float(root.run.w_crit_cfl))},"]
           if float(root.run.w_crit_cfl) != 1.0 else []),
+        *dfi_dynamics,
         *_chem_namelist_rows(runs, stock=stock)[0],
         "/",
         "",
@@ -1382,8 +1428,10 @@ def render_namelist_input(exp, *, stock: bool = False,
         f"{_column(_logical(r.specified) for r in runs)}",
         f" nested                              = "
         f"{_column(_logical(r.nested) for r in runs)}",
+        *dfi_bdy,
         "/",
         "",
+        *dfi_section,
         *_chem_namelist_rows(runs, stock=stock)[1],
         "&grib2",
         "/",
@@ -1649,11 +1697,18 @@ ROUTE_FORECAST_TOML_FIELDS: Mapping[str, str] = MappingProxyType({
     "cellcount_method": "gpuwm/core/lightning.py, the lightning driver",
     "cldtop_adjustment": "gpuwm/core/lightning.py, the lightning driver",
     "do_radar_ref": "gpuwm/core/refl.py, the reflectivity diagnostic",
+    "rain_mix6_off": "gpuwm/core/dycore.py diff6_exempt_slots, experimental rain filter bypass",
     # The boundary hydrometeor envelope (ARWEN item 10): read when the
     # forecast serves the root's ring, from the bound TOML; WRF has no key
     # for it, so the pair cannot spell it.
     "lbc_hydrometeor_envelope_km": (
         "gpuwm/ingest/lateral_bc.py ring_cell_radius, the ring hold"),
+    # The RUC snow energy closure (experimental): read by the forecast's land
+    # step and its cold start, from the bound TOML; WRF has no key for it.
+    "ruc_snow_closure": (
+        "gpuwm/core/ruc_tier.py, the RUC snow energy closure"),
+    "qv_relaxation_mass": (
+        "gpuwm/ingest/lateral_bc.py, the mass at specified vapor capture"),
     # The wind-farm turbine table and its resolution limit: loaded with the
     # forecast's wind-farm scheme from the bound TOML; the pair spells no
     # turbine table.
@@ -1679,6 +1734,10 @@ ROUTE_FORECAST_TOML_FIELDS: Mapping[str, str] = MappingProxyType({
     "sase_stable_dissipation": "gpuwm/core/sase.py, the SASE closure",
     "sase_additive_dissipation": "gpuwm/core/sase.py, the SASE closure",
     "bl_mynn_gsd41_unsquared_qtke": (
+        "gpuwm/core/mynn_pbl_gpu.py, the gsd_41 MYNN column solver"),
+    # Correct-mode MY2: WRF has no key for it, so without this entry the
+    # HRRR recipes' own MYNN could not be run as the fork wrote it.
+    "mynn_column_mass": (
         "gpuwm/core/mynn_pbl_gpu.py, the gsd_41 MYNN column solver"),
     "zadvect_implicit_variant": (
         "gpuwm/core/ieva.py, the final RK stage's implicit vertical "
@@ -1831,6 +1890,10 @@ ROUTE_FORECAST_TOML_FIELDS: Mapping[str, str] = MappingProxyType({
     "tc_spray_partition": "gpuwm/tc/surface.py, the sea-spray partition",
     "tc_wave_roughness": "gpuwm/tc/surface.py, the wave roughness",
     "tc_horizontal_length_m": "gpuwm/core/dycore.py, the TC horizontal mixing length",
+    # The experimental physics options (no WRF key; docs/physics-options.md):
+    "pbl3d_opt": "gpuwm/core/pbl3d.py, the 3-D turbulence terms before each MYNN call",
+    "cloud_shadow_3d": "gpuwm/core/cloud_shadow3d.py, the shadow stage after each radiation call",
+    "p3_wet_ice_refl": "gpuwm/core/p3_wet_ice.py, P3's reflectivity output",
 })
 
 

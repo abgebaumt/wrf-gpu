@@ -40,7 +40,7 @@ def validate_controls(args, *, metem=False):
     if not flag_inputs:
         consumed.add("config")
     if not metem:
-        consumed.add("edge_hold")
+        consumed.update(("edge_hold", "edge_advect_minutes"))
     if metem:
         consumed.difference_update({"benchmark", "dry_run", "run_stamp", "soil_source",
                                     "rrtmg_variant", "thompson_version", "restart_from",
@@ -70,6 +70,8 @@ def _dry_run(run, directory, outdir, *, run_seconds=None, restart=None, lake_sta
                       **({} if getattr(run, "lake_state_note", None) is None
                          else {"lake_state": run.lake_state_note}),
                       **({"lake_state_plan": lake_plan} if lake_plan else {}),
+                      **({"edge_advect_minutes": run.edge_advect_minutes}
+                         if getattr(run, "edge_advect_minutes", None) is not None else {}),
                       **({"edge_hold_km": run.edge_hold}
                          if getattr(run, "edge_hold", None) is not None else {}),
                       "namelist_input": str(run.namelist_input)}, indent=2))
@@ -81,7 +83,7 @@ def _resolve_inputs(directory, args):
     return resolve_wrfinput_run(directory, **{
         name: getattr(args, name) for name in (
             "rrtmg_variant", "thompson_version", "restart_from",
-            "lake_state", "lake_state_path", "edge_hold")
+            "lake_state", "lake_state_path", "edge_hold", "edge_advect_minutes")
         if getattr(args, name, None) is not None})
 
 
@@ -189,15 +191,16 @@ def add_go_input_arguments(parser):
     add('--health-debug', action='store_true',
                         help='WRF inputs: write detailed health diagnostics')
     from gpuwm.ingest.lake_state import add_lake_state_arguments
-    from gpuwm.wrfinput_door import add_edge_hold_argument
+    from gpuwm.wrfinput_door import add_edge_advection_argument, add_edge_hold_argument
     add_edge_hold_argument(parser)
+    add_edge_advection_argument(parser)
     add_lake_state_arguments(parser, prefix='WRF and met_em inputs: ')
 
 
 _GO_INPUT_CONTROLS = (
     'run_seconds', 'soil_source', 'rrtmg_variant', 'thompson_version',
     'restart_from', 'checkpoint_at', 'benchmark', 'gpu_uuid',
-    'allow_shared_gpu', 'health_debug', 'lake_state', 'lake_state_path', 'edge_hold',
+    'allow_shared_gpu', 'health_debug', 'lake_state', 'lake_state_path', 'edge_hold', 'edge_advect_minutes',
 )
 
 

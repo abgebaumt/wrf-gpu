@@ -31,7 +31,8 @@ tiles (CC BY 4.0) in the ``soilgrids`` archive, and deep-soil temperature
 from ``soiltemp_era5_1deg``, which is not downloaded at all: it is BUILT
 into the root from ERA5 by ``rw_zarr soiltemp-climatology``
 (:data:`GEOG_PRODUCERS`).  WPS's own defaults for those two fields, the
-FAO-UNESCO soil tiles and ISLSCP-I's ``soiltemp_1deg``, are pins with a
+FAO-UNESCO soil tiles and ISLSCP-I's ``soiltemp_1deg``, and the BNU soil
+pair WPS offers beside them are pins with a
 ``licence_hold``: fetched and selected by name only, with their terms
 printed whenever they are.
 
@@ -141,8 +142,8 @@ def default_geog_consumers() -> tuple[str, ...]:
                  if any(a.fetch_by_default and c in a.required_by for a in GEOG_ARCHIVES))
 
 #: The line that sets up the geography a WRF-grid forecast needs: the
-#: datasets the WRF static builder opens, and not the land-use pins only
-#: ``gpuwm mesh`` reads.  Every place that tells a person to set the
+#: datasets the WRF static builder opens and HRRR's own soil texture, and
+#: not the land-use pins only ``gpuwm mesh`` reads.  Every place that tells a person to set the
 #: tree up quotes this one line (the run door's missing-input refusal, the
 #: web page's start buttons).
 WRF_FETCH_COMMAND = f"gpuwm fetch-geog --datasets {GEOG_CONSUMER_WRF}"
@@ -197,7 +198,13 @@ class GeogArchive:
     ``gpuwm mesh`` refuses.  Scoped by consumer, each verdict reads its
     own column and both are right. ``optional_for`` names consumers that
     read a dataset only when a selected model option needs it. It does not
-    change the consumer's mandatory geography set.
+    change the consumer's mandatory geography set. ``staged_for`` names
+    consumers whose ``--datasets`` selection brings the pin along although
+    their builder opens without it, because a start that names no dataset
+    reads it. Defect: an HRRR start on a projection of its own (every
+    ``gpuwm domain --source hrrr --point``) builds on HRRR's BNU soil
+    texture, and the tree ``--datasets wrf`` staged -- the one command the
+    web page names -- was refused by ``gpuwm go`` for that pair.
 
     ``available_sources`` lists the hosts that carry these exact bytes.
     The first serves requests whose preferred host does not carry the file.
@@ -224,6 +231,7 @@ class GeogArchive:
     in_mandatory_bundle: bool = True
     required_by: tuple[str, ...] = (GEOG_CONSUMER_WRF,)
     optional_for: tuple[str, ...] = ()
+    staged_for: tuple[str, ...] = ()
     available_sources: tuple[str, ...] = GEOG_SOURCES
     # Optional consumers must opt in without changing the default fetch bill.
     fetch_by_default: bool = True
@@ -257,6 +265,15 @@ ISLSCP_SOILTEMP_HOLD = (
     "UNCLEAR, so not cleared and held out of the default geography; the "
     "default deep-soil temperature is soiltemp_era5_1deg (ERA5, Licence "
     "to Use Copernicus Products)")
+BNU_SOIL_HOLD = (
+    "16-category soil texture listed by NCAR with no source, citation or "
+    "terms; its likely origin, Beijing Normal University's Global Soil "
+    "Dataset for Earth System Modeling "
+    "(http://globalchange.bnu.edu.cn/research/soilw, Shangguan et al. 2014), "
+    "states no licence and is built partly on the FAO-UNESCO Soil Map of the "
+    "World: licence UNCLEAR, so not cleared and held out of the default "
+    "geography; the default soil categories are SoilGrids250m "
+    "(soilgrids/texture_top, texture_bot, CC BY 4.0)")
 
 
 @dataclass(frozen=True)
@@ -504,17 +521,23 @@ GEOG_ARCHIVES: tuple[GeogArchive, ...] = (
         available_sources=("ncar",), fetch_by_default=False,
         download_source="ncar", licence_hold=ISLSCP_SOILTEMP_HOLD),
     # Alternative 30 arc-second, 16-category soil textures selected by
-    # geog_data_res=bnu_soil_30s. Pinned from official TLS downloads.
+    # geog_data_res=bnu_soil_30s. No one states their licence, so they are
+    # fetched by name only. An HRRR start off HRRR's own grid reads them where
+    # a tree holds them and builds on the default texture where it does not
+    # (gpuwm.static.build.without_held_datasets). Pinned from official TLS
+    # downloads.
     GeogArchive(
         "bnu_soiltype_top", "bnu_soiltype_top.tar.bz2", 8198836,
         "7a7eb86d585c3dc6b32297f1ea4622d929aacadc70f16e14e0193a06f233038a",
-        933120270, in_mandatory_bundle=False,
-        required_by=(), optional_for=_WRF_ONLY, available_sources=("ncar",)),
+        933120270, in_mandatory_bundle=False, required_by=(),
+        optional_for=_WRF_ONLY, available_sources=("ncar",), fetch_by_default=False,
+        download_source="ncar", licence_hold=BNU_SOIL_HOLD),
     GeogArchive(
         "bnu_soiltype_bot", "bnu_soiltype_bot.tar.bz2", 8078617,
         "49306298749e3ed2a6172dfe7af0023a5be0e9f5f5230a2cfd6421ebce3e81b1",
-        933120273, in_mandatory_bundle=False,
-        required_by=(), optional_for=_WRF_ONLY, available_sources=("ncar",)),
+        933120273, in_mandatory_bundle=False, required_by=(),
+        optional_for=_WRF_ONLY, available_sources=("ncar",), fetch_by_default=False,
+        download_source="ncar", licence_hold=BNU_SOIL_HOLD),
     # 30 arc-second MODIS LAI selected by geog_data_res = 'modis_lai' (WPS
     # GEOGRID.TBL.ARW's rel_path for that token; the operational HRRR
     # namelist names it).  The token was admitted with no pin, so a namelist
@@ -649,6 +672,16 @@ def datasets_required_by(consumer: str) -> tuple[str, ...]:
                  if consumer in archive.required_by)
 
 
+def datasets_staged_for(consumer: str) -> tuple[str, ...]:
+    """What ``--datasets CONSUMER`` stages: the door's own set and the pins
+    its default starts read besides (``staged_for``), in table order."""
+
+    required = datasets_required_by(consumer)
+    return tuple(archive.dataset for archive in GEOG_ARCHIVES
+                 if archive.dataset in required
+                 or consumer in archive.staged_for)
+
+
 def packaged_recipe_datasets() -> tuple[str, ...]:
     """Pins the packaged recipes' terrain-drag options read, in table order.
 
@@ -743,7 +776,7 @@ def parse_datasets(raw: str) -> tuple[str, ...]:
     unknown: list[str] = []
     for name in requested:
         if name in GEOG_CONSUMERS:
-            picked.update(datasets_required_by(name))
+            picked.update(datasets_staged_for(name))
         elif name in known:
             picked.add(name)
         else:
@@ -2149,17 +2182,25 @@ def archive_names_for_paths(required) -> set[str]:
     return {owners[name] for name in required}
 
 
-def geography_for_run(config_path: Path) -> dict:
+def geography_for_run(config_path: Path, *, geog_root: Path | None = None) -> dict:
     """Read the same selectors and grid applicability as the static builder.
+
+    Without ``geog_root`` this is what ``fetch-geog --config`` stages.  With
+    it, what a run builds from that tree: datasets a static source's table
+    chose and the tree lacks give way to the default ones, as they do in the
+    build (gpuwm.static.build.unstaged_recipe), and ``unstaged_recipe`` maps
+    the source to them.  A table's choice of a dataset whose licence is held
+    out is never staged: only its name on ``--datasets`` fetches one.
 
     A complete published source supplies the unchanged default legend metadata.
     Partial sources retain the entire baseline because the builder builds it all.
     """
     from gpuwm.case_data import optional_case_data_from_tables
     from gpuwm.experiment import load_experiment
-    from gpuwm.static.build import GeogSelection, _DEFAULT_GEOG_DIRS, _BASE_STATIC_FIELDS
-    from gpuwm.static.external_source import (off_grid_tokens, sampling_window,
-                                             served_names)
+    from gpuwm.static.build import (GeogSelection, _DEFAULT_GEOG_DIRS, _BASE_STATIC_FIELDS,
+                                    unstaged_recipe, without_held_datasets)
+    from gpuwm.static.external_source import (off_grid_tokens, served_names,
+                                             source_window)
     from gpuwm.static.projection import grids_from_wps_namelist, grids_from_projection_config
     from gpuwm.static.highres_production import resolve_static_highres
     from gpuwm.wps_domain_ids import domain_ids_from_wps_text
@@ -2193,10 +2234,10 @@ def geography_for_run(config_path: Path) -> dict:
         grids = grids_from_projection_config(experiment)
         ids = [domain.grid_id for domain in experiment.domains]
     domains = {domain.grid_id: domain for domain in experiment.domains}
-    required, statics = set(), set()
+    required, statics, unstaged = set(), set(), {}
     for domain_id, grid in zip(ids, grids):
         if data is not None:
-            selection = GeogSelection.from_case_data(data, domain_id=domain_id)
+            selection = GeogSelection.from_case_data(data, domain_id=domain_id, own_recipe=False)
         else:
             from dataclasses import replace
             from gpuwm.static.external_source import static_source_for
@@ -2204,15 +2245,27 @@ def geography_for_run(config_path: Path) -> dict:
         source = selection.static_source
         served = frozenset()
         if source is not None:
-            if sampling_window(source.row, grid) is not None:
+            if source_window(source, grid) is not None:
                 served = served_names(source)
                 statics.add(source.row.id)
             else:
                 # A native source's child can rebuild from different WPS
                 # datasets. Resolve its row's recipe exactly as build_static
                 # does, before fetch-geog stages or go checks those datasets.
-                selection = selection.with_off_grid_tokens(
-                    off_grid_tokens(source, grid))
+                #
+                # Defect (2026-10-24, WOOF HRRR 3 km/1 km runs): this plan
+                # named the default inventory, go's preflight passed, and
+                # preparation then refused at the 1 km nest for the recipe's
+                # datasets, which `fetch-geog --config` never staged.
+                tokens = (off_grid_tokens(source, grid)
+                          if selection.resolution_tokens == ("default",) else None)
+                tokens, held = without_held_datasets(source, tokens, geog_root)
+                lacking = (unstaged_recipe(selection, tokens, geog_root)
+                           if geog_root is not None and source.recipe_yields else ())
+                if geog_root is not None and (held or lacking):
+                    unstaged[source.id] = tuple(sorted({*held, *lacking}))
+                if not lacking:
+                    selection = selection.with_off_grid_tokens(tokens)
         if _BASE_STATIC_FIELDS <= served:
             from gpuwm.static.geog import DEFAULT_LANDUSE_ATTRS as _DEFAULT_LANDUSE_ATTRS
             attrs = source.row.attrs_map
@@ -2221,20 +2274,7 @@ def geography_for_run(config_path: Path) -> dict:
                     or any(attrs.get(key) != _DEFAULT_LANDUSE_ATTRS[key] for key in keys)):
                 required.add(selection.landuse)
         else:
-            # A grid the static source does not describe rebuilds its statics
-            # from the source's own off-grid datasets (gpuwm.static.build.
-            # _with_off_grid_recipe), so the plan names those.  Defect
-            # (2026-10-24, WOOF HRRR 3 km/1 km runs): this plan named the
-            # default inventory, go's preflight passed, and preparation then
-            # refused at the 1 km nest for bnu_soiltype_top, bnu_soiltype_bot
-            # and lai_modis_30s, which `fetch-geog --config` never staged.
-            rebuilt = selection
-            if source is not None and selection.resolution_tokens == ("default",):
-                from gpuwm.static.external_source import off_grid_tokens
-                tokens = off_grid_tokens(source, grid)
-                if tokens:
-                    rebuilt = GeogSelection.from_tokens(selection.root, tokens)
-            required.update(getattr(rebuilt, role) for role in _DEFAULT_GEOG_DIRS)
+            required.update(getattr(selection, role) for role in _DEFAULT_GEOG_DIRS)
         cfg = domains[domain_id].run
         if getattr(cfg, "sf_lake_physics", 0) and "LAKE_DEPTH" not in served:
             required.add("lake_depth")
@@ -2248,6 +2288,7 @@ def geography_for_run(config_path: Path) -> dict:
     datasets = [a.dataset for a in GEOG_ARCHIVES if a.dataset in required]
     from gpuwm.static.external_source import static_source_row
     return {"datasets": datasets, "static_sources": sorted(statics),
+            **({} if geog_root is None else {"unstaged_recipe": unstaged}),
             "archive_bytes": sum(archive_for(name).archive_bytes for name in datasets),
             "static_bytes": sum(static_source_row(name).bytes for name in statics)}
 
@@ -2479,7 +2520,7 @@ def register_cli(subparsers) -> None:
         help="which datasets to stage (default keeps the WRF and mesh set; "
              "chem-dust opts into the three upstream dust datasets; all selects every pin). A consumer name stands for one "
              f"door's whole set: '{GEOG_CONSUMER_WRF}' is the {wrf_count} "
-             f"the WRF static builder opens, '{GEOG_CONSUMER_MESH}' is what "
+             f"a regional forecast reads, HRRR's own soil texture included, '{GEOG_CONSUMER_MESH}' is what "
              "gpuwm mesh needs for the static half of its pair.  Use "
              f"'--datasets {GEOG_CONSUMER_WRF}' to stage only those "
              f"{wrf_count} ({size_phrase(wrf_set)}) and leave out the "
@@ -2535,7 +2576,7 @@ __all__ = [
     "HF_MIRROR_BASE_URL", "HF_MIRROR_REPO", "MANDATORY_BUNDLE_BYTES",
     "MANDATORY_BUNDLE_DATASETS", "MANDATORY_BUNDLE_FILENAME",
     "MANDATORY_BUNDLE_SHA256", "NCAR_BASE_URL", "archive_for",
-    "archive_url", "datasets_required_by", "default_geog_root", "default_geog_consumers",
+    "archive_url", "datasets_required_by", "datasets_staged_for", "default_geog_root", "default_geog_consumers",
     "download_archive", "extract_datasets", "fetch_geog", "fetch_geog_main",
     "geog_datasets", "packaged_recipe_datasets", "parse_datasets",
     "register_cli", "resolve_source",

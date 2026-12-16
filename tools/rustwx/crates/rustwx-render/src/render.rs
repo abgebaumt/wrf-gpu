@@ -1,7 +1,7 @@
 use crate::color::Rgba;
 use crate::chrome_plan::{PlanHeaderText, draw_plan_colorbar, draw_plan_header};
 use crate::colorbar;
-use crate::layout_plan::{CanvasPlan, canvas_plan_for};
+use crate::layout_plan::{BarSide, CanvasPlan, canvas_plan_for};
 use crate::colormap::LeveledColormap;
 use crate::draw;
 use crate::overlay::{
@@ -79,6 +79,19 @@ pub struct RenderOpts {
     /// The product's own note for a map with nothing to draw; `None` uses
     /// [`EMPTY_MAP_NOTE`]. See [`empty_map_note`].
     pub empty_note: Option<String>,
+    /// The map's line key (label, text colour): drawn in the colour bar's slot when the map has no colour bar,
+    /// which then keeps the slot a colour-bar map has (`crate::line_key`). Empty draws nothing.
+    pub line_key: Vec<(String, Rgba)>,
+    /// The layout of this map as one cell of a sheet (`MapRenderRequest::member_plan`).
+    pub member_plan: Option<CanvasPlan>,
+}
+
+impl RenderOpts {
+    /// Whether the layout keeps the colour bar's slot: for the bar, or for a line key drawn in its place. A map
+    /// with neither lays out exactly as before.
+    fn legend_slot(&self) -> bool {
+        self.colorbar || !self.line_key.is_empty()
+    }
 }
 
 /// The mesh layer as the renderer holds it: the cells and the resolved
@@ -244,7 +257,7 @@ impl Default for RenderOpts {
                 over_color: None,
                 mask_below: None,
                 categories: false,
-                equal_bands: false,
+                equal_bands: false, band_names: Vec::new(),
             },
             background: Rgba::WHITE,
             colorbar: true,
@@ -278,7 +291,16 @@ impl Default for RenderOpts {
                 ProductVisualMode::FilledMeteorology,
             ),
             empty_note: None,
+            line_key: vec![],
+            member_plan: None,
         }
+    }
+}
+
+impl RenderOpts {
+    /// The plan this map is laid out by: its own as a sheet's cell, else the one registered for its canvas.
+    pub(crate) fn canvas_plan(&self) -> Option<CanvasPlan> {
+        self.member_plan.or_else(|| canvas_plan_for(self.width, self.height))
     }
 }
 
@@ -567,6 +589,7 @@ fn compute_effective_layout(
     presentation: RenderPresentation,
     chrome_scale: ChromeScale,
     has_domain_frame: bool,
+    plan: Option<CanvasPlan>,
 ) -> Layout {
     let mut layout = compute_layout(
         total_w,
@@ -582,7 +605,7 @@ fn compute_effective_layout(
         has_domain_frame,
         presentation.colorbar.orientation,
     );
-    if let Some(plan) = canvas_plan_for(total_w, total_h) {
+    if let Some(plan) = plan {
         apply_canvas_plan(&mut layout, plan, has_cbar);
     }
     layout
@@ -814,6 +837,7 @@ pub fn map_frame_aspect_ratio_for_mode_with_domain_frame_and_chrome_scale(
         RenderPresentation::for_mode_from_env(mode),
         chrome_scale,
         has_domain_frame,
+        canvas_plan_for(total_w, total_h),
     );
     layout.map_w as f64 / (layout.map_h.max(1) as f64)
 }
@@ -2297,6 +2321,13 @@ fn covering_rect_from_coverage(mask: &RgbaImage, inset: u32) -> Option<LocalRect
 /// bounding box of the coverage instead, which is identical to the
 /// inscribed rectangle whenever the footprint IS a rectangle, so no
 /// native-projection render moves a pixel.
+///
+/// The same holds for any other grid whose footprint is turned or curved on
+/// the map it is drawn on (a Lambert grid's own latitudes and longitudes
+/// drawn in degrees, as `--cf` draws them): the inscribed rectangle stands
+/// only while it holds nine tenths of the covered pixels.  A 480 x 480 grid
+/// of 2.5 km lost its southern half at `--size 1200x900`, and one east of
+/// its cone's centre all but a strip.
 fn compute_projected_domain_frame_rect(
     frame: DomainFrame,
     grid: &ProjectedGrid,
@@ -2308,11 +2339,22 @@ fn compute_projected_domain_frame_rect(
 ) -> Option<LocalRect> {
     let mask =
         rasterize::rasterize_projected_coverage_mask(grid.ny, grid.nx, pixel_points, map_w, map_h);
-    if inscribe_in_coverage {
-        inner_rect_from_coverage(&mask, frame.inset_px)
-    } else {
-        covering_rect_from_coverage(&mask, frame.inset_px)
+    let inscribed = if inscribe_in_coverage { inner_rect_from_coverage(&mask, frame.inset_px) } else { None };
+    inscribed
+        .filter(|rect| holds_the_coverage(&mask, rect))
+        .or_else(|| covering_rect_from_coverage(&mask, frame.inset_px))
+}
+
+/// Whether `rect` holds at least nine tenths of the covered pixels.
+fn holds_the_coverage(mask: &RgbaImage, rect: &LocalRect) -> bool {
+    let (mut inside, mut all) = (0u64, 0u64);
+    for (x, y, pixel) in mask.enumerate_pixels() {
+        if pixel.0[3] > 0 {
+            all += 1;
+            inside += u64::from((rect.min_x..=rect.max_x).contains(&x) && (rect.min_y..=rect.max_y).contains(&y));
+        }
     }
+    inside * 10 >= all * 9
 }
 
 fn overlay_frame_padding_px(opts: &RenderOpts, layout: &Layout) -> u32 {
@@ -2400,6 +2442,7 @@ fn scale_render_opts_for_supersample(opts: &RenderOpts, factor: u32) -> RenderOp
         frame.outline_width = frame.outline_width.max(1).saturating_mul(factor);
     }
     scaled.chrome_scale = ChromeScale::Fixed(resolved_chrome_scale * factor as f32);
+    scaled.member_plan = opts.member_plan.map(|plan| plan.scaled(factor));
     for line in &mut scaled.projected_lines {
         line.width = line.width.max(1).saturating_mul(factor);
     }
@@ -2733,6 +2776,27 @@ fn wrap_source_label(
     title_free: u32,
     scale: u32,
 ) -> Option<(String, String)> {
+    let (head, fitted, tail) = split_source_label(right, available, has_left, title_free, scale)?;
+    if fitted != head {
+        warn_subtitle_truncated("right", &head, &fitted);
+    }
+    Some((fitted, tail))
+}
+
+/// `wrap_source_label`'s split, `(head, head as drawn, tail)`, measured and not said: the head as drawn differs from
+/// the head when it was shortened or dropped.
+///
+/// THE BREAKAGE THIS PREVENTS (3.0.16 fold, 15 Dec 2026): operational_header_cuts measured with wrap_source_label,
+/// which says when it shortens the head. A source line whose head the title row would cut is laid out whole by
+/// fit_header, yet the render still printed "warning: the right subtitle does not fit the plot width and was drawn
+/// as ..." and asked for a wider image. Only a drawing says what it cut.
+fn split_source_label(
+    right: &str,
+    available: u32,
+    has_left: bool,
+    title_free: u32,
+    scale: u32,
+) -> Option<(String, String, String)> {
     std::hint::black_box(SOURCE_LABEL_WRAP_MARKER.as_ptr());
     let right = right.trim();
     let fits = |text: &str| {
@@ -2752,10 +2816,318 @@ fn wrap_source_label(
     } else {
         String::new()
     };
-    if fitted != head {
-        warn_subtitle_truncated("right", &head, &fitted);
+    Some((head, fitted, tail))
+}
+
+/// A header laid out again with every word whole (`fit_header`), every word at its usual size:
+/// the title on `title_lines` (one line when it fits the row), `title_piece` on the free right of the last title
+/// line, then `rows`, each a left part (the metadata, whole, at its " | " separators when it needs more than one row)
+/// and a right-aligned part (the source line, or a run of its " · " segments), across the canvas's whole header row.
+/// The header reads down from where the canvas put it and ends above the map, its frame and the colour bar's units;
+/// the canvas grows by what that needs (draw_fitted_header, render_to_image_profile), and the map keeps its size.
+#[derive(Debug, Clone, PartialEq)]
+struct FittedHeader {
+    title_lines: Vec<String>,
+    title_piece: Option<String>,
+    rows: Vec<(String, String)>,
+}
+
+/// `tokens` packed in order onto lines at most `width` pixels wide at `scale`, joined by `sep`; a token wider than a
+/// line is split at its spaces, and a word wider than a line is shortened with "..." (said once).
+fn pack_header_tokens(tokens: &[&str], sep: &str, width: u32, scale: u32, bold: bool) -> Vec<String> {
+    let fits = |text: &str| measure_text_width(text, scale, bold) <= width;
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for token in tokens.iter().map(|token| token.trim()).filter(|token| !token.is_empty()) {
+        let trial = if line.is_empty() { token.to_string() } else { format!("{line}{sep}{token}") };
+        if fits(&trial) {
+            line = trial;
+            continue;
+        }
+        if !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+        }
+        if fits(token) {
+            line = token.to_string();
+            continue;
+        }
+        for word in token.split(' ').filter(|word| !word.is_empty()) {
+            let trial = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+            if fits(&trial) {
+                line = trial;
+                continue;
+            }
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            }
+            if fits(word) {
+                line = word.to_string();
+            } else {
+                let fitted = ellipsize_text_to_width(word, width.max(1), scale, bold);
+                warn_subtitle_truncated("header", word, &fitted);
+                lines.push(fitted);
+            }
+        }
     }
-    Some((fitted, tail))
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+/// Whether the operational header as drawn so far cuts any of its text: the title shortened to its row, the source
+/// line's head shortened beside the title (`wrap_source_label`), or the metadata, the centre text or the source line
+/// shortened on the subtitle row. The same measures the drawing takes, so a header with nothing cut is drawn exactly
+/// as before. `title_free` is the room beside the title as the header draws it.
+#[allow(clippy::too_many_arguments)]
+fn operational_header_cuts(
+    title: Option<&str>,
+    left: Option<&str>,
+    center: Option<&str>,
+    right: Option<&str>,
+    row_width: u32,
+    available: u32,
+    title_free: u32,
+    scale: u32,
+) -> bool {
+    fn trimmed(text: Option<&str>) -> Option<&str> {
+        text.map(str::trim).filter(|text| !text.is_empty())
+    }
+    if let Some(title) = trimmed(title) {
+        if ellipsize_text_to_width(title, row_width, scale, true) != title {
+            return true;
+        }
+    }
+    // Measured, not said: a header this finds cut is laid out whole (fit_header), so nothing here was cut.
+    let wrapped = right.and_then(|label| split_source_label(label, available, left.is_some(), title_free, scale));
+    if let Some((head, drawn, _)) = wrapped.as_ref() {
+        if drawn.is_empty() || drawn != head {
+            return true;
+        }
+    }
+    let right = match &wrapped {
+        Some((_, _, tail)) => Some(tail.as_str()),
+        None => right,
+    };
+    if let Some(text) = trimmed(left) {
+        let width = subtitle_left_width(available, right, scale, 6u32.saturating_mul(scale));
+        if fit_text_to_width(text, width.max(1), scale, false).1 {
+            return true;
+        }
+    }
+    if let Some(text) = trimmed(center) {
+        if fit_text_to_width(text, available, scale, false).1 {
+            return true;
+        }
+    }
+    if let Some(text) = trimmed(right) {
+        let width = subtitle_right_width(available, left.is_some(), text, scale);
+        if fit_text_to_width(text, width.max(1), scale, false).1 {
+            return true;
+        }
+    }
+    false
+}
+
+/// A header the drawing so far would cut (operational_header_cuts) laid out with every word whole, at the usual
+/// sizes, across `wide`, the canvas's whole header row. The title keeps its row (or wraps at its spaces when it is
+/// wider than the row) and the metadata keeps all of its words (at its " | " separators when it needs more than one
+/// row). The source line, when there is one, takes the first room that holds it: each " · " split with its head
+/// beside the title and its tail beside the metadata (the longest tail first, as `wrap_source_label` chooses); the
+/// whole line beside the metadata; each split the other way round; the whole line beside the title; else rows of its
+/// own under the metadata, at its " · " separators.
+///
+/// THE BREAKAGE THIS PREVENTS (12 Dec 2026): a map's source line carries the start and its licence credit ("Init ICON
+/// 2026-12-12 06Z · Deutscher Wetterdienst, modified"); on a tall map the header ends at the frame's right edge,
+/// so a long product title left no room for the start ("Init ICON 202..."), a credit wider than half the row was cut
+/// ("Data Source: Environment and Climate ..."), and a source line kept whole cut the metadata beside it ("| hex |
+/// rend...", losing the model name and the grid spacing a site's label reader looks for), or the title ("F...").
+fn fit_header(right: Option<&str>, left: Option<&str>, title: Option<&str>, wide: u32, scale: u32) -> FittedHeader {
+    let right = right.map(str::trim).unwrap_or("");
+    let parts: Vec<&str> = if right.is_empty() { Vec::new() } else { right.split(" · ").collect() };
+    let row_width = wide.max(1);
+    // The fitted header stands above the map, its frame and the colour bar (draw_fitted_header grows the canvas for
+    // it), so the room beside a narrow frame is free.
+    let available = row_width.saturating_sub(18u32.saturating_mul(scale));
+    let width = |text: &str| measure_text_width(text, scale, false);
+    let gap = 6u32.saturating_mul(scale);
+    let title = title.map(str::trim).filter(|text| !text.is_empty());
+    let title_lines: Vec<String> = match title {
+        Some(text) if measure_text_width(text, scale, true) <= row_width => vec![text.to_string()],
+        Some(text) => {
+            let words: Vec<&str> = text.split(' ').collect();
+            pack_header_tokens(&words, " ", row_width.max(1), scale, true)
+        }
+        None => Vec::new(),
+    };
+    let beside_title = match title_lines.last() {
+        Some(line) => {
+            row_width.saturating_sub(measure_text_width(line, scale, true).saturating_add(12u32.saturating_mul(scale)))
+        }
+        None => row_width,
+    };
+    let left_lines: Vec<String> = match left.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(text) if width(text) <= available => vec![text.to_string()],
+        Some(text) => {
+            let tokens: Vec<&str> = text.split(" | ").collect();
+            pack_header_tokens(&tokens, " | ", available.max(1), scale, false)
+        }
+        None => Vec::new(),
+    };
+    let beside_left = available.saturating_sub(left_lines.last().map_or(0, |line| width(line).saturating_add(gap)));
+    let rows_with = |piece: Option<String>| -> Vec<(String, String)> {
+        let mut rows: Vec<(String, String)> = left_lines.iter().map(|line| (line.clone(), String::new())).collect();
+        if rows.is_empty() {
+            rows.push((String::new(), String::new()));
+        }
+        if let (Some(piece), Some(last)) = (piece, rows.last_mut()) {
+            last.1 = piece;
+        }
+        rows
+    };
+    let fitted = |title_piece: Option<String>, piece: Option<String>| FittedHeader {
+        title_lines: title_lines.clone(),
+        title_piece,
+        rows: rows_with(piece),
+    };
+    if parts.is_empty() {
+        return fitted(None, None);
+    }
+    for k in 1..parts.len() {
+        let (head, tail) = (parts[..k].join(" · "), parts[k..].join(" · "));
+        if width(&head) <= beside_title && width(&tail) <= beside_left {
+            return fitted(Some(head), Some(tail));
+        }
+    }
+    if width(right) <= beside_left {
+        return fitted(None, Some(right.to_string()));
+    }
+    for k in 1..parts.len() {
+        let (head, tail) = (parts[..k].join(" · "), parts[k..].join(" · "));
+        if width(&tail) <= beside_title && width(&head) <= beside_left {
+            return fitted(Some(tail), Some(head));
+        }
+    }
+    if width(right) <= beside_title {
+        return fitted(Some(right.to_string()), None);
+    }
+    // Rows of its own under the metadata, at its " · " separators.
+    let mut fit = fitted(None, None);
+    let lines = pack_header_tokens(&parts, " · ", available.max(1), scale, false);
+    for line in lines {
+        fit.rows.push((String::new(), line));
+    }
+    if fit.rows.first().is_some_and(|(left, right)| left.is_empty() && right.is_empty()) {
+        fit.rows.remove(0);
+    }
+    fit
+}
+
+thread_local! {
+    /// The pixels the header has been given above the map for the rows of a fitted source line (render_to_image_profile).
+    static HEADER_SHIFT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The pixels a fitted source line's rows asked for in the drawing just done.
+    static HEADER_NEED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Draw a fitted header (fit_header) from the title row at `title_y` down, right-aligned to `chrome_right` (the
+/// canvas's whole header row, or as far as a colour bar standing beside it). A drawing whose rows reach `rows_limit`
+/// (the subtitle row at `subtitle_y`, or a colour bar's unit label under the header) says how much taller the canvas
+/// must be (HEADER_NEED, counting the growth it was drawn with, HEADER_SHIFT), and render_to_image_profile draws the
+/// picture again on it.
+#[allow(clippy::too_many_arguments)]
+fn draw_fitted_header(
+    img: &mut RgbaImage,
+    layout: &Layout,
+    opts: &RenderOpts,
+    fit: &FittedHeader,
+    chrome_left: u32,
+    chrome_right: u32,
+    chrome_center: u32,
+    title_y: u32,
+    subtitle_y: u32,
+    rows_limit: u32,
+) {
+    let scale = layout.text_scale;
+    let title_color = opts.presentation.chrome.title_color;
+    let subtitle_color = opts.presentation.chrome.subtitle_color;
+    // A header held against the top of the canvas has its rows pressed together (chrome_anchor_rows); its title
+    // row keeps its own height here.
+    let title_step = subtitle_y
+        .saturating_sub(title_y)
+        .max(text::bold_line_height(scale).saturating_add(2u32.saturating_mul(scale)));
+    let row_step = text::regular_line_height(scale).saturating_add(2u32.saturating_mul(scale));
+    let title_lines = fit.title_lines.len().max(1) as u32;
+    // The header starts where the canvas drew it (no higher than its top margin) and reads down; it ends a gap above
+    // the subtitle row as the canvas draws it, where the colour bar's units stand beside a narrow frame. The canvas
+    // grows by what it lacks (HEADER_NEED), and everything under the header moves down by that.
+    let shift = HEADER_SHIFT.with(std::cell::Cell::get);
+    let top = title_y.saturating_sub(shift).max(layout.title_y.saturating_sub(shift));
+    let bottom = top
+        + title_lines * title_step
+        + (fit.rows.len().max(1) as u32 - 1) * row_step
+        + text::regular_line_height(scale)
+        + 2u32.saturating_mul(scale);
+    if bottom > rows_limit {
+        HEADER_NEED.with(|need| need.set(need.get().max(shift.saturating_add(bottom - rows_limit))));
+    }
+    for (index, line) in fit.title_lines.iter().enumerate() {
+        text::draw_text_bold_with_factor(
+            img,
+            line,
+            chrome_left as i32,
+            (top + index as u32 * title_step) as i32,
+            title_color,
+            scale,
+            layout.title_factor,
+        );
+    }
+    if let Some(piece) = fit.title_piece.as_deref() {
+        let below = text::bold_line_height(scale).saturating_sub(text::regular_line_height(scale));
+        text::draw_text_right_with_factor(
+            img,
+            piece,
+            chrome_right as i32,
+            (top + (title_lines - 1) * title_step + below) as i32,
+            subtitle_color,
+            scale,
+            layout.label_factor,
+        );
+    }
+    let rows_top = top + title_lines * title_step;
+    for (index, (left, right)) in fit.rows.iter().enumerate() {
+        let y = (rows_top + index as u32 * row_step) as i32;
+        if !left.is_empty() {
+            text::draw_text_with_factor(img, left, chrome_left as i32, y, subtitle_color, scale, layout.label_factor);
+        }
+        if !right.is_empty() {
+            text::draw_text_right_with_factor(
+                img,
+                right,
+                chrome_right as i32,
+                y,
+                subtitle_color,
+                scale,
+                layout.label_factor,
+            );
+        }
+    }
+    if let Some(center) = opts.subtitle_center.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
+        let available = chrome_right.saturating_sub(chrome_left).saturating_sub(18u32.saturating_mul(scale));
+        let (fitted, truncated) = fit_text_to_width(center, available.max(1), scale, false);
+        if truncated {
+            warn_subtitle_truncated("center", center, &fitted);
+        }
+        text::draw_text_with_factor(
+            img,
+            &fitted,
+            centered_text_left(&fitted, chrome_center, scale, false),
+            rows_top as i32,
+            subtitle_color,
+            scale,
+            layout.label_factor,
+        );
+    }
 }
 
 fn joined_subtitle_metadata(opts: &RenderOpts) -> Option<String> {
@@ -5342,121 +5714,183 @@ fn draw_chrome_and_colorbar(
             .map(str::trim)
             .filter(|text| !text.is_empty())
             .map(|title| ellipsize_text_to_width(title, row_width, layout.text_scale, true));
-        // A source label too long for its half of the subtitle row keeps its tail there and moves its head to the
-        // free right of the title row (wrap_source_label); a label that fits is drawn exactly as before.
-        let wrapped = opts.subtitle_right.as_deref().and_then(|right| {
-            let title_w = fitted_title
-                .as_deref()
-                .map(|title| measure_text_width(title, layout.text_scale, true))
-                .unwrap_or(0);
-            wrap_source_label(
-                right,
-                subtitle_available,
-                opts.subtitle_left.is_some(),
-                row_width.saturating_sub(title_w.saturating_add(12u32.saturating_mul(layout.text_scale))),
+        // A header the drawing below would cut anywhere (title, metadata, centre text or source line) is laid out
+        // again with every word whole (fit_header), across the canvas's whole header row above the map and the colour
+        // bar, on more rows when it needs them; a header with nothing cut is drawn exactly as before.
+        let mut wide_right = chrome_right.max(layout.map_x.saturating_add(layout.map_w));
+        // The rows end above the subtitle row as the canvas draws it, and above a vertical colour bar's unit label
+        // when the bar starts below the header; a bar whose unit stands beside the header's rows (a letterboxed frame
+        // under a full-height bar) bounds the row instead, as it bounds the header as drawn.
+        let mut rows_limit = subtitle_y;
+        if opts.colorbar && matches!(opts.presentation.colorbar.orientation, ColorbarOrientation::VerticalRight) {
+            let (bar_x, bar_y, _) = colorbar_anchor_rect(
+                layout,
+                ColorbarOrientation::VerticalRight,
+                opts.domain_frame,
+                domain_frame_rect,
+            );
+            let unit_top = bar_y.saturating_sub(
+                text::regular_line_height(layout.text_scale).saturating_add(8u32.saturating_mul(layout.text_scale)),
+            );
+            if unit_top <= title_y {
+                wide_right = chrome_right.max(wide_right.min(bar_x.saturating_sub(6u32.saturating_mul(layout.text_scale))));
+            } else {
+                rows_limit = rows_limit.min(unit_top);
+            }
+        }
+        let title_w = fitted_title
+            .as_deref()
+            .map(|title| measure_text_width(title, layout.text_scale, true))
+            .unwrap_or(0);
+        let fitted_source = operational_header_cuts(
+            opts.title.as_deref(),
+            opts.subtitle_left.as_deref(),
+            opts.subtitle_center.as_deref(),
+            opts.subtitle_right.as_deref(),
+            row_width,
+            subtitle_available,
+            row_width.saturating_sub(title_w.saturating_add(12u32.saturating_mul(layout.text_scale))),
+            layout.text_scale,
+        )
+        .then(|| {
+            fit_header(
+                opts.subtitle_right.as_deref(),
+                opts.subtitle_left.as_deref(),
+                opts.title.as_deref(),
+                wide_right.saturating_sub(chrome_left),
                 layout.text_scale,
             )
         });
-        let subtitle_right = match &wrapped {
-            Some((_, tail)) => Some(tail.as_str()),
-            None => opts.subtitle_right.as_deref(),
-        };
-        if let Some(fitted) = fitted_title.as_deref() {
-            text::draw_text_bold_with_factor(
+        if let Some(fit) = fitted_source.as_ref() {
+            draw_fitted_header(
                 img,
-                fitted,
-                chrome_left as i32,
-                title_y as i32,
-                title_color,
-                layout.text_scale,
-                layout.title_factor,
+                layout,
+                opts,
+                fit,
+                chrome_left,
+                wide_right,
+                chrome_center,
+                title_y,
+                subtitle_y,
+                rows_limit,
             );
-        }
-        if let Some((head, _)) = wrapped.as_ref().filter(|(head, _)| !head.is_empty()) {
-            let below = text::bold_line_height(layout.text_scale)
-                .saturating_sub(text::regular_line_height(layout.text_scale));
-            text::draw_text_right_with_factor(
-                img,
-                head,
-                chrome_right as i32,
-                title_y.saturating_add(below) as i32,
-                subtitle_color,
-                layout.text_scale,
-                layout.label_factor,
-            );
-        }
-        if let Some(left) = opts
-            .subtitle_left
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-        {
-            let left_width = subtitle_left_width(
-                subtitle_available,
-                subtitle_right,
-                layout.text_scale,
-                6u32.saturating_mul(layout.text_scale),
-            );
-            let (fitted, truncated) =
-                fit_text_to_width(left, left_width.max(1), layout.text_scale, false);
-            if truncated {
-                warn_subtitle_truncated("left", left, &fitted);
+        } else {
+            // A source label too long for its half of the subtitle row keeps its tail there and moves its head to the
+            // free right of the title row (wrap_source_label); a label that fits is drawn exactly as before.
+            let wrapped = opts.subtitle_right.as_deref().and_then(|right| {
+                let title_w = fitted_title
+                    .as_deref()
+                    .map(|title| measure_text_width(title, layout.text_scale, true))
+                    .unwrap_or(0);
+                wrap_source_label(
+                    right,
+                    subtitle_available,
+                    opts.subtitle_left.is_some(),
+                    row_width.saturating_sub(title_w.saturating_add(12u32.saturating_mul(layout.text_scale))),
+                    layout.text_scale,
+                )
+            });
+            let subtitle_right = match &wrapped {
+                Some((_, tail)) => Some(tail.as_str()),
+                None => opts.subtitle_right.as_deref(),
+            };
+            if let Some(fitted) = fitted_title.as_deref() {
+                text::draw_text_bold_with_factor(
+                    img,
+                    fitted,
+                    chrome_left as i32,
+                    title_y as i32,
+                    title_color,
+                    layout.text_scale,
+                    layout.title_factor,
+                );
             }
-            text::draw_text_with_factor(
-                img,
-                &fitted,
-                chrome_left as i32,
-                subtitle_y as i32,
-                subtitle_color,
-                layout.text_scale,
-                layout.label_factor,
-            );
-        }
-        if let Some(center) = opts
-            .subtitle_center
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-        {
-            let (fitted, truncated) =
-                fit_text_to_width(center, subtitle_available, layout.text_scale, false);
-            if truncated {
-                warn_subtitle_truncated("center", center, &fitted);
+            if let Some((head, _)) = wrapped.as_ref().filter(|(head, _)| !head.is_empty()) {
+                let below = text::bold_line_height(layout.text_scale)
+                    .saturating_sub(text::regular_line_height(layout.text_scale));
+                text::draw_text_right_with_factor(
+                    img,
+                    head,
+                    chrome_right as i32,
+                    title_y.saturating_add(below) as i32,
+                    subtitle_color,
+                    layout.text_scale,
+                    layout.label_factor,
+                );
             }
-            text::draw_text_with_factor(
-                img,
-                &fitted,
-                centered_text_left(&fitted, chrome_center, layout.text_scale, false),
-                subtitle_y as i32,
-                subtitle_color,
-                layout.text_scale,
-                layout.label_factor,
-            );
-        }
-        if let Some(right) = subtitle_right
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-        {
-            let right_width = subtitle_right_width(
-                subtitle_available,
-                opts.subtitle_left.is_some(),
-                right,
-                layout.text_scale,
-            );
-            let (fitted, truncated) =
-                fit_text_to_width(right, right_width.max(1), layout.text_scale, false);
-            if truncated {
-                warn_subtitle_truncated("right", right, &fitted);
+            if let Some(left) = opts
+                .subtitle_left
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+            {
+                let left_width = subtitle_left_width(
+                    subtitle_available,
+                    subtitle_right,
+                    layout.text_scale,
+                    6u32.saturating_mul(layout.text_scale),
+                );
+                let (fitted, truncated) =
+                    fit_text_to_width(left, left_width.max(1), layout.text_scale, false);
+                if truncated {
+                    warn_subtitle_truncated("left", left, &fitted);
+                }
+                text::draw_text_with_factor(
+                    img,
+                    &fitted,
+                    chrome_left as i32,
+                    subtitle_y as i32,
+                    subtitle_color,
+                    layout.text_scale,
+                    layout.label_factor,
+                );
             }
-            text::draw_text_right_with_factor(
-                img,
-                &fitted,
-                chrome_right as i32,
-                subtitle_y as i32,
-                subtitle_color,
-                layout.text_scale,
-                layout.label_factor,
-            );
+            if let Some(center) = opts
+                .subtitle_center
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+            {
+                let (fitted, truncated) =
+                    fit_text_to_width(center, subtitle_available, layout.text_scale, false);
+                if truncated {
+                    warn_subtitle_truncated("center", center, &fitted);
+                }
+                text::draw_text_with_factor(
+                    img,
+                    &fitted,
+                    centered_text_left(&fitted, chrome_center, layout.text_scale, false),
+                    subtitle_y as i32,
+                    subtitle_color,
+                    layout.text_scale,
+                    layout.label_factor,
+                );
+            }
+            if let Some(right) = subtitle_right
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+            {
+                let right_width = subtitle_right_width(
+                    subtitle_available,
+                    opts.subtitle_left.is_some(),
+                    right,
+                    layout.text_scale,
+                );
+                let (fitted, truncated) =
+                    fit_text_to_width(right, right_width.max(1), layout.text_scale, false);
+                if truncated {
+                    warn_subtitle_truncated("right", right, &fitted);
+                }
+                text::draw_text_right_with_factor(
+                    img,
+                    &fitted,
+                    chrome_right as i32,
+                    subtitle_y as i32,
+                    subtitle_color,
+                    layout.text_scale,
+                    layout.label_factor,
+                );
+            }
         }
     } else {
         let metadata = joined_subtitle_metadata(opts);
@@ -5684,10 +6118,62 @@ fn draw_chrome_and_colorbar(
                 );
             }
         }
+    } else if !opts.line_key.is_empty() {
+        // The key in the bar's slot (line_key), in the fixed chrome's own face and sizes: beside the frame from the
+        // bar's top to the canvas's right margin, or under it across the bar's width.
+        let orientation = opts.presentation.colorbar.orientation;
+        let (cbar_x, cbar_y, cbar_w) = colorbar_anchor_rect(layout, orientation, opts.domain_frame, domain_frame_rect);
+        let margin = 6u32.saturating_mul(layout.text_scale.max(1));
+        let slot = match orientation {
+            ColorbarOrientation::VerticalRight => crate::line_key::KeySlot {
+                x: cbar_x, y: cbar_y, w: img.width().saturating_sub(margin).saturating_sub(cbar_x), h: layout.cbar_h,
+                flow: crate::line_key::KeyFlow::Column,
+            },
+            _ => crate::line_key::KeySlot {
+                x: cbar_x, y: cbar_y, w: cbar_w, h: img.height().saturating_sub(margin).saturating_sub(cbar_y),
+                flow: crate::line_key::KeyFlow::Rows,
+            },
+        };
+        let scale = layout.text_scale;
+        let width = move |text: &str, factor: f32| text::text_width_bold_with_factor(text, scale, factor);
+        let line_h = move |factor: f32| text::bold_line_height_with_factor(scale, factor);
+        let face = crate::line_key::KeyFace { width: &width, line_h: &line_h };
+        draw_line_key_in(img, slot, &opts.line_key, layout.label_factor, &face, opts.presentation.chrome.subtitle_color,
+                         &move |img: &mut RgbaImage, value: &str, x: i32, y: i32, color: Rgba, factor: f32| {
+                             text::draw_text_bold_with_factor(img, value, x, y, color, scale, factor)
+                         });
     }
     let colorbar_ms = colorbar_start.elapsed().as_millis();
 
     (chrome_ms, colorbar_ms)
+}
+
+/// Lay out and draw a map's line key in `slot`, as large as the slot holds it, from `largest` down to seven tenths
+/// of it (line_key). A roster the slot cannot hold whole is drawn cut, and the render says so once.
+fn draw_line_key_in(
+    img: &mut RgbaImage,
+    slot: crate::line_key::KeySlot,
+    key: &[(String, Rgba)],
+    largest: f32,
+    face: &crate::line_key::KeyFace,
+    heading_color: Rgba,
+    draw: &dyn Fn(&mut RgbaImage, &str, i32, i32, Rgba, f32),
+) {
+    let labels: Vec<&str> = key.iter().map(|(label, _)| label.as_str()).collect();
+    let colors: Vec<Rgba> = key.iter().map(|(_, color)| *color).collect();
+    let layout = crate::line_key::layout_line_key(&labels, slot, largest, largest * 0.72, face);
+    if !layout.whole {
+        crate::advisory::advise_once(
+            format!("line-key-cut\u{1}{}\u{1}{}x{}", labels.len(), slot.w, slot.h),
+            format!(
+                "WARN: a map's key of {} labels does not fit whole in its {} x {} px legend slot; each label keeps its number and is cut to its room",
+                labels.len(),
+                slot.w,
+                slot.h
+            ),
+        );
+    }
+    crate::line_key::draw_line_key(img, &layout, &colors, heading_color, draw);
 }
 
 /// The map's rectangular frame, the domain frame outline and the domain
@@ -5787,6 +6273,43 @@ fn draw_frame_outlines(
     }
 }
 
+/// The planned header's text for `opts`, as draw_planned_chrome composes it.
+fn planned_header_text(opts: &RenderOpts) -> PlanHeaderText {
+    PlanHeaderText::compose(
+        opts.title.as_deref(),
+        opts.colorbar_units.as_deref().filter(|_| opts.colorbar),
+        opts.subtitle_left.as_deref(),
+        opts.subtitle_center.as_deref(),
+        opts.subtitle_right.as_deref(),
+    )
+}
+
+/// `opts` on a taller canvas when its planned header must wrap onto more rows than the plan for its canvas gave it
+/// (chrome_plan::wrapped_plan_header): the plan with the taller header is registered at the new canvas size, so the
+/// map and the bar sit below every row and nothing overlaps. None -- `opts` is drawn as it is -- with no plan, or a
+/// header its planned rows hold.
+fn planned_header_growth(opts: &RenderOpts) -> Option<RenderOpts> {
+    let plan = opts.canvas_plan()?;
+    if plan.header.h == 0 || plan.header_rows == 0 {
+        return None;
+    }
+    let header = planned_header_text(opts);
+    if !crate::chrome_plan::plan_header_cuts(&plan, &header) {
+        return None;
+    }
+    let wrapped = crate::chrome_plan::wrapped_plan_header(&plan, &header);
+    let height = crate::chrome_plan::wrapped_header_height(&plan, &wrapped);
+    if height <= plan.header.h {
+        return None;
+    }
+    let rows = (wrapped.title_lines.len().max(1) + wrapped.meta_lines.len()).min(u8::MAX as usize) as u8;
+    let grown = plan.with_header_height(height, rows);
+    crate::layout_plan::register_canvas_plan(grown);
+    let mut grown_opts = opts.clone();
+    grown_opts.height = grown.canvas_h;
+    Some(grown_opts)
+}
+
 /// The chrome of a planned canvas: the header across the content width,
 /// the frame outlines, and the colour bar at exactly the map's length.
 #[allow(clippy::too_many_arguments)]
@@ -5801,20 +6324,29 @@ fn draw_planned_chrome(
     projection_clip_mask_present: bool,
 ) -> (u128, u128) {
     let chrome_start = Instant::now();
-    let header = PlanHeaderText::compose(
-        opts.title.as_deref(),
-        opts.colorbar_units.as_deref().filter(|_| opts.colorbar),
-        opts.subtitle_left.as_deref(),
-        opts.subtitle_center.as_deref(),
-        opts.subtitle_right.as_deref(),
-    );
-    if draw_plan_header(
-        img,
-        plan,
-        &header,
-        opts.presentation.chrome.title_color,
-        opts.presentation.chrome.subtitle_color,
-    ) {
+    let header = planned_header_text(opts);
+    // A header its planned rows hold is drawn on them as always; one they would cut wraps onto more rows, which
+    // planned_header_growth gave the canvas before it was drawn.
+    let cut = if crate::chrome_plan::plan_header_cuts(plan, &header) {
+        let wrapped = crate::chrome_plan::wrapped_plan_header(plan, &header);
+        crate::chrome_plan::draw_wrapped_plan_header(
+            img,
+            plan,
+            &wrapped,
+            opts.presentation.chrome.title_color,
+            opts.presentation.chrome.subtitle_color,
+        );
+        wrapped.cut
+    } else {
+        draw_plan_header(
+            img,
+            plan,
+            &header,
+            opts.presentation.chrome.title_color,
+            opts.presentation.chrome.subtitle_color,
+        )
+    };
+    if cut {
         let full = [header.title.as_str(), header.when.as_deref().unwrap_or(""), header.meta.as_str()]
             .join(" / ");
         warn_subtitle_truncated("header", &full, "(cut to fit)");
@@ -5850,6 +6382,27 @@ fn draw_planned_chrome(
                 );
             }
         }
+    } else if let (false, Some(bar)) = (opts.line_key.is_empty(), plan.bar) {
+        // The key in the bar's slot (line_key): beside the map from its top to the content's right edge (the
+        // header's), or under it across the map to the canvas's bottom margin. The map box is the plan's either way.
+        let margin = plan.header.x;
+        let slot = match plan.bar_side {
+            BarSide::Right => crate::line_key::KeySlot {
+                x: bar.x, y: bar.y, w: plan.canvas_w.saturating_sub(margin).saturating_sub(bar.x), h: bar.h,
+                flow: crate::line_key::KeyFlow::Column,
+            },
+            BarSide::Bottom => crate::line_key::KeySlot {
+                x: bar.x, y: bar.y, w: bar.w, h: img.height().saturating_sub(margin).saturating_sub(bar.y),
+                flow: crate::line_key::KeyFlow::Rows,
+            },
+        };
+        let width = |value: &str, size: f32| text::text_width_px(value, size, true);
+        let line_h = |size: f32| text::line_height_px(size, true);
+        let face = crate::line_key::KeyFace { width: &width, line_h: &line_h };
+        draw_line_key_in(img, slot, &opts.line_key, plan.tick_px, &face, opts.presentation.chrome.subtitle_color,
+                         &|img: &mut RgbaImage, value: &str, x: i32, y: i32, color: Rgba, size: f32| {
+                             text::draw_text_px(img, value, x, y, color, size, true)
+                         });
     }
     (chrome_ms, colorbar_start.elapsed().as_millis())
 }
@@ -5866,23 +6419,34 @@ fn render_to_image_profile_inner(
         || opts.subtitle_left.is_some()
         || opts.subtitle_center.is_some()
         || opts.subtitle_right.is_some();
+    // A fitted source line's header rows (HEADER_SHIFT): the canvas was made that much taller, and everything under
+    // the header moves down by it, laid out as on the canvas it was asked for.
+    let header_shift = HEADER_SHIFT.with(std::cell::Cell::get).min(opts.height.saturating_sub(1));
+    // A line key takes the colour bar's slot, so a keyed map's box is a colour-bar map's (line_key).
     let mut layout = compute_effective_layout(
         opts.width,
-        opts.height,
-        opts.colorbar,
+        opts.height - header_shift,
+        opts.legend_slot(),
         has_title,
         opts.presentation,
         opts.chrome_scale,
         opts.domain_frame.is_some(),
+        opts.member_plan.or_else(|| canvas_plan_for(opts.width, opts.height - header_shift)),
     );
     fit_map_viewport_layout_to_extent(
         &mut layout,
         opts.width,
-        opts.colorbar,
+        opts.legend_slot(),
         opts.presentation.colorbar.orientation,
         opts.domain_frame,
         opts.map_extent.as_ref(),
     );
+    if header_shift > 0 {
+        layout.map_y += header_shift;
+        layout.cbar_y += header_shift;
+        layout.title_y += header_shift;
+        layout.subtitle_y += header_shift;
+    }
     let layout_ms = layout_start.elapsed().as_millis();
 
     let projected_pixel_start = Instant::now();
@@ -6120,32 +6684,54 @@ fn draw_empty_map_note(img: &mut RgbaImage, timing: &RenderImageTiming, note: &s
         return;
     }
     // The face the rest of the chrome uses: Source Sans 3 on a fixed
-    // canvas, the planned chrome face otherwise.
-    let fixed = matches!(
-        crate::layout_plan::layout_mode(),
-        crate::layout_plan::LayoutMode::Fixed
-    );
-    let width_of = |size: f32| {
+    // canvas, the planned chrome face otherwise (the run's layout is
+    // automatic, or this panel planned its own canvas).
+    let fixed = opts.member_plan.is_none()
+        && matches!(
+            crate::layout_plan::layout_mode(),
+            crate::layout_plan::LayoutMode::Fixed
+        )
+        && canvas_plan_for(opts.width, opts.height).is_none();
+    let width_at = |text: &str, size: f32| {
         if fixed {
-            text::text_width_bold_with_factor(note, 1, size / 15.0)
+            text::text_width_bold_with_factor(text, 1, size / 15.0)
         } else {
-            text::text_width_px(note, size, true)
+            text::text_width_px(text, size, true)
         }
     };
     let mut size = (map_h as f32 / 28.0).clamp(10.0, 22.0);
-    let mut text_w = width_of(size);
+    let mut text_w = width_at(note, size);
     while text_w + 2 * (size * 0.8) as u32 > map_w.saturating_sub(8) && size > 10.0 {
         size -= 1.0;
-        text_w = width_of(size);
+        text_w = width_at(note, size);
     }
-    let pad = (size * 0.8).round() as u32;
+    let mut pad = (size * 0.8).round() as u32;
+    // A note wider than the map even at the smallest size is wrapped at its spaces. THE BREAKAGE THIS PREVENTS (a
+    // four-panel sheet at 640x480, 15 Dec 2026): "Not diagnosed anywhere at this time" was drawn on one line past
+    // both sides of its map.
+    let mut lines = vec![note.to_string()];
+    if text_w + 4 > map_w.saturating_sub(4) {
+        pad = pad.min(4);
+        let room = map_w.saturating_sub(4 + 2 * pad);
+        lines.clear();
+        for word in note.split_whitespace() {
+            match lines.last_mut() {
+                Some(line) if width_at(&format!("{line} {word}"), size) <= room => {
+                    line.push(' ');
+                    line.push_str(word);
+                }
+                _ => lines.push(word.to_string()),
+            }
+        }
+        text_w = lines.iter().map(|line| width_at(line, size)).max().unwrap_or(0);
+    }
     let line_h = if fixed {
         text::bold_line_height_with_factor(1, size / 15.0)
     } else {
         text::line_height_px(size, true)
     };
     let box_w = (text_w + 2 * pad).min(map_w.saturating_sub(4));
-    let box_h = line_h + pad;
+    let box_h = line_h * lines.len() as u32 + pad;
     let box_x = map_x + (map_w.saturating_sub(box_w)) / 2;
     let box_y = map_y + (map_h.saturating_sub(box_h)) / 2;
     let fill = opts.presentation.canvas_background;
@@ -6157,13 +6743,17 @@ fn draw_empty_map_note(img: &mut RgbaImage, timing: &RenderImageTiming, note: &s
             img.put_pixel(x, y, image::Rgba([color.r, color.g, color.b, 255]));
         }
     }
-    let text_x = (box_x + (box_w.saturating_sub(text_w)) / 2) as i32;
-    let text_y = (box_y as f32 + (box_h as f32 - line_h as f32) / 2.0).round() as i32;
     let color = opts.presentation.chrome.title_color;
-    if fixed {
-        text::draw_text_bold_with_factor(img, note, text_x, text_y, color, 1, size / 15.0);
-    } else {
-        text::draw_text_px(img, note, text_x, text_y, color, size, true);
+    let text_h = line_h as f32 * lines.len() as f32;
+    for (index, line) in lines.iter().enumerate() {
+        let text_x = (box_x + (box_w.saturating_sub(width_at(line, size))) / 2) as i32;
+        let text_y =
+            (box_y as f32 + (box_h as f32 - text_h) / 2.0 + line_h as f32 * index as f32).round() as i32;
+        if fixed {
+            text::draw_text_bold_with_factor(img, line, text_x, text_y, color, 1, size / 15.0);
+        } else {
+            text::draw_text_px(img, line, text_x, text_y, color, size, true);
+        }
     }
 }
 
@@ -6173,7 +6763,37 @@ pub fn render_to_image_profile(
     nx: usize,
     opts: &RenderOpts,
 ) -> (RgbaImage, RenderImageTiming) {
-    let (mut image, timing) = render_to_image_profile_unnoted(data, ny, nx, opts);
+    // A planned header its rows would cut is given a taller canvas before anything is drawn (planned_header_growth).
+    let planned = planned_header_growth(opts);
+    let opts = planned.as_ref().unwrap_or(opts);
+    // A render worker waiting on its own parallel raster can pick up another map and draw it whole, here, inside the
+    // first. The header growth this thread holds (HEADER_SHIFT, HEADER_NEED) is the first map's: the second is drawn
+    // from none, and the first finds its own again.
+    let held = (HEADER_SHIFT.with(|shift| shift.replace(0)), HEADER_NEED.with(|need| need.get()));
+    // A source line laid out on header rows of its own (draw_fitted_header) asks for their height in its first
+    // drawing; the picture is then drawn again on a canvas that much taller, the map at its own size under the rows.
+    HEADER_NEED.with(|need| need.set(0));
+    let (mut image, mut timing) = render_to_image_profile_unnoted(data, ny, nx, opts);
+    let factor = opts.supersample_factor.max(1);
+    let mut grown: Option<RenderOpts> = None;
+    let mut shift = 0u32;
+    // A header held against the canvas top moves down less than the canvas grows, so a second growth can be asked.
+    for _ in 0..4 {
+        let need = HEADER_NEED.with(|need| need.replace(0));
+        if need <= shift {
+            break;
+        }
+        let rows = need.div_ceil(factor);
+        let mut taller = opts.clone();
+        taller.height = opts.height.saturating_add(rows);
+        shift = rows * factor;
+        HEADER_SHIFT.with(|cell| cell.set(shift));
+        (image, timing) = render_to_image_profile_unnoted(data, ny, nx, &taller);
+        grown = Some(taller);
+    }
+    HEADER_SHIFT.with(|cell| cell.set(held.0));
+    HEADER_NEED.with(|need| need.set(held.1));
+    let opts = grown.as_ref().unwrap_or(opts);
     if let Some(note) = empty_map_note(data, opts) {
         draw_empty_map_note(&mut image, &timing, &note, opts);
     }
@@ -6547,5 +7167,165 @@ mod source_label_wrap_tests {
     #[test]
     fn the_marker_is_the_one_hosts_read() {
         assert_eq!(&SOURCE_LABEL_WRAP_MARKER, b"rustwx.source-label-wrap.v1");
+    }
+}
+
+#[cfg(test)]
+mod source_label_fit_tests {
+    use super::*;
+
+    const ICON: &str = "Init ICON 2026-12-12 06Z · Deutscher Wetterdienst, modified";
+    const IFS: &str = "Init IFS 2026-12-12 06Z · © 2026 ECMWF, CC BY 4.0, modified";
+    const ERA5: &str = "ERA5 06Z · Contains modified Copernicus C3S information 2025";
+    const GEM: &str = "HRDPS · Data Source: Environment and Climate Change Canada";
+    const GEM_INIT: &str = "Init HRDPS 2026-12-12 06Z · Data Source: Environment and Climate Change Canada";
+    const CREDIT: &str = "Data Source: Environment and Climate Change Canada";
+    const LABELS: [&str; 6] = [ICON, IFS, ERA5, GEM, GEM_INIT, CREDIT];
+    const LEFT: &str = "Init 12/12 06Z | F003 | Valid 12/12 09Z | hex | render grid 3.0 km";
+    const TITLE: &str = "Composite Reflectivity / UH (Region 3 km) incl. parameterised convection";
+
+    fn width(text: &str) -> u32 {
+        measure_text_width(text, 1, false)
+    }
+
+    /// Whether the header as drawn before the fit kept `label` whole: in its share of the subtitle row, or wrapped
+    /// with its head whole on the title row.
+    fn whole_before(label: &str, available: u32, title_free: u32) -> bool {
+        width(label) <= subtitle_right_width(available, true, label, 1).max(1)
+            || matches!(wrap_source_label(label, available, true, title_free, 1),
+                Some((head, tail)) if format!("{head} · {tail}") == label)
+    }
+
+    /// The fit for a header row `row` wide under `title`, as the chrome asks for it.
+    fn fit(label: &str, row: u32, title: &str) -> (Option<FittedHeader>, u32) {
+        let available = row - 18;
+        let fitted = ellipsize_text_to_width(title, row, 1, true);
+        let title_free = row.saturating_sub(measure_text_width(&fitted, 1, true) + 12);
+        let cuts = operational_header_cuts(Some(title), Some(LEFT), None, Some(label), row, available, title_free, 1);
+        (cuts.then(|| fit_header(Some(label), Some(LEFT), Some(title), row, 1)), title_free)
+    }
+
+    #[test]
+    fn a_header_with_a_cut_is_laid_out_again_and_one_drawn_whole_is_left_alone() {
+        for label in LABELS {
+            for row in (260..1600).step_by(13) {
+                for title in ["2m AGL Temperature", TITLE] {
+                    let (fitted, title_free) = fit(label, row, title);
+                    if !whole_before(label, row - 18, title_free) {
+                        assert!(fitted.is_some(), "{label:?} row={row}: a cut source line is laid out again");
+                    }
+                    if fitted.is_none() {
+                        assert!(whole_before(label, row - 18, title_free), "{label:?} row={row}");
+                        assert!(measure_text_width(title, 1, true) <= row, "{title:?} row={row}");
+                    }
+                }
+            }
+        }
+        // Nothing cut: drawn as before. Metadata cut with no source line: laid out again, the metadata whole.
+        assert!(!operational_header_cuts(Some("T"), Some("Init 12/12 06Z"), None, None, 500, 482, 400, 1));
+        let row = width(LEFT) / 2;
+        assert!(operational_header_cuts(Some("T"), Some(LEFT), None, None, row, row - 18, row / 2, 1));
+        let fitted = fit_header(None, Some(LEFT), Some("T"), row, 1);
+        let left: Vec<&str> = fitted.rows.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(left.join(" | "), LEFT);
+        assert!(fitted.rows.iter().all(|(l, r)| r.is_empty() && width(l) <= row - 18));
+    }
+
+    #[test]
+    fn measuring_a_header_says_nothing() {
+        // 3.0.16 fold: a source line whose head the title row would cut was laid out whole, and the render still
+        // said "the right subtitle does not fit the plot width and was drawn as ..." from the measure.
+        let mut heads_cut = 0;
+        for label in LABELS {
+            for row in (260..1600).step_by(13) {
+                for title in ["2m AGL Temperature", TITLE] {
+                    let ((_, title_free), said) = crate::advisory::hold(|| fit(label, row, title));
+                    let lines: Vec<&str> = said.iter().map(|advice| advice.line.as_str()).collect();
+                    assert!(lines.is_empty(), "{label:?} row={row}: measuring said {lines:?}");
+                    // A header the drawing would cut: drawing its source line says so.
+                    let (_, drawing_said) =
+                        crate::advisory::hold(|| wrap_source_label(label, row - 18, true, title_free, 1));
+                    if !drawing_said.is_empty() {
+                        heads_cut += 1;
+                    }
+                }
+            }
+        }
+        assert!(heads_cut > 0, "some header here has a head the title row would cut");
+        // Drawing a head shortened still says so, once per text.
+        let label = format!("WOOF · Init HRDPS 2026-12-10 00Z · {CREDIT}");
+        let row = 2 * width(CREDIT) + 40;
+        let (wrapped, said) = crate::advisory::hold(|| wrap_source_label(&label, row, true, 60, 1));
+        let (head, _) = wrapped.expect("wrapped");
+        assert!(head.ends_with("..."), "{head}");
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].line.starts_with("warning: the right subtitle does not fit"), "{}", said[0].line);
+    }
+
+    #[test]
+    fn a_fitted_header_keeps_every_word_whole_at_its_usual_size() {
+        for label in LABELS {
+            for row in (260..1600).step_by(13) {
+                for title in ["2m AGL Temperature", TITLE] {
+                    let (Some(fitted), title_free) = fit(label, row, title) else { continue };
+                    let available = row - 18;
+                    // The title, whole, on one line or wrapped at its spaces.
+                    assert_eq!(fitted.title_lines.join(" "), title, "row={row}");
+                    for line in &fitted.title_lines {
+                        assert!(measure_text_width(line, 1, true) <= row, "{line}");
+                    }
+                    // The metadata, whole.
+                    let left: Vec<&str> = fitted.rows.iter().map(|(l, _)| l.as_str()).filter(|l| !l.is_empty()).collect();
+                    assert_eq!(left.join(" | "), LEFT, "row={row}");
+                    // The source line, whole, in its own order across the title row and the rows.
+                    let mut pieces: Vec<&str> = fitted.title_piece.iter().map(String::as_str).collect();
+                    pieces.extend(fitted.rows.iter().map(|(_, r)| r.as_str()).filter(|r| !r.is_empty()));
+                    let joined = pieces.join(" · ");
+                    let swapped = pieces.iter().rev().copied().collect::<Vec<_>>().join(" · ");
+                    assert!(joined == label || swapped == label, "{label:?} row={row}: {fitted:?}");
+                    // Every row holds its words.
+                    for (l, r) in &fitted.rows {
+                        let both = if l.is_empty() || r.is_empty() { width(l) + width(r) } else { width(l) + 6 + width(r) };
+                        assert!(both <= available, "row={row}: {l:?} {r:?}");
+                    }
+                    if let Some(piece) = &fitted.title_piece {
+                        let last = fitted.title_lines.last().map_or(0, |line| measure_text_width(line, 1, true));
+                        let room = if fitted.title_lines.len() > 1 { row.saturating_sub(last + 12) } else { title_free };
+                        assert!(width(piece) <= room, "row={row}: {piece:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn with_no_room_beside_the_title_or_the_metadata_the_line_takes_a_row_of_its_own() {
+        let row = measure_text_width(TITLE, 1, true) + 20;
+        assert!(!whole_before(ICON, row - 18, 8));
+        let (fitted, _) = fit(ICON, row, TITLE);
+        let fitted = fitted.expect("fitted");
+        assert_eq!((fitted.title_lines.clone(), fitted.title_piece.clone()), (vec![TITLE.to_string()], None));
+        assert_eq!(fitted.rows, vec![(LEFT.to_string(), String::new()), (String::new(), ICON.to_string())]);
+    }
+
+    #[test]
+    fn a_credit_alone_goes_beside_a_short_title() {
+        let row = width(LEFT) + 6 + width(CREDIT) / 2 + 18;
+        let (fitted, title_free) = fit(CREDIT, row, "2m AGL Temperature");
+        assert!(!whole_before(CREDIT, row - 18, title_free));
+        let fitted = fitted.expect("fitted");
+        assert_eq!(fitted.title_piece.as_deref(), Some(CREDIT));
+        assert_eq!(fitted.rows, vec![(LEFT.to_string(), String::new())]);
+    }
+
+    #[test]
+    fn a_credit_too_wide_beside_the_metadata_goes_beside_the_title_and_the_start_beside_the_metadata() {
+        let credit = "Contains modified Copernicus C3S information 2025";
+        let row = width(LEFT) + 6 + width("ERA5 06Z") * 5 / 2 + 18;
+        let (fitted, title_free) = fit(ERA5, row, "2m AGL Temperature");
+        assert!(!whole_before(ERA5, row - 18, title_free));
+        let fitted = fitted.expect("fitted");
+        assert_eq!(fitted.title_piece.as_deref(), Some(credit));
+        assert_eq!(fitted.rows, vec![(LEFT.to_string(), "ERA5 06Z".to_string())]);
     }
 }

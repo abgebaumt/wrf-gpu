@@ -135,8 +135,11 @@ class SavedFrameIce:
              inputs["T2"], skin, inputs["Q2"], inputs["PSFC"], inputs["U10"], inputs["V10"],
              inputs["QRAIN"], inputs["QSNOW"], graupel, frozen, previous_frozen, *outputs,
              np.uint64(count), np.float64(hours), np.int32("TSK" in fields), np.int32(have_frozen)))
+        # Without the snow counter the frozen plane is left out, not stored as None: the collector receipt sums every
+        # history array's bytes, and a None stopped finish_run (AttributeError) for a member frame with the ice inputs
+        # and no SNOWNC. The next frame reads its absence as before (previous_frozen NaN).
         self.history[key] = {"tick": tick, "rain": xp.asnumpy(rain),
-                            "frozen": xp.asnumpy(frozen) if have_frozen else None,
+                            **({"frozen": xp.asnumpy(frozen)} if have_frozen else {}),
                             **{name: xp.asnumpy(array) for name, array in zip(FIELDS, outputs)}}
         return {**dict(zip(FIELDS, outputs)), "freezing_rain_rate": outputs[4]}
 

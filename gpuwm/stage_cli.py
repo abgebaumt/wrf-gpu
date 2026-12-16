@@ -1347,11 +1347,13 @@ def sim_main(args) -> int:
         code = runner_module.main(command[3:])
     if code == 0 and plots:
         _finish_sim_pictures(outdir, requested, getattr(args, "render_dir", None),
-                             explain=explain_enabled(args))
+                             explain=explain_enabled(args),
+                             restart=getattr(args, "restart", None))
     return code
 
 
-def _finish_sim_pictures(outdir: Path, products: str, render_dir, *, explain: bool) -> None:
+def _finish_sim_pictures(outdir: Path, products: str, render_dir, *, explain: bool,
+                         restart=None) -> None:
     """The end of a ``gpuwm sim`` run that drew pictures: ``gpuwm go``'s render stage over the same folder.
 
     The runner draws each frame as it lands with at most one hour of earlier frames beside it, so the maps that fold
@@ -1361,14 +1363,15 @@ def _finish_sim_pictures(outdir: Path, products: str, render_dir, *, explain: bo
     ``uh_2to5km_run_max`` at F001 and F002 only and no ``uh_2to5km_3h_max``, while a ``gpuwm go`` run of the same
     request drew both at every hour.  The stage fills only what is missing: frames drawn while the forecast ran are
     verified by digest and kept (measured: 1 s for a 7-frame 3 km run).  A failure here leaves the forecast's result
-    as it is and says so.
+    as it is and says so.  ``restart`` is a resumed run's checkpoint, carried as ``gpuwm go``'s chain carries it: the
+    maps keep the colour scales the run held before it, and its first hour is drawn with the frames saved before it.
     """
 
     from gpuwm import go_cli
 
     render = Path(render_dir) if render_dir is not None else Path(outdir) / "png"
     plan = {"run": Path(outdir), "render": render, "publish_root": render.parent / "www", "publish_cmd": None,
-            "hydro": "auto", "render_products": products, "restart": None, "render_section": None}
+            "hydro": "auto", "render_products": products, "restart": restart, "render_section": None}
     try:
         go_cli._render_stage(plan, explain=explain, door="sim")
     except Exception as error:  # noqa: BLE001 - the forecast finished; its pictures so far stand

@@ -660,13 +660,29 @@ GENERIC_VAR_PREFIX = "var:"
 #: NAMED slug is a promise, and a door that forwards one the catalog
 #: has just refused gets the renderer's whole-invocation failure.
 GROUP_KEYWORDS = frozenset(
-    {"all", "direct", "derived", "heavy", "windowed", "variables", "experimental"})
+    {"all", "direct", "derived", "heavy", "windowed", "variables", "experimental", "percentile"})
 
 #: The keyword that draws the experimental products (3.0.15, opt-in): the renderer's experimental rows
 #: (rustwx-products plot_design::EXPERIMENTAL_ROWS: the single run's winter maps by precipitation type, the 24 h
 #: snowfalls, the NBM-ratio snowfall) and the ensemble's winter types (batch_products.EXPERIMENTAL_THRESHOLDS).
 #: ``all`` draws none of them; ``all,experimental`` draws both sets.
 EXPERIMENTAL_KEYWORD = "experimental"
+
+#: The keyword that draws the ensemble percentile maps (experimental, opt-in): the 10th, 25th, 50th, 75th and 90th
+#: percentiles across members (batch_products.PERCENTILE_LEVELS), ``ens_pct<NN>_<field>``. It names no single-run
+#: product: :func:`single_run_products` takes it out of what the single-run renderer is given, so
+#: ``--products all,percentile`` draws the single run's ``all`` with any renderer build.
+PERCENTILE_KEYWORD = "percentile"
+
+
+def single_run_products(products: str) -> str:
+    """``products`` without the ensemble-only ``percentile`` keyword (the spelling unchanged when it has none)."""
+
+    terms = product_spec_terms(products or "")
+    kept = [term for term in terms if term.strip().casefold() != PERCENTILE_KEYWORD]
+    if len(kept) == len(terms) or not kept:
+        return products
+    return ",".join(kept)
 
 #: The keyword that draws every stored 2-D variable no named product
 #: draws.  ``all`` is the NAMED products the frames can draw and nothing
@@ -1438,7 +1454,7 @@ def _catalog_listing(renderer: Path, wrfouts, *, store_root: Path,
     if heavy:
         command.append("--heavy")
     if products is not None:
-        command.extend(["--products", products])
+        command.extend(["--products", single_run_products(products)])
     if save_import is not None:
         command.extend(["--save-import", str(save_import)])
     command.extend(str(path) for path in inputs)
@@ -2123,6 +2139,7 @@ def run_renderer(renderer: Path, wrfout: Path, *, store_root: Path,
                  bounds: str | None = None,
                  scales=None,
                  scale_hold: Path | None = None,
+                 layout_scale: float | None = None,
                  ) -> tuple[list[Path], list[str],
                             list[tuple[str, str]]]:
     """Render one wrfout file into ``out_dir``; (written, failures, skipped).
@@ -2157,7 +2174,8 @@ def run_renderer(renderer: Path, wrfout: Path, *, store_root: Path,
         section=section, isotherms=isotherms,
         section_across_km=section_across_km, section_size=section_size,
         section_top_km=section_top_km, fills=fills, from_import=from_import,
-        bounds=bounds, scales=scales, scale_hold=scale_hold)
+        bounds=bounds, scales=scales, scale_hold=scale_hold,
+        layout_scale=layout_scale)
 
 
 RESIDENT_ENSEMBLE_ABI = (
@@ -2165,6 +2183,45 @@ RESIDENT_ENSEMBLE_ABI = (
 
 CPU_ENSEMBLE_REDUCTION_ABI = (
     "gpuwm-ensemble-diagnostic-reduce.v1\tf32-words\tf64-two-pass\tmember-order\tsha256\tmember-weights-v1")
+
+
+#: The capability token rw_ensbatch's --ensemble-products-abi line carries when its build reduces (the CPU reducer's
+#: optional ``percentile_bits``) and draws (``ens_pct<NN>_<field>``) ensemble percentiles. Neither ABI line above
+#: changes: an older Python accepts a newer binary, and a newer Python asks for percentiles only from a binary that
+#: lists this token (ensemble_percentile_unavailable).
+ENSEMBLE_PERCENTILE_TOKEN = "percentile"
+
+_PERCENTILE_PROBES: dict = {}
+
+
+def ensemble_percentile_unavailable(renderer: Path | None = None) -> str | None:
+    """None when the resolved rw_ensbatch reduces and draws ensemble percentiles, else the reason it does not.
+
+    Breakage it prevents: a newer Python sending ``percentile_bits`` to an older reducer (its request refuses unknown
+    fields) failed every hour's products; the percentiles are left out instead and listed unavailable.
+    """
+    try:
+        resolved = find_ensemble_product_renderer(renderer)
+    except (OSError, RuntimeError, ValueError) as error:
+        return f"no rw_ensbatch to ask: {error}"
+    if resolved is None:
+        return "no rw_ensbatch found; build it from this source tree"
+    try:
+        stat = Path(resolved).stat()
+        key = (str(resolved), stat.st_mtime_ns, stat.st_size)
+    except OSError as error:
+        return f"rw_ensbatch {resolved} cannot be read: {error}"
+    if key not in _PERCENTILE_PROBES:
+        try:
+            probe = subprocess.run([str(resolved), "--ensemble-products-abi"], capture_output=True, text=True,
+                                   timeout=_PROBE_TIMEOUT_S, env=renderer_env())
+        except (OSError, subprocess.SubprocessError) as error:
+            return f"rw_ensbatch {resolved} did not answer --ensemble-products-abi: {error}"
+        tokens = probe.stdout.strip().split("\t")[1:] if probe.returncode == 0 else []
+        _PERCENTILE_PROBES[key] = (None if ENSEMBLE_PERCENTILE_TOKEN in tokens else
+            f"rw_ensbatch {resolved} has no ensemble percentiles (no '{ENSEMBLE_PERCENTILE_TOKEN}' in its "
+            "--ensemble-products-abi line); build rw_ensbatch and rw_wrfbatch from this source tree")
+    return _PERCENTILE_PROBES[key]
 
 
 def find_ensemble_product_renderer(renderer: Path | None = None) -> Path | None:
@@ -2282,12 +2339,18 @@ def run_cyclone_product_renderer(renderer: Path, manifest: Path):
 
 def run_ensemble_product_renderer(renderer: Path, product_frame: Path, *,
                                   out_dir: Path, fields=(), domain="d01",
-                                  width=1200, height=900, source_label=None,
+                                  width=None, height=None, source_label=None,
                                   products=("mean", "spread", "min", "max", "prob", "paintball", "postage")):
     """Draw pre-reduced resident probability planes without member histories.
 
     The native mode reads the ensemble CDF5 contract directly. It never
     imports a fabricated WRF frame or recalculates ensemble reductions.
+
+    With no ``width``/``height`` each map's canvas is planned from its domain,
+    as that domain's control maps are; a sheet that tiles maps names a size.
+    Breakage this prevents (a 10-member HRRR ensemble, 14 Dec 2026): every
+    site ensemble map was a fixed 1200 x 900 canvas, so its two domains sat as
+    boxes inside it beside their 968 x 796 and 978 x 786 control maps.
     """
     renderer = find_ensemble_product_renderer(renderer)
     if source_label is None:
@@ -2303,13 +2366,16 @@ def run_ensemble_product_renderer(renderer: Path, product_frame: Path, *,
     if (probe.returncode or advertised[0] != required[0]
             or not set(required[1:]).issubset(advertised[1:])):
         raise RuntimeError("the Rust renderer lacks the resident ensemble product contract; build rw_ensbatch from this source tree")
-    lacking = [kind for kind in ("nmep", "lpmm") if kind in products and kind not in advertised[1:]]
+    lacking = [kind for kind in ("nmep", "lpmm", "percentile") if kind in products and kind not in advertised[1:]]
     if lacking:
         raise RuntimeError(f"the Rust renderer has no {'/'.join(lacking)} ensemble maps; build rw_ensbatch from this source tree")
     command = [str(renderer), "--ensemble-products", str(product_frame),
                "--out-dir", str(out_dir), "--domain", str(domain),
-               "--width", str(width), "--height", str(height),
                "--source-label", str(source_label), "--products", ",".join(products)]
+    if width is not None:
+        command.extend(("--width", str(width)))
+    if height is not None:
+        command.extend(("--height", str(height)))
     if fields:
         command.extend(("--fields", ",".join(fields)))
     child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -2437,7 +2503,10 @@ def reduce_ensemble_diagnostics(renderer: Path, *, packs, member_order, shape,
             "fields": [{"field": item.field,
                 "threshold_bits": np.asarray(item.thresholds, np.float32).view(np.uint32).tolist(),
                 "comparison": item.comparison, "paintball": item.paintball,
-                "spaghetti": item.spaghetti, "postage_stamp": item.postage_stamp} for item in requests]}
+                "spaghetti": item.spaghetti, "postage_stamp": item.postage_stamp,
+                # Experimental percentiles: named only when asked, so a default request is byte-identical.
+                **({"percentile_bits": np.asarray(item.percentiles, np.float32).view(np.uint32).tolist()}
+                   if getattr(item, "percentiles", ()) else {})} for item in requests]}
         if member_weights is not None:
             from gpuwm.ensemble.member_weights import validate_weights
             request["member_weights"] = list(validate_weights(member_weights, len(member_order)))
@@ -2470,7 +2539,9 @@ def reduce_ensemble_diagnostics(renderer: Path, *, packs, member_order, shape,
                     or row.get("bytes") != spec["payload_bytes"] or path.stat().st_size != spec["payload_bytes"]):
                 raise RuntimeError("Rust CPU ensemble reduction returned an incompatible typed product buffer")
             def revision(stat):
-                return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+                # Not the change time: a hard link, chmod or attribute moves it without a byte changing
+                # (gpuwm.output_identity._same_content), and the words are checked against their SHA-256 below.
+                return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
             with path.open("rb") as source:
                 before = revision(os.fstat(source.fileno()))
                 values = np.fromfile(source, dtype=dtype).reshape(spec["shape"])
@@ -2516,6 +2587,7 @@ def run_renderer_series(renderer: Path, wrfouts, *, store_root: Path,
                         bounds: str | None = None,
                         scales=None,
                         scale_hold: Path | None = None,
+                        layout_scale: float | None = None,
                         ) -> tuple[list[Path], list[str],
                                    list[tuple[str, str]]]:
     """One invocation over a whole wrfout SERIES, into ONE store.
@@ -2566,13 +2638,16 @@ def run_renderer_series(renderer: Path, wrfouts, *, store_root: Path,
         str(renderer),
         "--store-root", str(store_root),
         "--out-dir", str(out_dir),
-        "--products", products,
+        "--products", single_run_products(products),
         "--frames", frames,
     ]
     if from_import is not None:
         command.extend(("--from-import", str(from_import)))
     # The default canvas follows the domain's shape. Pixel dimensions
-    # explicitly request a fixed canvas for callers that tile panels.
+    # request a canvas that wide and that tall for callers that tile
+    # panels; a header the canvas would cut is laid out whole on more rows,
+    # and the tilers (postage pages, comparison sheets) place such a
+    # taller panel with its map at the others' height.
     if (width is None) != (height is None):
         raise ValueError(
             "a render size is a width AND a height, or neither for the "
@@ -2580,6 +2655,9 @@ def run_renderer_series(renderer: Path, wrfouts, *, store_root: Path,
     if width is not None:
         command.extend(("--layout", "fixed", "--width", str(width),
                         "--height", str(height)))
+    elif layout_scale is not None:
+        # The domain-shaped canvas, this many times its standard size.
+        command.extend(("--scale", repr(float(layout_scale))))
     if heavy:
         command.append("--heavy")
     if source_label:
@@ -2885,10 +2963,13 @@ __all__ = [
 ]
 
 
-def run_hubwind_renderer(renderer: Path, manifest: Path):
+def run_hubwind_renderer(renderer: Path, manifest: Path, *, theme: str | None = None):
     """Native WRF columns, table power, time statistics, tower verification and maps."""
+    env = renderer_env()
+    if theme is not None:
+        env["RUSTWX_THEME"] = theme
     result = subprocess.run([str(renderer), '--hubwind-request', str(manifest)],
-                            capture_output=True, text=True, env=renderer_env())
+                            capture_output=True, text=True, env=env)
     if result.returncode:
         raise RuntimeError(result.stderr.strip() or 'Rust hubwind products failed')
     maps = [line.split('\t', 1)[1] for line in result.stdout.splitlines()

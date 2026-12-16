@@ -152,11 +152,18 @@ fn prepared_projected_maps_use_composite_components_as_projection_sample() {
         );
     }
 
-    let prepared = build_prepared_projected_maps(&request, &planned, &extracted)
+    let latest = LatestRun {
+        model: ModelId::Hrrr,
+        cycle: rustwx_core::CycleSpec::new("20260414", 23).unwrap(),
+        source: SourceId::Nomads,
+    };
+    let prepared = build_prepared_projected_maps(&request, &latest, &planned, &extracted)
         .expect("composite-only batches should prepare panel projections");
     let spec = composite_panel_spec(recipe.slug)
-        .expect("cloud-cover recipe should be a composite panel")
-        .scaled_for_request(&request);
+        .expect("cloud-cover recipe should be a composite panel");
+    let sheet = composite_sheet(recipe, spec, &request, &latest, &extracted)
+        .expect("the default canvas holds a cloud-cover sheet");
+    assert_eq!((sheet.plan.canvas_w, sheet.plan.canvas_h), (request.output_width, request.output_height));
     let sample_selector =
         projected_sample_selector(&planned[0]).expect("composite panel should expose a selector");
     let sample_field = extracted
@@ -164,11 +171,40 @@ fn prepared_projected_maps_use_composite_components_as_projection_sample() {
         .expect("sample selector should have an extracted field");
 
     assert!(prepared.contains_key(&projected_map_cache_key(
-        spec.panel_width,
-        spec.panel_height,
+        sheet.plan.member.canvas_w,
+        sheet.plan.member.canvas_h,
         visual_mode_cache_key(ProductVisualMode::PanelMember),
         sample_field,
     )));
+}
+
+/// A sheet's map on a small named canvas loses the county mesh and the lake outlines it has no pixels for, which on a
+/// 101 x 78 map hid the field, and keeps its states; a larger one keeps them all.
+#[test]
+fn a_small_map_of_a_sheet_carries_no_lines_that_would_hide_its_field() {
+    use rustwx_render::LineworkRole::{County, Lake, State};
+    let carries = |bounds: (f64, f64, f64, f64), size: (u32, u32)| {
+        let (west, east, south, north) = bounds;
+        let (mut lat, mut lon) = (Vec::new(), Vec::new());
+        for j in 0..12 {
+            for i in 0..12 {
+                lat.push((south + (north - south) * f64::from(j) / 11.0) as f32);
+                lon.push((west + (east - west) * f64::from(i) / 11.0) as f32);
+            }
+        }
+        let aspect = projection::natural_grid_aspect(&lat, &lon, None, bounds).unwrap();
+        let header = rustwx_render::chrome_plan::PlanHeaderText::compose(Some("Cloud Cover, Levels"), None, None, None, None);
+        let labels = ["Low Cloud Cover", "Middle Cloud Cover", "High Cloud Cover"].map(String::from);
+        let sheet =
+            rustwx_render::LayoutTable::builtin().plan_sheet_on(size.0, size.1, aspect, &header, &labels).unwrap();
+        let map = build_sheet_member_map(&lat, &lon, None, bounds, &sheet.member).unwrap();
+        [County, Lake, State].map(|role| map.lines.iter().any(|line| line.role == role))
+    };
+    let (valley, conus) = ((-87.0, -78.0, 37.0, 44.0), (-125.0, -67.0, 24.0, 50.0));
+    assert_eq!(carries(valley, (640, 480)), [true, true, true]);
+    assert_eq!(carries(valley, (320, 240)), [false, true, true]);
+    assert_eq!(carries(conus, (640, 480)), [false, true, true]);
+    assert_eq!(carries(conus, (320, 240)), [false, false, true]);
 }
 
 fn sample_direct_request(model: ModelId) -> DirectBatchRequest {
@@ -2076,5 +2112,124 @@ fn the_globe_chart_rows_draw_their_own_isobars_and_the_older_rows_keep_theirs() 
         let needs = rustwx_models::plot_recipe_store_requirements(slug).unwrap();
         assert!(needs.iter().any(|r| r.selector == Some(FieldSelector::surface(CanonicalField::GeopotentialHeight))), "{slug}");
         assert!(crate::plot_design::row_contours(slug).unwrap().high_ground.is_some(), "{slug}");
+    }
+}
+
+/// The 10 m wind is drawn on its product's fixed ladder on every frame, view and run: a calm run and a stormy run, a
+/// held run whose first frame was calm and one whose first frame was a storm, a regional grid and a whole globe, all
+/// give the same scale, the ladder itself. THE BREAKAGE THIS PREVENTS (WOOF, 14 Dec 2026): the ladder was stretched past
+/// the first frame's strongest wind and its colours resampled, so one hex globe run drew 0-60 kt and the same wind on
+/// another 0-100 kt.
+#[test]
+fn the_10m_wind_takes_its_fixed_ladder_on_every_run() {
+    use crate::plot_design::{Hemisphere, ScaleHold};
+    let calm: Vec<f32> = (0..400).map(|i| (i % 30) as f32).collect();
+    let storm: Vec<f32> = (0..400).map(|i| (i % 140) as f32).collect();
+    for (slug, selector) in [
+        ("10m_wind_speed_and_direction", FieldSelector::height_agl(CanonicalField::WindSpeed, 10)),
+        ("mslp_10m_winds", FieldSelector::mean_sea_level(CanonicalField::PressureReducedToMeanSeaLevel)),
+    ] {
+        let recipe = plot_recipe(slug).unwrap();
+        let fixed = scale_for_recipe(recipe, selector).resolved_discrete();
+        for grid_km in [Some(1000.0), Some(40_000.0), None] {
+            for values in [&calm, &storm] {
+                let frame = super::rendering::scale_for_filled_selector_on_fitted(
+                    recipe, selector, values, Hemisphere::Northern, grid_km, true, None);
+                assert_eq!(frame.resolved_discrete(), fixed, "{slug}: one frame");
+            }
+            // Two runs, each holding its scales: one whose first frame was calm, one whose first frame was a storm.
+            let (calm_run, storm_run) = (ScaleHold::new(None), ScaleHold::new(None));
+            for (run, first) in [(&calm_run, &calm), (&storm_run, &storm)] {
+                for values in [first, &calm, &storm] {
+                    let held = super::rendering::scale_for_filled_selector_on_fitted(
+                        recipe, selector, values, Hemisphere::Northern, grid_km, true, Some((run, "grid")));
+                    assert_eq!(held.resolved_discrete(), fixed, "{slug}: a held run");
+                }
+            }
+        }
+    }
+}
+
+/// A run difference subtracts the one field a map fills, so its title, its units and its values are that field's on
+/// every map that draws several. THE BREAKAGE THIS PREVENTS (a WRF benchmark pair, 15 Dec 2026): `MSLP / 10m Winds`
+/// and `500mb Height / Winds` fill the wind speed, and their differences in kt were titled MSLP and 500mb Height.
+#[test]
+fn a_difference_of_a_map_of_several_fields_is_titled_by_the_field_it_subtracts() {
+    use rustwx_render::difference::{CapturedPanel, DifferenceLabels, DifferenceTable, difference_request};
+    // Each quantity as the recipes' titles spell it. A title may name one of them only: the fill's.
+    const QUANTITIES: &[&[&str]] = &[
+        &["MSLP"], &["Height"], &["Wind Speed"], &["Winds"], &["Wind Component"], &["Direction"], &["Temperature"],
+        &["Dewpoint"], &["RH", "Relative Humidity"], &["Vorticity"], &["Reflectivity"], &["UH"], &["Theta-e"],
+        &["Vapor Transport", "IVT"],
+    ];
+    let quantity = |recipe: &rustwx_models::PlotRecipe, wind: bool| -> &'static str {
+        if wind { return "Wind Speed"; }
+        match recipe.filled.selector.unwrap().field {
+            CanonicalField::WindSpeed => "Wind Speed",
+            CanonicalField::UWind | CanonicalField::VWind => "Wind Component",
+            CanonicalField::Temperature => "Temperature",
+            CanonicalField::Dewpoint => "Dewpoint",
+            CanonicalField::RelativeHumidity => "RH",
+            CanonicalField::AbsoluteVorticity => "Vorticity",
+            CanonicalField::CompositeReflectivity | CanonicalField::RadarReflectivity => "Reflectivity",
+            _ => "IVT",
+        }
+    };
+    let grid = regular_geographic_grid_3x3();
+    let bounds = (-101.0, -99.0, 34.0, 36.0);
+    let request = |recipe: &'static rustwx_models::PlotRecipe, shift: f32| {
+        let mut extracted = HashMap::new();
+        let mut field = |selector: FieldSelector, values: Vec<f32>| {
+            extracted.entry(selector)
+                .or_insert_with(|| SelectedField2D::new(selector, "si", grid.clone(), values).unwrap()).clone()
+        };
+        // The barb wind first: a map of a wind component fills one of the two it draws.
+        for spec in [&recipe.barbs_u, &recipe.barbs_v].into_iter().flatten() {
+            field(spec.selector.unwrap(), vec![20.0 + shift; 9]);
+        }
+        if let Some(selector) = recipe.contours.as_ref().and_then(|spec| spec.selector) {
+            field(selector, vec![5500.0 - shift; 9]);
+        }
+        let filled = field(recipe.filled.selector.unwrap(), vec![5500.0 - shift; 9]);
+        let projected = build_projected_map_with_projection(&grid.lat_deg, &grid.lon_deg, None, bounds, 1.3).unwrap();
+        let (request, _) = super::rendering::build_render_request(recipe, &filled, &extracted, projected, bounds, 600, 450,
+            None, &Default::default(), &Default::default(), &Default::default(), &Default::default(),
+            crate::derived::NativeContourRenderMode::Automatic, 1).unwrap();
+        request
+    };
+    let table = DifferenceTable::builtin();
+    let mut of_the_wind = Vec::new();
+    let (mut checked, mut shaded) = (0, 0);
+    for recipe in rustwx_models::built_in_plot_recipes() {
+        if recipe.filled.selector.is_none() || (recipe.contours.is_none() && recipe.barbs_u.is_none()) { continue; }
+        // A contour or a barb drawn from a difference of selectors, not a stored field, has nothing to stand in for it.
+        if [&recipe.contours, &recipe.barbs_u, &recipe.barbs_v].into_iter().flatten().any(|spec| spec.selector.is_none()) { continue; }
+        let (a, b) = (request(recipe, 1.0), request(recipe, 0.0));
+        let wind = a.field.product.as_named().is_some_and(|name| name == format!("{}_wind_speed", recipe.slug));
+        let key = format!("d01-3km_{}", recipe.slug);
+        let (drawn, ..) = difference_request(&a, &CapturedPanel::from_request(&b, None), &key,
+            &DifferenceLabels::default(), table).unwrap();
+        let title = drawn.title.clone().unwrap();
+        let mine = quantity(recipe, wind);
+        for names in QUANTITIES {
+            let named = names.iter().any(|name| title.contains(name));
+            assert_eq!(named, names.contains(&mine), "{}: {title:?} is a difference of {mine}", recipe.slug);
+        }
+        if wind {
+            assert!(title.contains("(kt)"), "{title}");
+            let step = 2.0f32.sqrt() * 1.943_844_5;
+            assert!(drawn.field.values.iter().all(|value| (value - step).abs() < 1.0e-3), "{title}: {:?}", drawn.field.values);
+            assert!(table.rows.iter().filter(|row| row.product == recipe.slug).all(|row| ["kt", "m/s"].contains(&row.units.as_str())),
+                "{}: its bar's row is in the units of its fill", recipe.slug);
+            of_the_wind.push(title.clone());
+        }
+        // Run A's contours, its shaded ones too (updraft helicity over reflectivity), and its barbs are not differences.
+        assert!(drawn.contours.is_empty() && drawn.contour_fills.is_empty() && drawn.wind_barbs.is_empty(), "{title}");
+        checked += 1;
+        shaded += usize::from(!a.contour_fills.is_empty());
+    }
+    assert!(checked >= 40 && shaded > 0, "{checked} maps of several fields, {shaded} with a shaded contour field");
+    for title in ["10m AGL Wind Speed difference (kt), A minus B", "500mb Wind Speed difference (kt), A minus B"] {
+        assert!(of_the_wind.iter().any(|drawn| drawn == title), "{title}: {of_the_wind:?}");
     }
 }

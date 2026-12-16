@@ -1266,7 +1266,8 @@ class RunConfig:
     #: How SFCDIAGS_RUCLSM writes T2, TH2 and Q2 (gpuwm.core.ruc_tier.
     #: RUC_2M_DIAGNOSTIC_FORMS).  ``flux`` (public WRF, the default) or
     #: ``log_profile`` (the operational RAP/HRRR branch's logarithmic
-    #: profile where the air is warmer or moister than the surface).
+    #: profile where the air is warmer or moister than the surface; HRRR's
+    #: own 2 m temperature is this form, gpuwm.core.ruc_tier).
     #: Appended last.
     ruc_2m_diagnostic: str = "flux"
     #: Which WRF lineage's RUC snow scheme runs (gpuwm.core.ruc_tier.
@@ -1655,6 +1656,17 @@ class RunConfig:
     # on, both compile the bbb -> 0 limit's sign (kernels/boulac.cu,
     # kernels/keps.cu, BOULAC_DOWN_SIGN).  Off is WRF's arithmetic.
     pbl_boulac_down_sign: bool = _config_field(
+        default=_correct_mode.CORRECT_KEYS_DEFAULT, kw_only=True)
+    # MY2 (3.0.16): MYNN's vertical transport keeps the column's water.  Read
+    # on bl_pbl_physics = 5.  bl_mynn_version "gsd_41" (the HRRR recipes' GSD
+    # MYNN v4.1) diffuses and lifts per unit volume with no air density, which
+    # loses the moisture it carries up: 16% of the surface evaporation on
+    # afternoon plains columns; on, its fluxes are density weighted, as WRF
+    # 4.x's are.  "wrf_471" and "wrf_480" return cloud water and vapour to
+    # mixing ratio with two factors that do not close; on, with the dry-air
+    # factor WRF 4.6.1 uses.  "wrf_461" closes and never reads it.  Off is
+    # each source's arithmetic.
+    mynn_column_mass: bool = _config_field(
         default=_correct_mode.CORRECT_KEYS_DEFAULT, kw_only=True)
     # WRF's Pollard and three-dimensional PWP oceans. New PWP controls
     # are keyword-only so the existing positional constructor is stable.
@@ -2463,22 +2475,56 @@ class RunConfig:
     # 0 inherits opt_run. Normalized in __post_init__ (see there).
     opt_runsrf: int = _config_field(default=0, kw_only=True)
     opt_runsub: int = _config_field(default=0, kw_only=True)
-    #: The stretch of edge, in km, over which a lateral-boundary hydrometeor
-    #: mass (qc qr qi qs qg, with its paired number) must be present in BOTH
-    #: forcing frames bracketing an interval for the root's specified ring to
-    #: serve it (gpuwm.ingest.lateral_bc.hold_hydrometeor_ring_envelope): the
-    #: ring serves the smaller of the two frames, then the minimum over half
-    #: this stretch either way along the edge, with zero tendency.  25 km, a
-    #: deep convective cell's diameter, is the scale the hourly HRRR boundary
-    #: band defect was fixed with (29 Oct 12Z, 2.25 km: 40-46 dBZ bands from
-    #: a cell one frame caught; 1.54 g/kg fed with the time hold alone, 0.12
-    #: with both).  0 serves the prepared linear table as it is, which brings
-    #: a cell caught in one frame in from a fixed point for the whole
-    #: interval.  The run record states the value and the fraction of the
+    #: The stretch of edge, in km, whose median caps a lateral-boundary
+    #: hydrometeor mass (qc qr qi qs qg, with its paired number) on the root's
+    #: specified ring (gpuwm.ingest.lateral_bc.hold_hydrometeor_ring_envelope):
+    #: each of the two forcing frames bracketing an interval is served at the
+    #: smaller of its own value and the median, over half this stretch either
+    #: way along the edge, of the two frames' mean; linear in time between
+    #: them.  25 km, a deep convective cell's diameter: a cloud deck or snow
+    #: band that covers most of it comes in as the source has it, and a cell
+    #: that covers less than half is not poured in from a fixed point for the
+    #: whole interval (29 Oct 12Z, 2.25 km: 40-46 dBZ bands).  0 serves the
+    #: prepared linear table as it is.  The run record states the value and the fraction of the
     #: source's condensate the ring served.  Read only by a specified domain
     #: whose boundary carries hydrometeors; appended last, keyword-only, and
     #: absent from the restart identity at its default.
     lbc_hydrometeor_envelope_km: float = _config_field(default=25.0, kw_only=True)
+    #: Experimental, opt-in: the RUC snow energy closure
+    #: (sf_surface_physics = 3; gpuwm.core.ruc_tier._RUC_SNOW_CLOSURE).
+    #: False, the default, is the WRF RUC transcription as before, byte for
+    #: byte: under the snow mosaic and thin-snow blending a snow cell's skin
+    #: can sit above 0 C, as in operational HRRR.  True runs one
+    #: thermodynamic skin under fractional snow optics, a coupled snow and
+    #: soil temperature solve whose skin stays at or below the melting point
+    #: while snow lies, melt energy from the surface balance, canopy
+    #: interception in binary64, a second word of SWE (ruc_swe_lo) and a
+    #: consistent start pack.  It changes the forecast's values and has no
+    #: comparison against observations.  Fused RUC route only (refused with
+    #: spp_lsm).  Appended last, keyword-only; echoed only when true.
+    ruc_snow_closure: bool = _config_field(default=False, kw_only=True)
+    #: Three experimental physics options, each off at 0 and absent from the
+    #: restart identity there; off, every byte of a run is what it was.
+    #: 1 = horizontal terms of MYNN's turbulence budget and stability functions
+    #: that follow the turbulence's anisotropy over stable land; MYNN surface
+    #: layer and PBL with km_opt = 4 (gpuwm.core.pbl3d).
+    pbl3d_opt: int = _config_field(default=0, kw_only=True)
+    #: 1 = the surface shortwave is moved onto the slanted path to the sun, so
+    #: a cloud's shadow falls beside it; ra_sw_physics = 4
+    #: (gpuwm.core.cloud_shadow3d).
+    cloud_shadow_3d: int = _config_field(default=0, kw_only=True)
+    #: 1 = P3's reflectivity counts the liquid on melting and wet-growing ice;
+    #: output only (gpuwm.core.p3_wet_ice).
+    p3_wet_ice_refl: int = _config_field(default=0, kw_only=True)
+    #: Experimental step_start pairs specified vapor with dry mass saved
+    #: at the beginning of the RK step. Standard preserves the fast path's
+    #: live mass and the strict path's existing step-start capture.
+    qv_relaxation_mass: str = _config_field(default="standard", kw_only=True)
+
+    #: Experimental. Skip sixth-order diffusion of rain mass and its
+    #: transported drop number together. Other moist and scalar fields
+    #: retain their configured filters. Off by default.
+    rain_mix6_off: bool = _config_field(default=False, kw_only=True)
 
 @dataclass(frozen=True)
 class _DfiBackwardRunConfig(RunConfig):
@@ -2524,7 +2570,7 @@ CORRECT_MODE_RESTART_BREAK_NOTICE = (
     "wsm5_conservative_surface, wsm7_conservative_surface, "
     "ntiedtke_dry_mass_coupling, hydrometeor_handover_numbers, "
     "noahmp_melt_reset_esat, mynn_fixes_v61, "
-    "mynn_boulac_down_sign, pbl_boulac_down_sign); otherwise "
+    "mynn_boulac_down_sign, pbl_boulac_down_sign, mynn_column_mass); otherwise "
     "restart from t = 0.")
 
 #: The same accuracy for the 2.8.9 WRF-folder default (D8): a fixed-step
@@ -5775,6 +5821,13 @@ def load_config(path: str | Path, *, accept_epssm_auto: bool = False,
         from gpuwm.wrf_reference import resolve_wrf_reference
         raw["run"] = dict(raw["run"])
         resolve_wrf_reference(raw["run"], where=f"[run] of config file {path}")
+    # This option belongs to the offline child reader. Do not change
+    # RunConfig or a root's configuration and checkpoint keys.
+    if child_static and isinstance(raw.get("run"), dict) and "lbc_child_transport" in raw["run"]:
+        raw["run"] = dict(raw["run"])
+        mode = raw["run"].pop("lbc_child_transport")
+        if mode not in ("linear", "steering", "auto"):
+            raise ValueError("lbc_child_transport must be linear, steering or auto")
     for table in _RUN_CONFIG_TABLES:
         entries = raw.get(table, {})
         unknown_keys = [key for key in entries if key not in known_keys]
@@ -6633,6 +6686,8 @@ _DYNAMICS_RANGES: dict[str, tuple] = {
 #: so ``damp_opt = 2`` used to run with the damping layer switched off
 #: while the config said it was on.
 _DYNAMICS_CHOICES: dict[str, tuple] = {
+    "qv_relaxation_mass": (("standard", "step_start"),
+                           "'standard' or 'step_start' (experimental)"),
     "upper_wind_limiter_form": (("wrf_461", "noaa_wrf39"),
         "'wrf_461' (no upper-wind limiter) or 'noaa_wrf39' (the "
         "WRFV3.9 fork's 110 m/s limiter in the damping layer)"),
@@ -8194,6 +8249,9 @@ def validate_run_config(cfg: RunConfig, *, native_fire_ideal: bool = False) -> R
         raise ConfigurationRefused(str(error)) from None
     validate_fog_kfeta_config(cfg)
     validate_radiation_driver_options(cfg)
+    from gpuwm.core import cloud_shadow3d, p3_wet_ice, pbl3d
+    for option in (pbl3d, cloud_shadow3d, p3_wet_ice):
+        option.validate(cfg)
     for name in ("slope_rad", "topo_shading"):
         value = getattr(cfg, name)
         if isinstance(value, bool) or value not in (0, 1):
@@ -9172,6 +9230,10 @@ def validate_run_config(cfg: RunConfig, *, native_fire_ideal: bool = False) -> R
             "select either.")
     if type(cfg.cycling) is not bool:
         raise TypeError("cycling must be a bool")
+    if type(cfg.mynn_column_mass) is not bool:
+        raise ConfigurationRefused(
+            "mynn_column_mass must be true or false: it selects MYNN "
+            "transport that keeps the column's water or the source's own.")
     if type(cfg.mynn_fixes_v61) is not bool:
         raise ConfigurationRefused(
             "mynn_fixes_v61 must be true or false: it selects the upstream "
@@ -9234,6 +9296,20 @@ def validate_run_config(cfg: RunConfig, *, native_fire_ideal: bool = False) -> R
             "residual) or 'wrf_461' (the WRF v4.6.1 form over total "
             "porosity): the two move different water between soil levels, "
             "so an unknown name cannot select either.")
+    if type(cfg.ruc_snow_closure) is not bool:
+        raise ConfigurationRefused(
+            f"ruc_snow_closure={cfg.ruc_snow_closure!r} must be true or false")
+    if cfg.ruc_snow_closure and int(cfg.sf_surface_physics) != 3:
+        raise ConfigurationRefused(
+            "ruc_snow_closure = true selects the RUC snow energy closure, but "
+            f"sf_surface_physics={cfg.sf_surface_physics} does not run RUC "
+            "(3), so the switch would change nothing")
+    if cfg.ruc_snow_closure and int(cfg.spp_lsm) != 0:
+        raise ConfigurationRefused(
+            "ruc_snow_closure = true runs on the fused RUC route; spp_lsm "
+            "takes the per-leaf route, whose snow leaves do not carry the "
+            "closure's bare-soil evaporation term, so the two would not be "
+            "one scheme")
     if cfg.ruc_snow not in ("wrf_45", "wrf_461"):
         raise ConfigurationRefused(
             f"ruc_snow={cfg.ruc_snow!r} must be 'wrf_45' (the WRF v4.0-4.5 "
@@ -10156,6 +10232,9 @@ def validate_run_config(cfg: RunConfig, *, native_fire_ideal: bool = False) -> R
         raise ConfigurationRefused(
             "mp_zero_out_thresh must be a finite mixing ratio in kg/kg "
             f"(WRF Registry default 1e-8), got {cfg.mp_zero_out_thresh!r}.")
+    if not isinstance(cfg.rain_mix6_off, bool):
+        raise ConfigurationRefused(
+            f"Experimental rain_mix6_off must be a boolean, got {cfg.rain_mix6_off!r}.")
     if not isinstance(cfg.moist_mix6_off, bool):
         raise ConfigurationRefused(
             "moist_mix6_off must be a boolean (WRF v4.6.1 declares it "

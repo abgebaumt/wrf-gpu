@@ -55,6 +55,9 @@ def test_shell_comparison_failure_exits_nonzero(tmp_path, arm, monkeypatch):
     if bash is None:
         pytest.skip("requires bash")
     monkeypatch.syspath_prepend(TOOL)
+    # Another oracle's layout.py may be loaded on this worker (tests/test_gsfcgce4ice_oracle.py imports its own).
+    for name in ("layout", "columns"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
     import layout
     from columns import PROFILES
     with np.load(ROOT / "tests/data/oracles/ruc_lsm/wrf461-nzs9.npz") as data:

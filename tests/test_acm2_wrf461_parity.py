@@ -285,6 +285,8 @@ def _device_call(cp, fx):
     args.update(exch_h=cp.zeros((fx.nz, fx.ncol), dtype=cp.float32),
                 exch_m=cp.zeros((fx.nz, fx.ncol), dtype=cp.float32),
                 dtpbl=float(fx.constants["dtpbl"]), xtime=fx.xtime0)
+    # a caller runs the kernel on a stream of its own, which does not wait for these uploads by itself
+    cp.cuda.get_current_stream().synchronize()
     return args
 
 

@@ -279,7 +279,7 @@ def test_the_linux_steps_give_the_geography_size_the_tool_gives():
     # 2.9.0: the steps run the bare command (the default set, which carries the
     # mesh builder's soil archive that `gpuwm doctor` requires once the wheel
     # bundles that builder), and name `--datasets wrf` with its own figures.
-    from gpuwm.geog_assets import GEOG_ARCHIVES, GEOG_CONSUMER_WRF, datasets_required_by, size_phrase
+    from gpuwm.geog_assets import GEOG_ARCHIVES, GEOG_CONSUMER_WRF, datasets_staged_for, size_phrase
 
     readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
     linux = readme[readme.index("### Linux"):]
@@ -289,7 +289,7 @@ def test_the_linux_steps_give_the_geography_size_the_tool_gives():
     default = tuple(a.dataset for a in GEOG_ARCHIVES if a.fetch_by_default)
     compressed, unpacked = re.findall(r"~([\d.]+) GB", size_phrase(default))
     assert f"about {compressed} GB" in note and f"about {unpacked} GB of disk once unpacked" in note
-    compressed, unpacked = re.findall(r"~([\d.]+) GB", size_phrase(datasets_required_by(GEOG_CONSUMER_WRF)))
+    compressed, unpacked = re.findall(r"~([\d.]+) GB", size_phrase(datasets_staged_for(GEOG_CONSUMER_WRF)))
     assert "`--datasets wrf`" in note and f"about {compressed} GB, about {unpacked} GB unpacked" in note
     assert "several gigabytes" not in note
 

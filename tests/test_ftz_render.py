@@ -307,11 +307,15 @@ def test_the_sections_fallback_records_an_unplaceable_header(monkeypatch):
 def test_a_site_passing_an_options_expression_is_not_filed_as_no_options():
     """Breakage: sites whose options are an expression (96 in 3.0.7, the
     gpuwm.ad launcher among them) were listed under "no caller options"."""
-    site = {"file": "gpuwm/x.py", "line": 1, "constructor": "cp.RawModule",
+    site = {"file": "gpuwm/x.py", "site": "gpuwm/x.py::build#0",
+            "constructor": "cp.RawModule",
             "options": None, "options_argument_present": True}
-    bare = dict(site, options_argument_present=False, line=2)
+    bare = dict(site, options_argument_present=False,
+                site="gpuwm/x.py::build#1")
     inventory = {"sites": [site, bare]}
-    text = rs.render_tuples(inventory)
-    assert "options computed at run time, not a literal tuple -- `gpuwm/x.py:1`" in text
-    assert "no caller options -- `gpuwm/x.py:2`" in text
+    # Wrapping may break a bullet before its site key; read it as prose.
+    text = " ".join(rs.render_tuples(inventory).split())
+    assert ("options computed at run time, not a literal tuple -- "
+            "`gpuwm/x.py::build#0`") in text
+    assert "no caller options -- `gpuwm/x.py::build#1`" in text
     assert "1 distinct caller-supplied option tuples, and 1 sites whose options" in rs.tuple_lead_in(inventory)

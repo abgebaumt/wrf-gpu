@@ -713,6 +713,9 @@ tests/test_surface_moisture_diagnostic.py
 # layout's, a stale land list after an in-place identity edit, and a [tiles]
 # buffer handed between footprints stepping one footprint's list.
 tests/test_noahmp_compact_layout_gpu.py
+# 3.0.16: a [tiles] buffer that compacted its warm-up surface is bound on a real
+# projection (the geography walk refused every Noah-MP row of tilestream.test_gate).
+tests/test_noahmp_tiles_geography_gpu.py
 
 # ---------------------------------------------------------------------------
 # The cumulus reference family occupies shard 2 at the explicit marker.
@@ -903,6 +906,7 @@ tests/test_rrtmg_sw_layout_identity.py
 # Shared legacy SW tables are uploaded once and read by every member stream:
 # each stream waits on the upload event before its first kernel (K=2 packing).
 tests/test_rrtmg_sw_stream_order.py
+tests/test_dfi_capture_upload_waits.py
 tests/test_rrtmgp_night.py
 tests/test_rrtmgp_mcica.py
 # RTE+RRTMGP edge ring and OLR level (2.9.1): Morrison ring columns radiate
@@ -915,6 +919,10 @@ tests/test_face_mass_fused.py
 # 3.0.8, experimental GPUWM_STAGE_FACE_FLUX: the fused stage face mass gives the
 # default path's ru, rv and Omega words on every boundary kind and singleton axis.
 tests/test_stage_face_fluxes.py
+tests/test_start_lowest_levels.py
+tests/test_tempo_start_numbers.py
+tests/test_graupel_hail_start_numbers.py
+tests/test_unnumbered_fed_mass.py
 tests/test_rk_bookkeeping.py
 tests/test_ruc_constant_cache.py
 tests/test_nest_interp.py
@@ -1056,6 +1064,27 @@ tests/test_satmedmf_workspace_budget.py
 tests/test_satmedmf_workspace_share.py
 # 3.0.8: the default longwave route past 128 layers.
 tests/test_rrtmgp_layer_ceiling_gpu.py
+# 3.0.16: the default SW solver keeps a non-absorbing cloud non-absorbing.
+tests/test_rrtmgp_sw_energy_closure_gpu.py
+# 3.0.16: the experimental preserve merge, adapter kernel against the shared merge.
+tests/test_mynn_radiation_preserve.py
+# 3.0.16: correct-mode MY2, the MYNN column budget; and the two experimental forms, MYNN transport
+# and plumes (GPUWM_MYNN_W30) and the GFS v17 RRTMGP cloud (GPUWM_GFS_RRTMGP_W30).
+tests/test_mynn_column_mass_gpu.py
+tests/test_mynn_w30.py
+tests/test_qv_relaxation_mass.py
+tests/test_wrf_edge_advection.py
+tests/test_micro_w30_switch.py
+tests/test_arwen_plus_gpu.py
+tests/test_cam_lifecycle_gpu.py
+tests/test_cumulus_rain_number.py
+tests/test_gsfcsw_gpu.py
+tests/test_pxlsm_wrf461_parity.py
+tests/test_rrtmg_sw_cuda.py
+# 3.0.16: Thompson's closed limiter, and the number TEMPO's transported ice takes.
+tests/test_thompson_closed_limiter_gpu.py
+tests/test_transported_ice_number.py
+tests/test_gfs_radiation_w30.py
 # The declared rural-drag divergence of the flag_bep arm: the column test
 # (a non-urban column under BEP against urban off) and its WRF-against-WRF
 # record.
@@ -1133,6 +1162,12 @@ tests/test_zadvect_tiled.py
 # compiled Fortran oracle's output words. A modern WW_SPLIT under this
 # identity silently changes the implicit share and the transported fields.
 tests/test_zadvect_legacy.py
+# 3.0.16: fast numerics' IEVA rows (column-mass sign, conservative flux rows) on
+# the same WRF fixture, and the positive-definite final stage on open domains
+# with its opt-in flux-corrected form.
+tests/test_ieva_flux_form.py
+tests/test_open_pd_boundary.py
+tests/test_open_pd_fct.py
 
 # SHARD 1s: A165, WRF's w_crit_cfl (lane 281-w-crit-cfl).  The w_damp
 # kernel held word for word to WRF 4.7.1's compiled w_damp
@@ -1653,6 +1688,8 @@ tests/test_ensemble_neighbourhood_products_gpu.py
 tests/test_longstep_stormscale_gpu.py
 tests/test_rk3_graph_gpu.py
 tests/test_strict_wrf461_seeds_20240521.py
+# 3.0.16: an ensemble member's composite reflectivity is the frame's own, tiled or not; pooled neighbourhood chances.
+tests/test_ensemble_start_reflectivity_gpu.py
 tests/test_multicard_async_health_cfl_gpu.py
 
 # 3.0.14 fixes: a whole gfs_v17 start through build_start beside a glacier on both remap paths, and the binary64
@@ -1849,6 +1886,8 @@ tests/test_p3_lifecycle_gpu.py
 tests/test_p3_nc_lifecycle_gpu.py
 tests/test_p3_nc_state_gpu.py
 tests/test_p3_three_moment_state_gpu.py
+tests/test_tiled_hail_size_gpu.py
+tests/test_tiled_first_step_gpu.py
 tests/test_pbl_boulac_down_sign.py
 tests/test_phy_prep_strict_gpu.py
 tests/test_physics.py
@@ -1971,6 +2010,8 @@ tests/test_ad_gfsv17_sice_host_probe.py
 tests/test_ad_regional_les.py
 tests/test_ad_regional_les_scatter_gpu.py
 tests/test_ad_regional_options.py
+tests/test_ad_regional_precision.py
+tests/test_ad_regional_precision_gpu.py
 tests/test_ad_regional_smag_branches_gpu.py
 tests/test_ad_regional_tables_and_grads_gpu.py
 tests/test_ad_regional_word_tables_gpu.py
@@ -2111,6 +2152,9 @@ tests/test_nextgen_output_cli_cuda.py
 tests/test_nextgen_pet_health_cuda.py
 tests/test_nextgen_reservoir_status_cuda.py
 tests/test_nextgen_runoff_cuda.py
+# 3.0.16: the speed CLI's numerics against the FMA word its compiled kernel writes; it opens the card in a child
+# process the cupy scan cannot see, went unmarked, and failed on CPU legs until it was marked gpu.
+tests/test_nextgen_speed_cli_cuda.py
 tests/test_nextgen_status_cuda.py
 tests/test_nextgen_terrain_status_cuda.py
 tests/test_noah_ua_parity.py
@@ -2177,6 +2221,7 @@ tests/test_snicar_memory.py
 tests/test_solar_scalar_boundary_gpu.py
 tests/test_source_adapters.py
 tests/test_spawn_streaming.py
+tests/test_split_newborn_clock_gpu.py
 tests/test_specified_ring_scalar_update.py
 tests/test_ssib_admission.py
 tests/test_ssib_frame_inventory.py
@@ -2242,6 +2287,13 @@ tests/test_acoustic_nz_tiers.py
 tests/test_ruc_nzs_tier.py
 tests/test_model.py
 tests/test_ensemble_maps_switch.py
+tests/test_ensemble_gust.py
+tests/test_ensemble_percentiles.py
+tests/test_ensemble_percentile_containment_gpu.py
+
+# SHARD 1 (3.0.16): the opt-in physics options' kernels and their derivative
+# gates (docs/physics-options.md): about 30 s on a 16 GB sm_120 card.
+tests/test_physics_options_gpu.py
 
 # SHARD-2-BEGIN
 tests/test_gf_deep_cuda.py

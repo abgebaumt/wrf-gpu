@@ -358,7 +358,10 @@ def test_a_gap_between_two_prints_counts_as_silence(tmp_path):
     )
     step = document["steps"][0]
     assert step["first_output_seconds"] < 0.6
-    assert step["max_silence_seconds"] >= 1.0
+    # The gap is timed between the two lines' arrival, so a late read of the
+    # first under load makes it a little under the 1.0 s sleep (0.998 seen on
+    # a loaded node); what counts is that it passes quiet_seconds.
+    assert step["max_silence_seconds"] >= 0.9
     assert any(flag["code"] == "silent" for flag in step["flags"])
     assert "gap in output" in "".join(f["label"] for f in step["flags"])
 

@@ -52,9 +52,11 @@ def _request(config, inputs, out, products, domain, size, timeidx='all'):
         raise ValueError('put calculation settings either in options or directly in hubwind')
     for obs in extras.get('observations', ()):
         obs['path'] = str(Path(obs['path']).resolve())
+    # No size: the renderer plans each map's canvas from the domain.
+    canvas = {} if size is None else {'width': size[0], 'height': size[1]}
     return {'inputs': [str(Path(p).resolve()) for p in inputs], 'out': str(out.resolve()),
             'options': options if options is not None else config,
-            'products': products, 'domain': domain, 'width': size[0], 'height': size[1],
+            'products': products, 'domain': domain, **canvas,
             'record_selection': str(timeidx), **extras}
 
 
@@ -121,7 +123,7 @@ def render(args):
     if args.engine == 'matplotlib':
         raise ValueError('hubwind products require the native Rust renderer')
     renderer = rendering.require_renderer()
-    size = rendering.parse_size(args.size) or (1200, 900)
+    size = rendering.parse_size(args.size)
     rendering._claim_run_dir(args, args.wrfout)
     try:
         groups = {}
@@ -160,7 +162,7 @@ def render(args):
             manifest = out / f'{label}-hubwind-request.json'
             manifest.parent.mkdir(parents=True, exist_ok=True)
             manifest.write_text(json.dumps(request, indent=2) + '\n', encoding='utf-8')
-            result = rustwx.run_hubwind_renderer(renderer, manifest)
+            result = rustwx.run_hubwind_renderer(renderer, manifest, theme=getattr(args, 'theme', None))
             _publish_hubwind_receipt(out, args, inputs, result)
             undrawn = result.get('undrawn', ())
             print(f"render: {len(result['maps'])} hubwind maps"

@@ -728,7 +728,10 @@ def test_unmarked_source_metadata_bytes_match_the_staged_baseline():
         # gfs-pressure: its horizon is GFS 0.25's own f384 (default-start/arwen:
         # an HRRR start under an earlier GFS run's edges needs leads past f120).
         # gefs: its horizon is the 00Z cycle's f840 (the 06, 12 and 18Z cycles keep f384 by their own ladder).
-        rewritten = {"nam", "rrfs-public", "hrrr-ak", "gfs-pressure", "gefs"}
+        # rap and rap-native: their notes name the 13 km rows of RAP's own grid (3.0.16).
+        # gem-hrdps and gem-rdps: the coverage window of their rotated grids (3.0.16).
+        rewritten = {"nam", "rrfs-public", "hrrr-ak", "gfs-pressure", "gefs",
+                     "rap", "rap-native", "gem-hrdps", "gem-rdps"}
         for adapter in source_adapters():
             if adapter.source_id in rewritten:
                 continue

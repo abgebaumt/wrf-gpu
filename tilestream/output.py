@@ -182,6 +182,7 @@ from typing import Any, Mapping
 import numpy as np
 
 from gpuwm.core.lake import LAKE_HISTORY as _LAKE_HISTORY
+from gpuwm.io.history_layout import THOMPSON_HAIL_SIZE_DIAGNOSTICS
 from gpuwm.state_serialization_contract import STATE_SETUP_ARRAYS
 
 from tilestream import physics_inventory as physinv
@@ -686,6 +687,11 @@ _DIAGNOSTIC_PRODUCERS = {
     "v_ice2": ("scratch", "p3_vmi2"),
     "d_ice2": ("scratch", "p3_di2"),
     "rho_ice2": ("scratch", "p3_rhopo2"),
+    # Hail-aware Thompson (mp_physics = 38): the graupel-hail size rows,
+    # stash_hail_size's scratch slots (gpuwm.io.history_layout
+    # THOMPSON_HAIL_SIZE_DIAGNOSTICS, the writer's own list).  Without them
+    # every [tiles] run of mp 38 refused its first frame.
+    **{name: ("scratch", slot) for name, slot in THOMPSON_HAIL_SIZE_DIAGNOSTICS},
 }
 
 
@@ -768,6 +774,13 @@ def diagnostic_members(obj) -> dict:
     # without a driver bundle. Match the history writer's package selection.
     from gpuwm.io.history_layout import p3_history_diagnostics
     for name, _ in p3_history_diagnostics(obj):
+        producer = _producer_array(obj, name)
+        if producer is not None:
+            members[f"diag/{name}"] = producer
+    # Hail-aware Thompson's size rows, the same way: present exactly when
+    # stash_hail_size has made its slots (prime_lazy_carriers does it before
+    # the store is sized, on the domain and on every tile buffer).
+    for name, _ in THOMPSON_HAIL_SIZE_DIAGNOSTICS:
         producer = _producer_array(obj, name)
         if producer is not None:
             members[f"diag/{name}"] = producer

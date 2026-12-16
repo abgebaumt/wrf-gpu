@@ -1,15 +1,41 @@
-"""Compiler-bound pack codec shared with hex (gpuwm.kernel-pack/v1)."""
+"""Compiler-bound pack codec shared with hex (gpuwm.kernel-pack/v1), and its grouped form (v2).
+
+A v1 row carries its own image, compressed alone (``cubin_xz_base64``, or ``cubin_base64``).  The images of one
+kernel unit are nearly the same from one define tier to the next, and compressed alone they cost that twice over:
+the 3.0.16 default doors need 26.1 MB of images for one compiler that way and 13.7 MB in groups, and the two
+companion wheels have no room for the first.  A v2 pack holds the images in ``groups``: the images of one card
+architecture, kernels of one unit side by side, about :data:`GROUP_RAW_BYTES` before compression, each group
+compressed as one.  A row then names its group, and the offset and length of its image in it (``cubin_group``).
+
+Every row keeps its image's own SHA-256, checked after unpacking (``gpuwm.kernel_aot.Pack``); a group also carries
+the SHA-256 of its compressed bytes.  :func:`image` unpacks one group to read one image and raises ValueError naming
+a group that is missing, damaged or short.  Engines before 3.0.16 refuse a v2 pack by its schema and compile.
+"""
 from __future__ import annotations
 
+import base64
+from collections import OrderedDict
 import hashlib
 import json
 import lzma
 import os
 from pathlib import Path
+import re
 import tempfile
+import threading
 
 SCHEMA = "gpuwm.kernel-pack/v1"
+GROUPED_SCHEMA = "gpuwm.kernel-pack/v2"
 MAX_ENTRIES = 16000
+#: Bytes of images in one group before compression: what reading one image may unpack.  A larger image is a group alone.
+GROUP_RAW_BYTES = 8_000_000
+#: Bytes of unpacked groups kept for the next image: a first run reads the images of one unit one after another.
+GROUP_CACHE_BYTES = 96_000_000
+
+_GROUPS: dict = {}                      # group digest -> its compressed bytes, base64, as the pack file holds them
+_UNPACKED: "OrderedDict[str, bytes]" = OrderedDict()
+_GROUP_LOCK = threading.Lock()
+_GROUP_LOCKS: dict = {}
 
 
 def digest(arguments) -> str:
@@ -105,8 +131,8 @@ def read(path, compiler) -> list[dict]:
 
 
 def _read(path, document, compiler) -> list[dict]:
-    if not isinstance(document, dict) or document.get("schema") != SCHEMA:
-        raise ValueError(f"{path}: not a {SCHEMA} document")
+    if not isinstance(document, dict) or document.get("schema") not in (SCHEMA, GROUPED_SCHEMA):
+        raise ValueError(f"{path}: not a {SCHEMA} or {GROUPED_SCHEMA} document")
     if document.get("compiler") != compiler:
         raise ValueError(f"{path}: built for compiler {document.get('compiler')!r}, "
                          f"this process has {compiler!r}")
@@ -119,16 +145,136 @@ def _read(path, document, compiler) -> list[dict]:
         if not isinstance(arguments, dict) or record.get("sha256") != digest(arguments):
             raise ValueError(f"{path}: an entry does not match its recorded digest")
         rows.append(arguments)
+    if document["schema"] == GROUPED_SCHEMA:
+        groups = document.get("groups")
+        if not isinstance(groups, dict) or not all(isinstance(text, str) for text in groups.values()):
+            raise ValueError(f"{path}: its image groups are missing")
+        with _GROUP_LOCK:
+            _GROUPS.update(groups)
     return rows
 
 
-def write(path, compiler, entries) -> None:
+def _unpacked(name) -> bytes:
+    """Group ``name``'s images, unpacked once while they are kept.  ValueError when it is missing or damaged."""
+    with _GROUP_LOCK:
+        held = _UNPACKED.get(name)
+        if held is not None:
+            _UNPACKED.move_to_end(name)
+            return held
+        text, lock = _GROUPS.get(name), _GROUP_LOCKS.setdefault(name, threading.Lock())
+    if text is None:
+        raise ValueError(f"kernel image group {str(name)[:16]} is not in its pack")
+    with lock:                          # two threads never unpack one group twice; other groups unpack beside it
+        with _GROUP_LOCK:
+            held = _UNPACKED.get(name)
+        if held is not None:
+            return held
+        try:
+            packed = base64.b64decode(text, validate=True)
+        except ValueError as error:
+            raise ValueError(f"kernel image group {name[:16]} is damaged: {error}") from None
+        if hashlib.sha256(packed).hexdigest() != name:
+            raise ValueError(f"kernel image group {name[:16]} is damaged: its bytes do not match its SHA-256")
+        try:
+            held = lzma.decompress(packed)
+        except lzma.LZMAError as error:
+            raise ValueError(f"kernel image group {name[:16]} is damaged: {error}") from None
+        with _GROUP_LOCK:
+            _UNPACKED[name] = held
+            while len(_UNPACKED) > 1 and sum(map(len, _UNPACKED.values())) > GROUP_CACHE_BYTES:
+                _UNPACKED.popitem(last=False)
+        return held
+
+
+def image(row) -> bytes:
+    """One row's image, unpacked, in whichever form its pack holds it.  ValueError names what is wrong with it; the
+    caller still checks the bytes against the row's ``cubin_sha256``."""
+    where = row.get("cubin_group")
+    if where is not None:
+        try:
+            name, offset, length = where["sha256"], int(where["offset"]), int(where["bytes"])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("a kernel image's place in its group is unreadable") from None
+        group = _unpacked(name)
+        if offset < 0 or length <= 0 or offset + length > len(group):
+            raise ValueError(f"kernel image group {name[:16]} is short: it ends before an image its pack lists")
+        return group[offset:offset + length]
+    try:
+        if "cubin_xz_base64" in row:
+            return lzma.decompress(base64.b64decode(row["cubin_xz_base64"], validate=True))
+        return base64.b64decode(row["cubin_base64"], validate=True)
+    except KeyError:
+        raise ValueError("the row holds no kernel image") from None
+    except lzma.LZMAError as error:
+        raise ValueError(f"a kernel image does not unpack: {error}") from None
+
+
+def alone(row) -> dict:
+    """``row`` with its image compressed alone (v1), whatever pack it came from: what the build tools work on."""
+    if "cubin_group" not in row:
+        return row
+    blob = image(row)
+    if hashlib.sha256(blob).hexdigest() != row.get("cubin_sha256"):
+        raise ValueError(f"{row.get('module_key')}: its image failed its digest")
+    return {**{key: value for key, value in row.items() if key != "cubin_group"},
+            "cubin_xz_base64": base64.b64encode(lzma.compress(blob)).decode("ascii")}
+
+
+def _grouped(rows, first):
+    """``rows`` naming their images' places, and the groups: one architecture a group, the rows of ``first`` before
+    the others, then by kernel name, so a run unpacks its own card's images and few others."""
+    images, order = {}, {}
+    for row in rows:
+        name = row["cubin_sha256"]
+        if name not in images:
+            images[name] = image(row)
+            if hashlib.sha256(images[name]).hexdigest() != name:
+                raise ValueError(f"{row.get('module_key')}: its image failed its digest")
+            kernels = re.findall(rb"\.text\.(\w+)", images[name])
+            order[name] = [str(row.get("arch")), True, min(kernels, default=b""), len(images[name]), name]
+        if first is not None and first(row):
+            order[name][1] = False
+    groups, places, members, size = {}, {}, [], 0
+
+    def close():
+        nonlocal members, size
+        if members:
+            packed = lzma.compress(b"".join(images[name] for name in members), format=lzma.FORMAT_XZ, filters=[
+                {"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME, "dict_size": 64 << 20}])
+            key, offset = hashlib.sha256(packed).hexdigest(), 0
+            groups[key] = base64.b64encode(packed).decode("ascii")
+            for name in members:
+                places[name] = {"sha256": key, "offset": offset, "bytes": len(images[name])}
+                offset += len(images[name])
+        members, size = [], 0
+
+    last = None
+    for name in sorted(images, key=order.get):
+        part = order[name][:2]
+        if members and (part != last or size + len(images[name]) > GROUP_RAW_BYTES):
+            close()
+        members.append(name)
+        size += len(images[name])
+        last = part
+    close()
+    plain = ("cubin_group", "cubin_xz_base64", "cubin_base64")
+    return [{**{key: value for key, value in row.items() if key not in plain},
+             "cubin_group": places[row["cubin_sha256"]]} for row in rows], groups
+
+
+def write(path, compiler, entries, *, grouped=False, first=None) -> None:
+    """Write a pack: v1, every image alone, or with ``grouped`` v2 (``first``: which rows' groups come first)."""
     path = Path(path)
     entries = list(entries)
     if len(entries) > MAX_ENTRIES:
         raise ValueError(f"{len(entries)} entries exceed the {MAX_ENTRIES} cap")
-    document = {"schema": SCHEMA, "compiler": compiler,
-                "entries": [{"sha256": digest(row), "arguments": row} for row in entries]}
+    if grouped:
+        entries, groups = _grouped(entries, first)
+        document = {"schema": GROUPED_SCHEMA, "compiler": compiler, "groups": groups}
+    else:
+        entries = [alone(row) for row in entries]       # catalogs of requests hold no image and pass as they are
+        document = {"schema": SCHEMA, "compiler": compiler}
+    document["entries"] = [{"sha256": digest(row), "arguments": row} for row in entries]
     data = (json.dumps(document, sort_keys=True) + "\n").encode("utf-8")
     if str(path).endswith(".xz"):
         data = lzma.compress(data, preset=9 | lzma.PRESET_EXTREME)

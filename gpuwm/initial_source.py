@@ -260,7 +260,9 @@ def _sha(data):
 # edge rows carry water vapour only, as in 3.0.14. Breakage it prevents: the
 # old start silently dropped five species the file carries, and putting the
 # state profile on the adapter row also put the five on every boundary row.
-_INITIAL_STATE_PROFILES = {"rrfs": "rrfs-prslev-2dfld-state-grib2-v1"}
+# RAP's wrfprs carries the same five on its 39 levels (3.0.16, rap13).
+_INITIAL_STATE_PROFILES = {"rrfs": "rrfs-prslev-2dfld-state-grib2-v1",
+                           "rap13": "rap-wrfprs-state-grib2-v1"}
 
 
 def initial_state_profile(source):

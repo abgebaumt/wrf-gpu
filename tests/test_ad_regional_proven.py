@@ -47,11 +47,45 @@ def test_every_family_the_session_loads_is_proven_on_both_architectures_under_bo
             assert set(rec[fam]["proven_with"]["sm_90"]) == {13}, fam
             assert any("sm_90" in c and "1 Dec 2026" in c for c in rec[fam]["checks"]), fam
         assert all(set(rec[fam]["proven_with"][a]) == {12, 13} for a in ("sm_89", "sm_120")), fam
+    for fam in session.FAMILIES:             # the single-precision build (--ad-grad-prec f32) has gates of its own
+        assert proven.single_proven_on(fam) and rec[fam]["single"]["checks"], fam
     files = rec["pbl_sfclay_noah"]["files"]
     for stem in ("sfclay", "ysu_480", "noah_column"):
         for mode in ("tl", "ad"):
             assert f"regional/families/pbl_sfclay_noah/generated/{stem}_{mode}.cu" in files
     assert "regional/families/thompson_mp/generated/thompson_ad_generated.cu" in rec["thompson_mp"]["files"]
+
+
+def test_the_single_precision_record_is_beside_the_double_one_and_is_dropped_with_it(tmp_path, monkeypatch, capsys):
+    """Breakage this prevents: a single-precision build listed as measured on a card whose gates ran on other kernel
+    files.  ``record_proven.py --single`` writes only onto a double record of the files as they are now, and
+    recording the double gates again drops the single entry."""
+    import importlib.util
+    from gpuwm.ad import kernels
+    from gpuwm.ad.regional import proven
+    spec = importlib.util.spec_from_file_location("record_proven", ROOT / "tools/ad/regional/record_proven.py")
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    record = tmp_path / "PROVEN.json"
+    record.write_text(json.dumps({"families": {"diff_lbc": {"proven_on": ["sm_89"], "files": {}}}}), encoding="utf-8")
+    monkeypatch.setattr(proven, "RECORD", record)
+    monkeypatch.setattr(tool, "ROOT", tmp_path)
+    with pytest.raises(SystemExit, match="record its double gates first"):
+        tool.main(["--single", "--arch", "sm_120", "--family", "diff_lbc"])
+    assert tool.main(["--arch", "sm_89,sm_120", "--family", "diff_lbc"]) == 0
+    assert proven.single_proven_on("diff_lbc") == ()
+    assert tool.main(["--single", "--arch", "sm_120", "--family", "diff_lbc", "--checks", "gates"]) == 0
+    assert proven.single_proven_on("diff_lbc") == ("sm_120",) and proven.proven_on("diff_lbc") == ("sm_89", "sm_120")
+    monkeypatch.setattr(kernels, "_UNMEASURED_NOTED", set())
+    monkeypatch.setattr(kernels, "card_arch", lambda: "sm_120")
+    capsys.readouterr()
+    proven.require_single(["diff_lbc"])
+    assert capsys.readouterr().err == ""
+    monkeypatch.setattr(kernels, "card_arch", lambda: "sm_89")
+    proven.require_single(["diff_lbc"])
+    assert "diff_lbc derivative kernels in single precision" in capsys.readouterr().err
+    assert tool.main(["--arch", "sm_89,sm_120", "--family", "diff_lbc"]) == 0
+    assert proven.single_proven_on("diff_lbc") == ()
 
 
 def test_an_unmeasured_architecture_runs_with_one_line(monkeypatch, capsys):

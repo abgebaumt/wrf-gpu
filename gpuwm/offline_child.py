@@ -656,9 +656,9 @@ def resolve_child_device_options(child_config_path, flag_count=None, *,
 def child_envelope_km(spacing_m, seconds):
     """Keep passing storms on fine or subhourly offline child boundaries.
 
-    Shortening the spatial window still takes the minimum across time.
-    A cell crossing a 1.5 km edge between 15-minute samples lost almost
-    all its hail this way. Keep the established coarse hourly protection.
+    A cell crossing a 1.5 km edge between 15-minute samples is resolved by
+    them, and the envelope would drop its hail with the cell.
+    Keep the established coarse hourly protection.
     """
     from gpuwm.ingest.lateral_bc import RING_CELL_SCALE_M
 
@@ -699,11 +699,14 @@ def child_edge_plan(cfg, seconds, *, announce=False, plan=None):
     travel = 20 * seconds
     width = max(3000., 4 * min(cfg.dx, cfg.dy))
     if announce:
-        action = (f"hold cloud and precipitation over {km:g} km ({2*radius+1} columns)"
+        action = (f"cap cloud and precipitation at their median over {km:g} km ({2*radius+1} columns)"
                   if radius else "take the parent's cloud and precipitation linearly (0 km hold)")
         if plan and plan.policy == "steering":
             action = ("use experimental steering to move cloud and precipitation with the wind where travel exceeds "
                       f"core width (0 km hold, tables every {plan.seconds:g} s)")
+        if plan and plan.policy == "auto":
+            action = ("use experimental two-way semi-Lagrangian transport where "
+                      f"travel exceeds core width (0 km hold, tables every {plan.seconds:g} s)")
         print(f"Child edge at {cfg.dx:g} x {cfg.dy:g} m with {seconds:g} s parent "
               f"frames will {action}.", file=sys.stderr, flush=True)
         if travel > width:
@@ -731,11 +734,13 @@ def serve_child_edge(boundaries, cfg, seconds):
     """Measure the actual FP32 outer rows before the first step, once per domain.
 
     Apply a nonzero envelope on the complete edge before any tile slices
-    it. Moments follow the limiting mass frame with the same dilution.
+    it (the root ring's rule,
+    :func:`gpuwm.ingest.lateral_bc.hold_hydrometeor_ring_envelope`). Moments
+    are diluted as their mass is in the same frame.
     """
     from dataclasses import replace
     import sys
-    from gpuwm.ingest.lateral_bc import _erode_along_edge, _outermost_row
+    from gpuwm.ingest.lateral_bc import _median_along_edge, _outermost_row
 
     report = child_edge_plan(cfg, seconds)
     radius = report["radius_columns"]
@@ -772,15 +777,24 @@ def serve_child_edge(boundaries, cfg, seconds):
                     served[i, j] += total
                     continue
                 base = getattr(iv.fields[mass], side)
-                last = base.value + base.tendency*np.float32(duration)
-                low = np.maximum(0, np.minimum(base.value, last))
-                value = _erode_along_edge(low, side, radius, np)
+                length = np.float32(duration)
+                frames = (np.maximum(base.value, 0),
+                          np.maximum(base.value + base.tendency*length, 0))
+                cap = _median_along_edge(0.5*(frames[0].astype('d') + frames[1]),
+                                         side, radius, np).astype(base.value.dtype)
+                kept = tuple(np.minimum(frame, cap) for frame in frames)
                 if name != mass:
-                    moment = table.value + table.tendency*np.float32(duration)
-                    moment = np.maximum(0, np.where(last < base.value, moment, table.value))
-                    value = moment * (value / np.where(low > 0, low, 1))
-                held[side] = SideBoundary(value, np.zeros_like(value))
-                served[i, j] += span*_outermost_row(value, side).sum(dtype='d')
+                    moments = (table.value, table.value + table.tendency*length)
+                    kept = tuple(
+                        np.where(frame > 0, np.maximum(moment, 0)
+                                 * (k / np.where(frame > 0, frame, 1)), 0)
+                        for moment, k, frame in zip(moments, kept, frames))
+                tendency = (kept[1] - kept[0]) / length
+                held[side] = SideBoundary(kept[0], tendency)
+                start = _outermost_row(kept[0], side)
+                end = start + _outermost_row(tendency, side)*np.float32(span)
+                served[i, j] += 0.5*span*(np.maximum(start, 0).sum(dtype='d')
+                                          + np.maximum(end, 0).sum(dtype='d'))
             if held:
                 fields[name] = FieldBoundary(**held)
         intervals.append(replace(iv, fields=fields, ring_prepared=True) if radius else iv)
@@ -829,6 +843,19 @@ def resolve_child_run_config(child_config_path, *, child_levels=None):
     # (adapt_child_acoustics reads it with child_epssm_is_auto).
     cfg = load_config(child_config_path, accept_epssm_auto=True,
                       child_static=True)
+    # On the first relaxed row the Davies stencil's center weight is
+    # fcx + 4*gcx = 9/(5*tau). A full step can reverse an isolated
+    # mismatch above unit weight. This is an advisory, not a CFL limit.
+    if (cfg.specified and cfg.relax_zone > 1
+            and 0 < cfg.relax_timescale_s < 9 * cfg.dt / 5):
+        _warn_resolution_once(
+            f"{child_config_path} sets relax_timescale_s = "
+            f"{cfg.relax_timescale_s:g} s with dt = {cfg.dt:g} s. "
+            "The first relaxed row can overshoot the parent and "
+            "destabilize the child. Check the grid spacing and step "
+            "or set relax_timescale_s = 0 to use ten child steps.",
+            why="The full-step center weight of the boundary relaxation "
+                "exceeds one. The configured time scale is unchanged.")
     # Admission can precede opening the archive. A fine child always
     # defaults to zero, including on this configuration-only route.
     if min(cfg.dx, cfg.dy) < 1500:
@@ -2937,8 +2964,61 @@ class OfflineChildPlacement:
         if self.parent_grid_ratio < 1:
             raise OfflineChildContractError("parent_grid_ratio must be >= 1")
         # Coverage checks include SINT's +-2 donor stencil.
-        for stagger in ("", "x", "y"):
-            self.registration(stagger, wrapper="bdy")
+        try:
+            for stagger in ("", "x", "y"):
+                self.registration(stagger, wrapper="bdy")
+        except ValueError as error:
+            raise ValueError(f"{error}. {self.fit_statement()}") from error
+
+    def start_range(self, axis: str) -> tuple[int, int]:
+        """The 1-based starts along ``axis`` ("i" or "j") the stencil admits.
+
+        The same arithmetic as :func:`gpuwm.core.nest_interp.register_nest`
+        under the boundary wrapper, for the unstaggered and the staggered
+        field along that axis: the child's outermost donor parent cell must
+        keep two parent cells beyond it on each side (WRF sint.F, ior=2).
+        An empty range comes back as ``low > high``.
+        """
+        from gpuwm.core.nest_interp import _wrapper_offset
+
+        ratio = int(self.parent_grid_ratio)
+        n_child, n_parent = ((self.child_nx, self.parent_nx) if axis == "i"
+                             else (self.child_ny, self.parent_ny))
+        low, high = -(10 ** 9), 10 ** 9
+        for staggered in (False, True):
+            nc = int(n_child) + staggered
+            npar = int(n_parent) + staggered
+            offset = _wrapper_offset("bdy", staggered, ratio)
+            first = offset // ratio              # (n1 - 1) // ratio at n1 = 1 + offset
+            last = (nc + offset - 1) // ratio    # at n1 = nc + offset
+            low = max(low, 3 - first)            # donor pos + first - 1 >= 2
+            high = min(high, npar - 2 - last)    # donor pos + last - 1 <= npar - 3
+        return low, high
+
+    def fit_statement(self) -> str:
+        """Which starts fit, and the parent cells to keep on each side."""
+        ratio = int(self.parent_grid_ratio)
+        parts = []
+        margins = []
+        for axis, span, n_parent, low_side, high_side in (
+                ("i", self.child_nx // ratio, self.parent_nx, "west", "east"),
+                ("j", self.child_ny // ratio, self.parent_ny, "south", "north")):
+            low, high = self.start_range(axis)
+            if low > high:
+                need = int(n_parent) + (low - high)
+                parts.append(f"no {axis}_parent_start fits: along {axis} this "
+                             f"child needs a parent of at least {need} cells "
+                             f"(this one has {n_parent})")
+            else:
+                parts.append(f"{axis}_parent_start {low} to {high}")
+            margins.append(f"{low - 1} {low_side}")
+            margins.append(f"{int(n_parent) - (high - 1 + span)} {high_side}")
+        return (f"A {self.child_nx}x{self.child_ny} child at ratio {ratio} in "
+                f"this {self.parent_nx}x{self.parent_ny} parent needs "
+                + " and ".join(parts)
+                + f": at least {', '.join(margins)} parent cells between the "
+                  "child and the parent's edges (two beyond its outermost "
+                  "donor cell for the +-2 SINT stencil)")
 
     def registration(self, stagger: str, *, wrapper: str):
         return register_nest(
@@ -3580,6 +3660,10 @@ def close_child_numbers(target_mp, mixing, fields, *, morr_rimed_ice=1, cfg):
         return None
     masses = {m: mixing[m] for m, _ in pairs if m in mixing}
     numbers = {n: mixing[n] for _, n in pairs if n in mixing}
+    from gpuwm.boundary_fields import graupel_volume_field
+    volume = graupel_volume_field(target_mp)
+    if volume in mixing:
+        numbers[volume] = mixing[volume]
     shape = next(iter(masses.values())).shape if masses else None
 
     def temperature(idx):
@@ -4523,6 +4607,11 @@ def build_offline_lateral_boundaries(
             child_eta_levels=child_eta_levels, child_cfg=child_cfg,
             geography=geography,
         )
+
+    if edge_plan is not None and edge_plan.policy == "auto":
+        from gpuwm.offline_transport import prepare
+        return prepare(contract, placement, child_cfg, edge_plan, interpolate,
+                       backend, spec_bdy_width, spec_zone, relax_zone)
 
     if edge_plan is not None and edge_plan.policy == "steering":
         from gpuwm.offline_edge import prepare_edge

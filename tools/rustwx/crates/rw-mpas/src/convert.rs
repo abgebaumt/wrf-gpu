@@ -1412,6 +1412,7 @@ fn convert_frame_inner(
     let bytes = std::fs::metadata(destination)?.len();
     written.sort();
     written.dedup();
+    absent = crate::fieldmap::missed(absent);
     absent.sort();
     absent.dedup();
     Ok(EmittedFrame {

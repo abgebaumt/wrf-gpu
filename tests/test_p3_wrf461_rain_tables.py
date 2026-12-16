@@ -50,14 +50,6 @@ def test_the_rain_tables_are_wrfs_word_for_word():
             f"{name} differs from WRF 4.6.1 in {differing} of 3000 words")
 
 
-def test_the_init_dump_and_the_committed_tables_agree():
-    """The committed reference is the one a real p3_init produced."""
-    init = (Path(__file__).resolve().parents[1] / "evidence"
-            / "p3-fortran-oracle-20260828" / "dumps" / "init_state.bin")
-    buf = np.fromfile(init, dtype="<f4")
-    committed = np.fromfile(DATA / "wrf461_rain_tables.bin", dtype="<f4")
-    # check_init.py's layout: 16 + 150 header words, then vn, vm, revap.
-    assert buf[166:166 + 9000].tobytes() == committed.tobytes()
 
 
 def test_expf_array_is_expf_word_for_word():

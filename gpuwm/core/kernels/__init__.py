@@ -700,6 +700,10 @@ def _extra_header_text(name: str, kernel_dir: Path = _KDIR, *, fast_libm: bool |
             parts.append(read_table_header(path))
         else:
             header_text = path.read_text(encoding=_ENCODING)
+            if header == "thompson_aerosol_common.cuh":
+                from gpuwm.core import micro_w30, thompson_closed
+                if micro_w30.enabled() or thompson_closed.enabled():
+                    header_text = thompson_closed.patched(header, header_text)
             if use_fast_libm and header == "noahmp_leaves.cu":
                 from gpuwm.core import regional_speed
                 header_text = regional_speed.rewrite_noahmp_fast_libm(header_text)
@@ -863,11 +867,25 @@ def _unit_text(name: str, kernel_dir: Path = _KDIR, *, fast_libm: bool | None = 
         default_path = Path(kernel_dir) / f"{name}_default.cu"
         if default_path.is_file():
             unit_path = default_path
-    source = edit_kernel_source(
-        name, unit_path.read_text(encoding=_ENCODING))
+    unit = unit_path.read_text(encoding=_ENCODING)
+    from gpuwm.core import micro_w30, thompson_closed
+    if unit_path.name in thompson_closed.DIFF_UNITS or unit_path.name in micro_w30.DIFF_UNITS:
+        # Thompson's closed limiter (default in fast numerics, gpuwm.core.thompson_closed) and
+        # GPUWM_MICRO_W30=1 (experimental, opt-in, built on the closed form), both applied in
+        # memory; the ordinary file is unchanged and is what strict numerics compiles.
+        w30 = micro_w30.enabled()
+        if w30 or thompson_closed.enabled():
+            unit = thompson_closed.patched(unit_path.name, unit)
+        if w30:
+            unit = micro_w30.patched(unit_path.name, unit)
+    source = edit_kernel_source(name, unit)
     if use_fast_libm and source_name == "mynn_pbl":
         from gpuwm.core import regional_speed
         source = regional_speed.rewrite_mynn_pbl_fast_libm(source)
+    elif source_name == "mynn_pbl":
+        # GPUWM_MYNN_W30=1 (experimental, opt-in): its own transport and plume kernels.
+        from gpuwm.core import mynn_w30
+        source = mynn_w30.unit_source(source)
     elif use_fast_libm and source_name == "acoustic":
         from gpuwm.core import regional_speed
         source = regional_speed.rewrite_acoustic_fast_libm(source)
@@ -877,6 +895,17 @@ def _unit_text(name: str, kernel_dir: Path = _KDIR, *, fast_libm: bool | None = 
     if name == "slab":
         from gpuwm.numerics import is_strict
         source = f"#define GPUWM_SLAB_STRICT {int(is_strict())}\n" + source
+    if name == "ruc":
+        # The arm this process runs of each of the file's two guards; with
+        # neither on, the text compiled before they existed.
+        from gpuwm.core.ruc_tier import resolve_ruc_guards
+        source = resolve_ruc_guards(source)
+    if name == "mynn_surface":
+        # gsl_wrf39's z/L search: solved where the fork gives up, in a fast
+        # run only (no text added otherwise, so every other image is as before).
+        from gpuwm.core.mynn_surface import zolri_solve_enabled
+        if zolri_solve_enabled():
+            source = "#define MYNN_ZOLRI_SOLVE 1\n" + source
     if name == "ishmael":
         if ENABLED:
             from gpuwm.wrf_exact import referee_glibc

@@ -67,8 +67,8 @@ use std::path::{Path, PathBuf};
 pub use rustwx_products::viewer::{display_exponent, grams_per_kilogram, scaled_units};
 
 use rustwx_render::{
-    ColorScale, CoreField2D, CoreGridShape, CoreLatLonGrid, CoreProductKey, DiscreteColorScale,
-    ExtendMode, MapRenderRequest, MeshCell, MeshCellsLayer, PngWriteOptions, ProductVisualMode,
+    ColorScale, CoreField2D, CoreGridShape, CoreLatLonGrid, CoreProductKey,
+    MapRenderRequest, MeshCell, MeshCellsLayer, PngWriteOptions, ProductVisualMode,
     ProjectedDomain, ProjectedMapBuildOptions, RenderTheme, build_projected_map_with_options,
     map_frame_aspect_ratio_for_mode, project_geographic_points_with_options,
     project_geographic_rings_with_options,
@@ -745,6 +745,8 @@ pub struct MeshRenderConfig<'a> {
     /// A directory of the other leg's frames, or a single file.
     pub reference: Option<&'a Path>,
     pub labels: (String, String),
+    /// The canvas in pixels, or `rw_wrfbatch::panel::PLANNED` for both: a canvas planned from the mesh's own
+    /// projected shape (or the requested window's), as every other map of a run is.
     pub width: u32,
     pub height: u32,
     pub source_label: String,
@@ -834,10 +836,11 @@ pub fn render_mesh_products(
         .map_err(|err| format!("create {}: {err}", config.out_dir.display()))?;
 
     let bounds = config.bounds.unwrap_or_else(|| config.grid.bounds());
+    let (width, height) = mesh_canvas(config, bounds)?;
     let target_ratio = map_frame_aspect_ratio_for_mode(
         ProductVisualMode::FilledMeteorology,
-        config.width,
-        config.height,
+        width,
+        height,
         true,
         true,
     );
@@ -939,6 +942,7 @@ pub fn render_mesh_products(
                     &placeholder_domain,
                     &resolved,
                     bounds,
+                    (width, height),
                     &slug,
                 )
             })();
@@ -957,6 +961,31 @@ pub fn render_mesh_products(
     Ok((rendered, failed))
 }
 
+/// The pass's canvas: the asked pixels, or one planned from the drawn window's projected shape and registered, so
+/// every panel of the pass is laid out on it.
+fn mesh_canvas(config: &MeshRenderConfig<'_>, bounds: (f64, f64, f64, f64)) -> Result<(u32, u32), String> {
+    use rw_wrfbatch::panel::PLANNED;
+    if (config.width, config.height) != (PLANNED, PLANNED) {
+        return Ok((config.width, config.height));
+    }
+    let mut domain = ProjectedMapBuildOptions::from_bounds(bounds, 1.0).domain;
+    domain.fit_to_target_aspect = false;
+    let drawn = rustwx_render::build_projected_domain(
+        &config.grid.lat_cell_deg,
+        &config.grid.lon_cell_deg,
+        &domain,
+    )
+    .map_err(|err| format!("plan the mesh canvas: {err}"))?;
+    let aspect = (drawn.extent.x_max - drawn.extent.x_min) / (drawn.extent.y_max - drawn.extent.y_min);
+    let (class, scale) = match rustwx_render::layout_mode() {
+        rustwx_render::LayoutMode::Auto { class, scale } => (class, scale),
+        rustwx_render::LayoutMode::Fixed => (rustwx_render::SizeClass::Standard, 1.0),
+    };
+    let plan = rustwx_render::LayoutTable::builtin().plan_map(aspect, class, scale);
+    rustwx_render::register_canvas_plan(plan);
+    Ok((plan.canvas_w, plan.canvas_h))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_one(
     product: &MeshProduct,
@@ -970,6 +999,7 @@ fn render_one(
     placeholder_domain: &ProjectedDomain,
     resolved: &rustwx_render::georeference::ResolvedProjection,
     bounds: (f64, f64, f64, f64),
+    (width, height): (u32, u32),
     slug: &str,
 ) -> Result<PathBuf, String> {
     let boundary = config.grid.boundary_mask.as_deref();
@@ -1033,7 +1063,9 @@ fn render_one(
 
     let category = mesh_category_style(product, &band);
     let scale = if product.difference {
-        diverging_scale(finite_min.abs().max(finite_max.abs()))
+        let values: Vec<f32> = cells.iter().filter_map(|cell| cell.value).map(|value| value as f32).collect();
+        let named_reach = product.range.map(|_| finite_min.abs().max(finite_max.abs()));
+        mesh_difference_scale(&product.field, &display_units, &values, named_reach)?
     } else if let Some(style) = category.as_ref() {
         style.scale.clone()
     } else {
@@ -1077,8 +1109,8 @@ fn render_one(
 
     let labels = (config.labels.0.as_str(), config.labels.1.as_str());
     let mut request = MapRenderRequest::from_core_field(field, scale);
-    request.width = config.width;
-    request.height = config.height;
+    request.width = width;
+    request.height = height;
     request.visual_mode = ProductVisualMode::FilledMeteorology;
     request.title = Some(product.title(&display_units, labels));
     request.cbar_tick_step = None;
@@ -1233,47 +1265,26 @@ fn mesh_band(
     }
 }
 
-/// A zero-centred diverging scale over `max_abs`, on the theme's diverging
-/// ramp when it names one.
+/// The colour bar of a mesh difference: the one every other difference map
+/// has (`rustwx-render/data/difference.json`), so it is fitted to the 99th
+/// percentile of the cells' differences rather than to the largest one, the
+/// band on each side of zero is neutral, and both sides read alike.  A range
+/// named in the product (`@LO..HI`) sets the bar's reach instead.
 ///
-/// The one ramp a difference panel invents, and therefore one of the two a
-/// theme may replace wholesale.  Symmetric by construction: a difference
-/// plot whose zero is not the ramp's midpoint reports a sign that is not
-/// there.
-pub fn diverging_scale(max_abs: f64) -> ColorScale {
-    const BANDS: usize = 16;
-    const FALLBACK: [[u8; 3]; 9] = [
-        [5, 48, 97],
-        [33, 102, 172],
-        [67, 147, 195],
-        [146, 197, 222],
-        [247, 247, 247],
-        [244, 165, 130],
-        [214, 96, 77],
-        [178, 24, 43],
-        [103, 0, 31],
-    ];
-    let span = nice_ceiling(max_abs);
-    let levels: Vec<f64> = (0..=BANDS)
-        .map(|index| -span + 2.0 * span * index as f64 / BANDS as f64)
-        .collect();
-    let colors = rustwx_render::active_theme()
-        .diverging_colors(BANDS)
-        .unwrap_or_else(|| {
-            rustwx_render::theme::resample(
-                &FALLBACK
-                    .iter()
-                    .map(|[r, g, b]| rustwx_render::Rgba::with_alpha(*r, *g, *b, 255))
-                    .collect::<Vec<_>>(),
-                BANDS,
-            )
-        });
-    ColorScale::Discrete(DiscreteColorScale {
-        levels,
-        colors,
-        extend: ExtendMode::Both,
-        mask_below: None,
-    })
+/// `values` and `named_reach` are in the units the bar is labelled in.
+pub fn mesh_difference_scale(
+    field: &str,
+    units: &str,
+    values: &[f32],
+    named_reach: Option<f64>,
+) -> Result<ColorScale, String> {
+    use rustwx_render::difference::{DifferenceTable, difference_scale, half_range};
+    let table = DifferenceTable::active().map_err(|err| err.to_string())?;
+    let reach = match named_reach {
+        Some(reach) => nice_ceiling(reach),
+        None => half_range(table, field, units, values).0,
+    };
+    Ok(ColorScale::Discrete(difference_scale(table, reach)))
 }
 
 /// `(YYYYMMDD, HH, YYYYMMDD_HHMMSS)` from a valid-time label, for the output
@@ -1399,16 +1410,37 @@ mod tests {
         assert_eq!(normalize_longitude(190.0), -170.0);
     }
 
+    /// The bar of 1,000 small rain differences and one large one: fitted to the small ones, neutral at zero, the same
+    /// on both sides. Before, the one large cell set the reach, and the bar was pale blue just below zero and near
+    /// white just above it.
     #[test]
-    fn the_diverging_scale_is_symmetric_about_zero_on_a_nice_step() {
-        let ColorScale::Discrete(scale) = diverging_scale(0.00083) else {
+    fn a_mesh_difference_has_the_bar_every_difference_map_has() {
+        let mut values: Vec<f32> = (0..1000).map(|cell| if cell % 2 == 0 { 0.9 } else { -0.9 }).collect();
+        values.push(-20.4);
+        let ColorScale::Discrete(scale) = mesh_difference_scale("rainnc", "mm", &values, None).unwrap() else {
             panic!("a discrete scale");
         };
-        assert_eq!(scale.levels.len(), 17);
-        assert!((scale.levels[0] + 0.001).abs() < 1.0e-12, "{:?}", scale.levels[0]);
-        assert!((scale.levels[16] - 0.001).abs() < 1.0e-12);
-        let middle = scale.levels[8];
-        assert!(middle.abs() < 1.0e-12, "the midpoint is zero, not {middle}");
+        assert_eq!((scale.levels[0], scale.levels[5], scale.levels[10]), (-1.0, 0.0, 1.0));
+        for style in [rustwx_render::StaticPlotStyle::OperationalFast, rustwx_render::StaticPlotStyle::Default] {
+            let cmap = rustwx_render::build_colormap(
+                &ColorScale::Discrete(scale.clone()),
+                rustwx_render::ColormapBuildOptions {
+                    render_density: style.render_density(Default::default()),
+                    legend: Default::default(),
+                },
+            );
+            let neutral = rustwx_render::Rgba::new(247, 247, 247);
+            assert_eq!(cmap.map(0.0), neutral);
+            let reach = |sign: f64| (1..=1000).take_while(|part| cmap.map(sign * 1.0e-3 * f64::from(*part)) == neutral).count();
+            assert!(reach(1.0) > 50 && reach(1.0).abs_diff(reach(-1.0)) <= 1, "{} {}", reach(-1.0), reach(1.0));
+            let bar = cmap.legend_colors_for_display();
+            assert_eq!((bar.len(), bar[4], bar[5]), (10, neutral, neutral));
+        }
+        // A named range is the reach asked for.
+        let ColorScale::Discrete(named) = mesh_difference_scale("rainnc", "mm", &values, Some(20.0)).unwrap() else {
+            panic!("a discrete scale");
+        };
+        assert_eq!((named.levels[0], named.levels[10]), (-20.0, 20.0));
         assert_eq!(nice_ceiling(0.0), 1.0);
         assert_eq!(nice_ceiling(3.0), 5.0);
         assert_eq!(nice_ceiling(12.0), 20.0);

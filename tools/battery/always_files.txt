@@ -99,9 +99,10 @@ tests/test_shipped_acknowledgement_justifications.py
 tests/test_evidence_axes.py
 
 # The FTZ receipt family: the receipt, the census it must agree with, and
-# the prose derived from it.  route_inventory.json pins a file:line and the
-# exact source text for every cupy kernel-construction site, and only
-# test_ftz_route_inventory.py regenerates it.  This is the family the audit
+# the prose derived from it.  route_inventory.json pins every cupy
+# kernel-construction site by file, qualified name and ordinal, with a hash
+# of the call's own source, and only test_ftz_route_inventory.py regenerates
+# it.  This is the family the audit
 # proved a depth-0, depth-1 AND depth-2 selector all miss on 6e9c690f0 --
 # precisely: the gate imports its own GENERATOR (tools/ftz_receipt/), so
 # touching that selects it, but it has no edge to the gpuwm/core/ kernel

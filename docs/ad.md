@@ -259,6 +259,14 @@ offered kernel does not name both architectures. `tools/ad/reach_table.py` wrote
 the reach work's sweep; its refusal reasons are from that sweep's generator, and only the offered
 kernels were checked again on the merged one.
 
+## The opt-in physics options (experimental)
+
+`gpuwm adjoint-test --kernels --physics-options` runs the gates on the kernels of
+`pbl3d_opt`, `cloud_shadow_3d` and `p3_wet_ice_refl`, and the dot test of the
+whole shadow operator, on a storm built by `gpuwm.ad.physics_options`
+([Physics options](physics-options.md)). Their generated kernels stand beside the
+self-test's in `kernels/generated/`.
+
 ## The launch observer
 
 `gpuwm.core.launch_observer` holds one slot, empty by default. The kernel loaders pass each handle

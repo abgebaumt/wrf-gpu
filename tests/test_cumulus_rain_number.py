@@ -18,6 +18,7 @@ try:
     cp.cuda.runtime.getDeviceCount()
 except Exception:  # pragma: no cover - CPU-only host
     pytest.skip("needs a CUDA device", allow_module_level=True)
+pytestmark = pytest.mark.gpu
 
 import gpuwm.wrf_exact
 from gpuwm.core import constants as c

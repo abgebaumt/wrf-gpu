@@ -1142,6 +1142,28 @@ class _BandTable:
         self.copy_kernel()((self.grid_x, n), (256,), (device,), stream=stream)
 
 
+def settle_new_buffers(devices) -> None:
+    """Let every card finish what it has queued before buffers just built are used.
+
+    THE BREAKAGE THIS PREVENTS.  CuPy hands a freed block out again at once,
+    because the next kernel on the SAME stream runs after the last one that
+    used it.  A seam's buffers and pointer tables are allocated on whatever
+    stream is current and used on the copy and unpack streams, which do not
+    wait for that one.  The exchange between RK stages and the radiation halo
+    build theirs inside a rank's step, so a table could lie in a block the
+    rank's queued Kain-Fritsch kernel still had to write: the halo copy then
+    followed pointers of 0 and 3600.0 (a convective time scale), and the run
+    stopped on an illegal memory access or took a few wrong halo cells.  Seen
+    with two slabs on one card, once an earlier run had left the pool full of
+    blocks to hand out.  Called once per build, while no rank is launching.
+    """
+    import cupy as cp
+
+    for dev in dict.fromkeys(int(dev) for dev in devices):
+        with cp.cuda.Device(dev):
+            cp.cuda.runtime.deviceSynchronize()
+
+
 class _SeamChannel:
     """Staging buffers plus the pack/transfer/unpack for one seam band."""
 

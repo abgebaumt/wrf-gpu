@@ -122,9 +122,9 @@ def discover_checkpoint_sets(outdir) -> list[CheckpointSet]:
 #: :data:`DEFAULT_KEEP_CHECKPOINTS`.  0 keeps every set; on ``go`` that is
 #: ``--keep-checkpoints 0``.  A downscaled child reads it too, and keeps
 #: :data:`DEFAULT_KEEP_CHECKPOINTS` when it is unset
-#: (:func:`gpuwm.offline_child_run.child_checkpoint_retention`), because a
-#: child is re-run rather than resumed and the next downscale binds to its
-#: newest set.
+#: (:func:`gpuwm.offline_child_run.child_checkpoint_retention`): ``gpuwm
+#: downscale --restart latest`` and the next downscale both read its newest
+#: set.
 KEEP_CHECKPOINTS_ENV = "GPUWM_KEEP_CHECKPOINTS"
 
 #: The sets a run-plan, go or downscale run keeps unless told otherwise.  One is
@@ -777,8 +777,10 @@ def offline_child_resume_refusal(child: OfflineChildRun) -> str:
     the parent's own cadence, the child-grid surface seed.  All of it is
     ``gpuwm downscale``'s preparation; ``gpuwm run`` has none of it and
     would integrate the child's root with no lateral forcing at all.
-    ``gpuwm downscale`` carries no continuation flag either, so a child
-    is re-run rather than continued.
+    ``gpuwm downscale --restart`` is the door that continues a stopped
+    child from its own checkpoint (:mod:`gpuwm.offline_child_resume`), so
+    a child with a checkpoint of its own is sent there, and one without
+    is re-run.
 
     The way out depends on what the directory holds, and the reading
     that decides it is the report's VERDICT, never the report's
@@ -812,10 +814,21 @@ def offline_child_resume_refusal(child: OfflineChildRun) -> str:
             "and only `gpuwm downscale` prepares that forcing.")
         if child.failure:
             stopped += f"  Its report.json says why:  {child.failure}"
+        own = [item for item in discover_checkpoint_sets(outdir)
+               if len(item.members) == 1]
+        if own:
+            # The child's own checkpoints: `gpuwm downscale --restart`
+            # continues it into this folder (gpuwm.offline_child_resume).
+            remedy = (
+                "\n  remedy: continue it with the `gpuwm downscale` command "
+                f"that started it, adding  --restart latest  (--out {outdir}; "
+                f"its newest checkpoint is {own[0].handle.name})")
+        else:
+            remedy = ("\n  remedy: run `gpuwm downscale` again with the "
+                      "same arguments and a fresh --out (it wrote no "
+                      "checkpoint of its own to continue from)")
         action = (
-            stopped
-            + "\n  remedy: run `gpuwm downscale` again with the "
-              "same arguments and a fresh --out"
+            stopped + remedy
             + (f", or draw the {frames} frame(s) already written:  {draw}"
                if frames else "."))
     return layered(
@@ -825,10 +838,11 @@ def offline_child_resume_refusal(child: OfflineChildRun) -> str:
         "declares.  A downscaled child declares neither of the two things "
         "it actually runs on: its initial state is interpolated out of "
         "the parent history archive and its lateral boundaries are built "
-        "from the parent frames, both by `gpuwm downscale`, which has no "
-        "flag that continues a child from its own checkpoint.  The "
-        "checkpoints in this directory are still real and still useful: "
-        "they are what the NEXT downscale reads as parent evidence.  On a "
+        "from the parent frames, both by `gpuwm downscale`, so it is "
+        "`gpuwm downscale --restart` that continues a child from its own "
+        "checkpoint: it prepares that forcing again and restores the "
+        "checkpoint into it.  The checkpoints in this directory are also "
+        "what the NEXT downscale reads as parent evidence.  On a "
         "shell that does not expand a pattern for a native command "
         "(PowerShell), name the frames instead of the wrfout_d* above.")
 

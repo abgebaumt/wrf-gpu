@@ -1,5 +1,263 @@
 # Changelog
 
+## 3.0.16 (2026-12-16)
+
+New:
+- Experimental, opt-in: `GPUWM_OPEN_PD_FCT=1` moves moisture, scalars and tracers across radiative-open domains by one
+  flux-corrected step, in which no cell pays more than it holds. docs/public/CONFIGURATION.md, `moist_adv_opt`.
+- Experimental, opt-in: `GPUWM_MICRO_W30=1` rewrites the limiting and sedimentation of TEMPO (`mp_physics = 900`) and
+  the sedimentation of classic Thompson (8). docs/manual/03-physics.md, "Mass and ice number".
+- Experimental, opt-in: ArWen+ (`ARWEN_PLUS=1` or `--arwen-plus`), fused fast paths for one domain on one card with
+  the HRRR family's physics: model stepping 1.96 times faster on three 1 km cases, on one 32 GB card of compute
+  capability 12.0. Others are refused. docs/arwen-plus.md.
+- Experimental, opt-in: in `[shared]`, `cloud_shadow_3d = 1` puts cloud shadows where the sun throws them; `pbl3d_opt
+  = 1` feeds horizontal shear to MYNN's turbulence; `p3_wet_ice_refl = 1` adds melting-ice liquid to P3 reflectivity.
+  docs/physics-options.md.
+- Experimental, opt-in: ensemble percentile maps. `--products all,percentile` adds member percentiles of the rain
+  windows, rain total, 10 m wind and gust; `GPUWM_ENSEMBLE_PERCENTILES=10,50,90` picks the levels.
+  docs/public/ENSEMBLE.md, "Percentile maps".
+- Experimental, opt-in: `gpuwm render RUN --compare mrms,hrrr --strip` draws the observations, the reference and the
+  run as one picture with one map size and one colour scale. docs/render-output-layout.md.
+- Experimental, opt-in: `gpuwm export-awips RUN --out DIR` writes simulated dual-polarisation radar, hail size and
+  precipitation type as CF NetCDF and GRIB2 with AWIPS II localisation files, not yet loaded into AWIPS II.
+  docs/awips-export.md.
+- A hex conversion carries P3's rime mass and volume (`QIR`, `QIB`) where the history has them; other conversions are
+  the same bytes.
+- Experimental, opt-in: `gpuwm ensemble-products --members LIST.json --neighbourhood 20,40` adds the chance of
+  reflectivity, rain and updraft-helicity events within 20 or 40 km, and `--heavy-rain` the chances of heavy hourly
+  and storm-total rain. docs/public/ENSEMBLE.md.
+- Experimental: `rap13` (RAP 13 km pressure levels, with condensates) and `rap-native-na` (50 hybrid levels with
+  vertical velocity, condensates and numbers, from 2021-04-26) are sources for `gpuwm domain`, `fetch` and `go`.
+  docs/public/SOURCES.md.
+- Experimental, opt-in: `ruc_snow_closure = true` in `[shared]` (RUC only) solves snow and soil temperatures together,
+  with one skin per cell that stays at or below 0 C while snow lies. docs/public/CONFIGURATION.md.
+- Experimental, opt-in: `GPUWM_GFS_V17_OCEAN_CHECK=FILE` writes the coupled ocean's and sea ice's ranges after every
+  coupling and stops the run at the first value that is not finite or that no ocean can hold. docs/gfs-v17.md.
+- Experimental, opt-in: `gpuwm verify-ensemble` scores any ensemble and its baselines (HRRR, RRFS, the REFS recipe,
+  archived HREF members) by lead hour against ASOS, soundings, buoys, MRMS and GLM, in Rust (`rw_verify
+  --ensemble-score`). docs/verify-ensemble.md.
+- Experimental, opt-in: the regional adjoint's derivative in single precision, for cards slow in double: `--ad-grad-prec
+  f32` on `gpuwm sensitivity` and `gpuwm adjoint-test`, `precision="f32"` in Python. Off, gradients and forecasts are the
+  same bytes. docs/adjoint.md.
+- `gpuwm run --met-em DIR --tiles on|auto` streams met_em domains through host memory a tile at a time, as `gpuwm
+  downscale --tiles` does; `--tiles-vram-gib` bounds the card memory it plans with. docs/public/WRF-INPUTS.md.
+- `gpuwm downscale ... --restart latest` continues a stopped child from its newest checkpoint in the same folder; the
+  frames are the unbroken child's, bit for bit. docs/public/DOWNSCALE.md.
+- Experimental, opt-in, off by default: storm-motion child transport (`--child-transport auto`), a rain sixth-order
+  filter bypass, sound steps per domain, along-edge advection between WRF boundary times, vapor relaxation at step-start
+  mass. docs/public/DOWNSCALE.md.
+
+Fixed:
+- **The regional adjoint differentiates the radiation through its gas-table bound.** Since 3.0.8 layer temperature and
+  pressure left its tape there: surface longwave had no derivative, and skin-temperature gradients came out about 5 %
+  low. Forecasts are unaffected.
+- The solar declination is one correctly rounded word on every host; a host-dependent float32 arcsine could part a run
+  from itself on another machine.
+- **`python -m tilestream.test_gate` runs its Noah-MP rows again.** From 3.0.12 a tile buffer's warm-up step left a
+  compacted land-column list the geography check refused, failing 15 checks; `gpuwm go` forecasts with `[tiles]` were
+  unaffected.
+- **A column store's surface section is made on every core, with the same bytes.** `rw_soundings --columns`: a 12 km
+  frame's section took 0.84 s on 24 threads, now 0.32 s.
+- **Legacy RRTMG's memory price follows the kernels the run takes.** Fused kernels were priced as unfused: a 150 x 150
+  x 49 run was charged 10.01 GiB for its 5.32 GiB peak.
+- **The regional adjoint records and differentiates the Thompson limiter a forecast runs,** from the `gpuwm` commands,
+  Python and PyTorch; it kept WRF's. docs/adjoint.md.
+- **ERA5 runs over steep ground keep the terrain step limit.** They ran uncapped, and one went non-finite. A domain
+  with no wind reading names what it lacks. A run whose step this changes starts again: its older checkpoints are
+  refused.
+- **`gpuwm go --source rrfs-ens` composes one valid time per process, as many as memory holds.** A 200 x 160 3 km
+  member peaked at 45 GiB; now 14 GiB on a 30 GB host.
+- **A companion member prepared as posted (`gpuwm prep --as-posted`, posted ensemble captures) composes one lead per
+  process.** Its batches each held the companion's whole window, and the seal refused them.
+- **A digital-filter start on YSU or MYNN holds one work array per shape on the card.** 60 steps of a 113 x 113 domain
+  held 2.8 GiB, now 0.35 GiB.
+- **A nested `[tiles]` run with `mode = "on"` plans inside `vram_budget_bytes`.** The nest's coupling tables were left
+  out of its plan, so some budgets were refused that a smaller one ran in.
+- **Thompson graupel-hail (`mp_physics = 38`) runs with `[tiles]` on.** Every such run refused at its start: the
+  tiles did not carry `GRAUPEL_MVD`, `GRAUPEL_MVD_MAX` or `GRAUPEL_DENSITY`. Its history is now the resident run's, byte
+  for byte.
+- **A P3 run with `[tiles]` on is the resident run again** for P3 and spectral bin: 10 m wind was up to 4.5 m/s off at
+  1 h, and P3 52 stopped.
+- **`nam218` reads NAM analyses from 2017-03-21 12Z to NAM's last run, 2026-11-03 06Z**, which were refused; a window
+  across 2017-03-21 12Z, where NAM's terrain changed, is refused before the download. docs/public/SOURCES.md.
+- The date chooser answers for the two GEFS v11 archives. Each has ended, and every date of it was refused.
+- `gpuwm domain` checks a plan against the Canadian `gem-hrdps` and `gem-rdps` grids. A domain outside them was refused
+  only after the cycle had been downloaded and decoded.
+- Runs sharing a kernel cache could wait for ever on a stopped run, or on a helper of a killed or finished one.
+  Such a lock is taken over; any other wait ends at 30 min with one line (`GPUWM_KERNEL_LOCK_WAIT`).
+- `gpuwm suite` no longer halts a job for its receipts when an older completed receipt could be deleted instead: a file
+  written while the suite was deleting old ones could stop the job.
+- **`gpuwm go --data-dir DIR` never moves a file it finds in DIR.** Matching files are used, others are named and left
+  in place, and the run's own files go in a `request-*` folder.
+- **`dfi_opt = 1` runs its digital filter on one-domain `gpuwm go`, the HRRR route and legacy RRTMG.** Only 1 is
+  supported: 2 and 3 are refused before the run starts. `[devices]`, `--stream-init store` and the ensemble
+  member loop refuse it. On one domain the filter now waits for its own tables before it starts.
+- `gpuwm hydro calibrate` now waits for each iteration's parameters and the gauge list to reach the card before it
+  reads them.
+- **A forecast started from one source inside and another at its edges no longer stops with exit 1.** On the GPU,
+  `gpuwm go` and `--roster` members with sources of different level counts (HRRR inside, GFS outside) failed to seal
+  the prepared cache, after the whole forecast when it ran beside the preparation, and a member ran again. A
+  preparation admitted again on a new price now keeps the vertical routes it took before.
+- `gpuwm prep --dry-run` downloads nothing: it names the aerosol climatology the run stages, as `gpuwm go --dry-run`
+  does. It downloaded the 225 MB file and, offline, stopped.
+- **P3 no longer turns convective ice into giant particles:** numberless convective, start and boundary mass takes the
+  cold-start number (ice cells over 10 mg: 83 percent, now 1). `physics.mode = "exact"` keeps WRF's arithmetic.
+- **A gpuwm-hex start for P3 keeps the analysis's snow and graupel** (99.5 percent of an HRRR start's frozen water
+  over storms was dropped): `rw_mpas_init --augment-init` puts them into P3's rimed ice.
+- **A `--cf` product with its own class edges is drawn in those classes,** fire maps and `--cf-table` rows alike; fuel
+  moisture maps draw dry fuel red, and fire maps leave masked water blank. docs/cf-diagnostic-rendering.md.
+- **A map drawn at a fixed `--size` shows the whole domain when its grid is turned on the map**; a 1,200 km domain was
+  cut to its northern half.
+- **Fire maps from `python -m gpuwm.fire_danger_state` leave the sea and lakes blank**: `spinup` fetches ERA5's land
+  mask once (0.2 MB); `run` keeps its inputs' mask or takes `--land-mask FILE.nc`. Index values are unchanged.
+- **Maps fill their picture on every door.** With no `--size`, a map's canvas follows the domain; `--size 1200x900`
+  gives the old one for `--compare`, `--cf`, mesh and hub-height maps. Hub-height maps take `--theme`.
+  docs/render-output-layout.md.
+- **Difference maps name the field they subtract, and read alike on both sides of zero:** rain up to 0.01 in lower is
+  neutral, as 0.01 in higher was, hex `meshdiff:` maps included. docs/render-output-layout.md.
+- **A resumed run's maps keep the run's colour scales and its rain maps.** After a `--restart` the 2 m temperature
+  scale went from 35..105 F to -60..120 F. docs/colour-scales.md.
+- Simulated radar at C and X band reads P3 ice as crystals, graupel or hail by its rime: dry hail's differential
+  reflectivity was near 1.8 dB, not 0.2. S band is unchanged. docs/simulated-radar.md.
+- The 10 m wind is drawn on its fixed ladder (to 60 kt) on every map, frame, view and run. `--scale
+  10m_wind_speed_and_direction=0:140:10` gives a hurricane its range. docs/colour-scales.md.
+- Each precipitation window has one scale on every map, single run and ensemble alike, and ensemble rain postage
+  stamps draw the rain classes. docs/colour-scales.md.
+- `gpuwm enprod`'s maps write their members and valid time, where they wrote internal terms, and each spread map keeps
+  one ramp top per field.
+- A whole-globe ensemble map at the default size is drawn on the single run's 1800 x 1000 globe canvas, where it sat
+  in a 4:3 canvas about half empty.
+- **A hand-written HRRR configuration runs HRRR's snow scheme on HRRR's snow:** with RUC land and no `ruc_snow`, it
+  takes `ruc_snow = "wrf_45"`; +6 h 2 m temperature RMSE was 2.75 F, now 2.24 F.
+- **Default fetches no longer download the BNU soil pair, whose licence no one states,** so a fresh HRRR start's soil
+  texture can change from 3.0.15: a nest finer than 3 km under a native HRRR start ran on that pair and now builds on
+  SoilGrids, with one line naming the fetch that adds it. Where the tree holds the pair, every HRRR start off HRRR's
+  own grid reads it, point and polygon domains included. docs/public/STATIC_SOURCES.md, DATA.md.
+- The `ruc_2m_diagnostic` row of docs/public/CONFIGURATION.md says that HRRR's own 2 m temperature is the
+  `log_profile` form. `flux`, public WRF's form, stays the default. No value changes.
+- **Ensemble maps show the whole domain, at the shape of its control maps.** Before, a 3 km domain showed 42 % of its
+  points. Keys and titles say "Member N" and name units once.
+- **The paintball and spaghetti member key sits beside the map, never on it,** each label in its member's colour. Long
+  names wrap and keep their member number.
+- Updraft helicity map titles read m²/s², as every other map in those units does, where they printed m2/s2.
+- **Radiative-open domains no longer make cloud water and rain:** with `open_x` or `open_y`, half a 2 h supercell's
+  final cloud water was made; WRF's limiter now runs there, and `tracer_adv_opt = 1` is allowed.
+- **Implicit vertical advection keeps what it moves** (`zadvect_implicit = 1`, in the HRRR recipes): a 3 h, 3 km
+  forecast lost 548 million kg of vapour, now only rounding. Strict numerics keeps WRF's words.
+- The memory check counts the scalar-transport fields of a dry run with the K-epsilon boundary layer (`bl_pbl_physics
+  = 17`).
+- **HRRR is downloaded once per machine.** A later `gpuwm go` prepare links the stored 3.5 GiB after checking each
+  sha256; `[fetch].out` is the download root. `GPUWM_FETCH_STORE=off` keeps each folder's own download.
+- **TEMPO no longer freezes out winter stratus:** on a 3 km start from HRRR, cloud ice grew from 0.0024 to 0.220 kg
+  m-2 in 30 minutes; now 0.0029. docs/manual/03-physics.md, "Mass and ice number".
+- **Thompson (`mp_physics` 8, 28 and 38) no longer creates water:** a 3 km convective run created water equal to about
+  1.5 percent of its rain. Cloud water that snow and graupel collect above 0 C now warms the air.
+  `GPUWM_THOMPSON_CLOSED=0` and strict numerics keep WRF's limiter. Same page.
+- `gpuwm go --prepare-only` refuses a root its `[fetch]` source does not cover before anything is fetched, as every
+  other `go` route does.
+- **An HRRR start on the native route carries HRRR's own vertical velocity and its cloud, ice and rain numbers,** not
+  zeros. Downloads grow 8 to 16 %; `gpuwm fetch --native-extras none` leaves them out.
+- **A start from model levels keeps the source's own lowest levels:** HRRR starts had their three lowest levels up to
+  0.82 K too cool over land (median). Exact mode keeps real.exe's assembly. docs/public/CONFIGURATION.md.
+- **`gpuwm downscale --point` and `--strip-point` place the child where WPS would.** A child with an even span in
+  parent cells could land one cell off, and a strip written at WPS's origin was refused.
+- **`gpuwm downscale` takes an explicit corner without a config file:** `--i-parent-start I --j-parent-start J
+  --child-size NX,NY`. `--point` with either start is refused; the starts were dropped without a word.
+- `--point` takes a strip written for the same point at a neighbouring start, and the run says so. A strip for another
+  place still refuses.
+- Downscale refusals name each difference with both values, and tell a child too close to its parent's edge which
+  starts fit.
+- **An ensemble of a moving two-way nest runs through every move.** d01 rain maps add back what a move's first
+  feedback replaces; files keep WRF's values. docs/public/CONFIGURATION.md, "Two-way feedback and a moving nest's
+  precipitation".
+- Each domain of a nested ensemble reads its own NBM snow ratio index and waits for it only while it is missing.
+- A member's start preparation joins its worker threads, so glibc bug 19951 no longer stops it by SIGSEGV. A damaged
+  GRIB input is refused with its file and field named.
+- `gpuwm run --wrfinput` resumed from WRF's own restart files no longer stops with `KeyError: 1`.
+- A history file that another program hard-links while the forecast records it (`cp -l`, rsync, a backup) no longer
+  stops the run. docs/public/OPERATE-A-SUITE.md.
+- Cloud cover levels and precipitation type fill a named `--size` with a readable map per panel (640x480 gave maps
+  about 50 pixels wide); a size too small is refused, naming the smallest that works.
+- A map header whose text would be cut wraps onto more rows, the map frame keeping its size. Postage pages, comparison
+  sheets and multi-panel products stand a row's maps at one height.
+- `gpuwm --version` and `gpuwm update` give the upgrade line for the environment's installer (uv or pip). A child
+  config that `gpuwm downscale` derives opens with the route, flags and parent start that placed it.
+- **A generated MPAS mesh has no pinched cell edge.** Every mesh is finished to `dvEdge/dcEdge` of 0.15 or more;
+  `--edge-ratio-floor 0` writes the old one, and `rw_mpas_mesh --from-centres --edge-ratio-floor 0.15` repairs one.
+  docs/mpas-mesh-generation.md.
+- Graded MPAS meshes of millions of cells no longer stop on a cycling relaxation or an incurable site, and geometry 1
+  builds in about a quarter of the CPU time, same bytes.
+- The first example of `gpuwm mesh --help` builds. It left the transition out and was refused as too rough.
+- An ensemble's composite reflectivity is each member's own column maximum: with `nwp_diagnostics = 0` every member's
+  maps, chances and pool held no echo. With 1, the default, an ensemble on the card is byte-identical.
+- Pooled ensemble stamps and member keys name each member by its id and label from the member list, where a missing
+  member shifted every later number.
+- `gpuwm ensemble-products --members LIST.json --hour H` counts totals from the first hour every member holds; it drew
+  a filed member's rain since the start as zero.
+- The GFS v17 drag derivative (experimental) is taken at the settings, columns and time step the forward launched with,
+  not at the step length stored in the state. The forecast is unchanged.
+- **gfs_v17 land overheats less in full sun.** Noah-MP's canopy resistance takes the air temperature: at 60 km,
+  north-east Brazil's 2 m warm error falls from 3.2 to 2.4 K. Its year length follows the run.
+  `GPUWM_GFS_V17_LAND_HEAT=0` restores NOAA's resistance. docs/gfs-v17.md.
+- TEMPO gives every start and boundary mass a number: hail of 10 mm or more covered 15% of a domain, now 2%. Exact
+  mode keeps real.exe's zeros; older TEMPO preparations are refused. docs/public/CONFIGURATION.md.
+- Thompson graupel-hail (`mp_physics = 38`) gives every start and boundary mass a number and graupel a volume; the
+  first step made it all 25.4 mm hail. Exact mode is unchanged; older preparations are refused.
+- TEMPO: a column with no aerosol, beside columns that have some, keeps the profile the scheme makes for it.
+- HRRR smoke, CAMS and other composition sources on model levels, and native HRRR donors of a recentered ensemble,
+  keep their lowest levels too. Isobaric sources are unchanged.
+- **The outer boundary lets the source's cloud and snow in,** changing runs near edges: a 3 km domain got 10% of
+  HRRR's cloud water, now 60%. `lbc_hydrometeor_envelope_km = 0` serves the plain linear table.
+- **RUC keeps the water a full canopy sheds over snow,** where WRF's RUC lost 19.5% of a 20 s step's rain. Strict
+  numerics keep WRF's words; `GPUWM_RUC_CANOPY_DRIP=0` keeps them in a fast run.
+- The HRRR surface layer (`mynn_sfclay_variant = "gsl_wrf39"`) solves for z/L where its search gave up and jumped the
+  heat flux 81 W/m2. Strict numerics, or `GPUWM_MYNN_ZOLRI_SOLVE=0` in a fast run, keep the fork's value.
+- **The HRRR recipes' boundary layer keeps the column's water:** `bl_mynn_version = "gsd_41"` lost 30% of the surface
+  evaporation in 2 h. `mynn_column_mass = false` keeps the old arithmetic and resumes older checkpoints.
+  docs/public/CONFIGURATION.md.
+- **RTE+RRTMGP shortwave no longer absorbs sunlight in cloud that absorbs none** (`--rrtmg-variant rte-rrtmgp`): under
+  a thick water deck the ground had 73 W/m2, not 91. Legacy RRTMG, the HRRR recipes' default, is unchanged.
+- Experimental, opt-in: two forms of the MYNN boundary layer. `GPUWM_MYNN_RADIATION_CLOUD=preserve` gives radiation
+  the larger of resolved and MYNN cloud; `GPUWM_MYNN_W30=1` runs a rewritten transport and plume on `wrf_461` and
+  `gsd_41`. docs/regional-fast.md.
+- Experimental, opt-in: `GPUWM_GFS_RRTMGP_W30=1` samples GFS v17's cloud at its own fraction. NOAA's sampling, which stays
+  the default, draws a layer of 50% cloud under cloud as 75% at overlap 0.5. docs/gfs-v17.md.
+- **Coupled GFS v17 ocean: sea ice drags the ocean implicitly, and new ice's brine reaches it once.** Explicit drag
+  overshot (1.65 m/s under ice at 1 m/s). Needs gpuwm-global 0.5.1; uncoupled runs are unchanged.
+- **`gpuwm go --roster` refuses a row that repeats another member, and a config away from the roster's domain.**
+  Forcing times built side by side no longer mix their records.
+- **Ensemble rain totals name their period on branched and family sets too** ("6 h total precipitation (since ...)"). An
+  hour the pooled collector keeps from an interrupted call is listed in `pooled-products.json`.
+- `rw_mpas_stream` hands a compressed hex history frame to its writer without a spool file or a second copy. The frame
+  is the same bytes.
+- `rw_mpas_convert` names a kept remap cache entry it cannot use, where it rebuilt it on every call without a word.
+- Ensemble maps name nine more fields in words (tower winds, flash rate, cloud-top temperature, cloud layer depth,
+  10-15 km shear), and a cold 2 m temperature limit reads in C.
+- **A run with a nest to be born follows its outer boundary.** With any `spawn` nest, `--storm-nests` included, 2 m
+  temperature was up to 1.5 K off after 23 minutes; such runs change.
+- **A nest with a time trigger is born at its `at_s`**, not at the next history time or, in runs under an hour, never;
+  `time` retirements and post-cooldown episodes keep theirs. docs/nest-lifecycle.md.
+- **The adaptive clock keeps its step when the run stops to ask a dormant nest**, where it restarted from the
+  configured step (24 s back to 15 s at 3 km); such runs change.
+- **A nest born split over cards matches the same nest on one card**, where 2 m temperature was up to 2.6 K off after
+  25 minutes at 1 km. `GPUWM_EXPERIMENTAL_SPLIT_BIRTH` is gone. docs/public/MULTIGPU.md.
+- Two slabs of a split domain on one card no longer take wrong halo cells, or stop on `cudaErrorIllegalAddress`, in a
+  process that has already run a forecast. docs/public/MULTIGPU.md.
+- `gpuwm les-batch` prices its members against the card's free memory before building them; a plan that does not fit
+  is refused with exit code 2 and the count that fits. docs/public/LES-BATCH.md.
+- `gpuwm go` on an HRRR tree with a fixed `spawn` nest prepared the case and then refused its own forecast ("seals no
+  statics corridor"). The HRRR preparation now seals that nest's ground.
+- `gpuwm import-namelist` names in one refusal every key on which namelist.wps and namelist.input describe different
+  grids, with the `&domains` line that matches namelist.wps; it named the first alone.
+- Maps of a NetCDF-4 file written by netCDF-C (stock WRF output, or `GPUWM_WRFOUT_WRITER=python`) no longer show a box
+  glyph in the title and colour bar of fields with empty units.
+- **`gpuwm run --met-em` takes a nest that starts later than d01**, as WRF does, where it was refused: born from d01
+  (`fine_input_stream = 2`) or its own met_em, resident or streamed, and resumable across the birth.
+  docs/public/WRF-INPUTS.md.
+- A coastal 1 km domain whose published terrain tiles are cached prepares offline: a tile its host answers 404 for is
+  remembered, where it was asked for again at every preparation. docs/public/HIGHRES-TERRAIN.md.
+- `gpuwm downscale` warns when a child's boundary relaxation time is short enough to overshoot the parent in one step.
+
 ## 3.0.15 (2026-12-11)
 
 Evidence behind these entries, one section each: docs/public/RELEASE-3.0.15.md.

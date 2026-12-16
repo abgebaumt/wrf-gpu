@@ -96,6 +96,14 @@ class DfiPhysicsInitialization:
         for name in ('t2','q2','th2','u10','v10','psfc'):
             if name in surface and name in driver.fields:
                 driver.fields[name][...] = surface[name]
+        # rdlai2d: RUC keeps the leaf area a road seeds from LAI12M at the
+        # start date, and phy_init's SOILVEGIN never overwrites it
+        # (module_sf_ruclsm.F:7075).  A fresh driver starts it not-a-number
+        # for the road to seed, so without this every DFI phase on the HRRR
+        # suites (RUC, rdlai2d) was refused at its first land-surface step:
+        # "this road seeded no LAI field before the first land-surface step".
+        if getattr(cfg,'rdlai2d',False) and 'lai' in surface and 'lai' in driver.fields:
+            driver.fields['lai'][...] = surface['lai']
         for name,value in self.radii.items():
             getattr(state,name)[...] = value
         self.driver = driver

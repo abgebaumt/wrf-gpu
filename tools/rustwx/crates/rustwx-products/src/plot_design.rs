@@ -862,6 +862,10 @@ pub fn operational_fill_scale_for_recipe_in(
             extend: ExtendMode::Max, mask_below: None,
         },
         RenderStyle::WeatherQpf if crate::qpf::is_total_qpf_recipe(recipe.slug) => crate::qpf::qpf_total_inches_scale(),
+        // A window total takes its window's one scale (crate::qpf::qpf_window_inches_scale), as its windowed map and its
+        // ensemble maps do.
+        RenderStyle::WeatherQpf if recipe.slug == "1h_qpf" => crate::qpf::qpf_window_inches_scale(1),
+        RenderStyle::WeatherQpf if recipe.slug == "gefs_avg_6h_qpf" => crate::qpf::qpf_window_inches_scale(6),
         RenderStyle::WeatherQpf => crate::qpf::qpf_inches_scale(),
         RenderStyle::WeatherSnowfall => crate::qpf::snowfall_inches_scale(),
         RenderStyle::WeatherIceLiquid => crate::qpf::ice_liquid_inches_scale(),
@@ -2176,20 +2180,6 @@ pub fn run_narrow_scale(scale: DiscreteColorScale, values: &[f32], row: &FittedS
     narrow
 }
 
-/// The surface wind's scale held for the whole run, per grid: the fixed ladder when the first frame's strongest wind
-/// lies on it; otherwise the ladder extended past that wind to a whole 20 kt, and 20 kt more for a storm that
-/// strengthens. A later wind above the top takes the top colour under the arrow.
-pub fn held_surface_wind_scale(hold: &ScaleHold, key: &str, scale: DiscreteColorScale, values: &[f32]) -> DiscreteColorScale {
-    hold.hold(key, || {
-        let high = scale.levels.last().copied().unwrap_or(0.0);
-        let peak = values.iter().copied().filter(|x| x.is_finite()).map(f64::from).fold(f64::MIN, f64::max);
-        if !(peak > high) {
-            return fit_surface_wind_scale(scale, values);
-        }
-        fit_surface_wind_scale(scale, &[((peak / 20.0).ceil() * 20.0 + 20.0) as f32])
-    })
-}
-
 /// A scale a user set for one product (`--scale product=...`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum UserScale {
@@ -2308,6 +2298,20 @@ pub fn user_range_scale(scale: DiscreteColorScale, min: f64, max: f64, step: Opt
     }
 }
 
+/// The one scale of a precipitation window of `hours` on every map of that window (a single run's window map, every
+/// ensemble statistic, percentile and postage stamp): the precipitation classes cut at the window's top (1 h at 3 in,
+/// 3 h at 6, 6 h at 8; 12 h the whole 0.01-15 in; 24 h and longer the run total's scale). Drawn with
+/// [`qpf_window_legend_mode`]. See `crate::qpf::qpf_window_inches_scale` for the breakage it prevents.
+pub fn qpf_window_scale(hours: u32) -> DiscreteColorScale {
+    crate::qpf::qpf_window_inches_scale(hours)
+}
+
+/// How every precipitation amount map draws its classes: one listed colour per class, every class the same length on
+/// the colour bar, its edges labelled (`crate::qpf::qpf_legend_mode`).
+pub fn qpf_window_legend_mode() -> LegendMode {
+    crate::qpf::qpf_legend_mode()
+}
+
 /// Apply the user's scale for `slug` to a request about to be drawn (nothing when none is set). Every map door
 /// calls this before it saves, so the option reaches every product.
 pub fn apply_user_scale(slug: &str, request: &mut MapRenderRequest) {
@@ -2316,25 +2320,6 @@ pub fn apply_user_scale(slug: &str, request: &mut MapRenderRequest) {
         request.scale = ColorScale::Discrete(user_range_scale(scale, min, max, step));
         request.cbar_tick_step = None;
     }
-}
-
-/// Keep strong surface winds visible instead of saturating the 60 kt bar.
-/// Inputs are already in the recipe's display units (knots). Ordinary-wind
-/// charts retain their exact scale; stronger fields extend to a 20 kt boundary.
-/// Each legend states its range, so comparisons must read the labelled bars.
-pub fn fit_surface_wind_scale(scale: DiscreteColorScale, values: &[f32]) -> DiscreteColorScale {
-    if scale.levels.len() < 2 { return scale; }
-    let low = scale.levels[0];
-    let high = *scale.levels.last().unwrap();
-    let peak = values.iter().copied().filter(|x| x.is_finite())
-        .map(f64::from).fold(high, f64::max);
-    if peak <= high { return scale; }
-    let upper = (peak / 20.0).ceil() * 20.0;
-    let step = (scale.levels[1] - low).max(((upper-low)/48.0/5.0).ceil()*5.0);
-    let count = ((upper - low) / step).ceil() as usize;
-    let levels: Vec<f64> = (0..=count).map(|i| low + i as f64 * step).collect();
-    let colors = resampled_palette(&scale.colors, levels.len().saturating_sub(1));
-    DiscreteColorScale { levels, colors, ..scale }
 }
 
 fn resampled_palette(anchors: &[Color], n: usize) -> Vec<Color> {
@@ -2991,26 +2976,6 @@ mod tests {
         }
         let zero = at(0.0);
         assert!(!warm(zero) && (zero.b as i32 - zero.r as i32) < 30, "0 is neutral: {zero:?}");
-    }
-
-    #[test]
-    fn surface_wind_scale_keeps_ordinary_fields_and_covers_extremes() {
-        let recipe = rustwx_models::plot_recipe("10m_wind_speed_and_direction").unwrap();
-        let selector = recipe.filled.selector.unwrap();
-        let ColorScale::Discrete(fixed) = operational_fill_scale_for_recipe(recipe, selector) else {
-            panic!("surface wind must use discrete colors");
-        };
-        let unchanged = fit_surface_wind_scale(fixed.clone(), &[0.0, 30.0, f32::NAN]);
-        assert_eq!(unchanged.levels, fixed.levels);
-        assert_eq!(unchanged.colors, fixed.colors);
-        for peak in [60.1_f32, 98.0, 175.0, 507.0] {
-            let fitted = fit_surface_wind_scale(fixed.clone(), &[0.0, peak, f32::NAN]);
-            assert!(*fitted.levels.last().unwrap() >= f64::from(peak));
-            assert!(fitted.levels.len() <= 50);
-            assert_eq!(fitted.levels.len(), fitted.colors.len() + 1);
-            assert_eq!(fitted.colors.first(), fixed.colors.first());
-            assert_eq!(fitted.colors.last(), fixed.colors.last());
-        }
     }
 
     fn sample_request() -> MapRenderRequest {
@@ -3764,21 +3729,6 @@ mod held_scale_tests {
         let midlatitude: Vec<f32> = (0..1000).map(|i| -55.0 + 10.0 * i as f32 / 999.0).collect();
         let later = held_fill_scale(&hold, "300.grid", "300mb_temperature_height_winds", fixed, &midlatitude, row, Some(900.0));
         assert_eq!(later, first);
-    }
-
-    #[test]
-    fn the_surface_wind_is_held_from_its_first_frame() {
-        let recipe = rustwx_models::plot_recipe("10m_wind_speed_and_direction").unwrap();
-        let selector = FieldSelector::height_agl(CanonicalField::WindSpeed, 10);
-        let ColorScale::Discrete(fixed) = operational_fill_scale_for_recipe(recipe, selector) else { panic!() };
-        let hold = ScaleHold::new(None);
-        // An ordinary run: the fixed ladder, kept when a later frame blows past its top.
-        assert_eq!(held_surface_wind_scale(&hold, "calm", fixed.clone(), &[5.0, 30.0]), fixed);
-        assert_eq!(held_surface_wind_scale(&hold, "calm", fixed.clone(), &[5.0, 95.0]), fixed);
-        // A run that starts in a storm: extended past its first frame's 85 kt to 100, and 20 kt more (120).
-        let storm = held_surface_wind_scale(&hold, "storm", fixed.clone(), &[5.0, 85.0]);
-        assert_eq!(*storm.levels.last().unwrap(), 120.0);
-        assert_eq!(held_surface_wind_scale(&hold, "storm", fixed, &[5.0, 140.0]), storm);
     }
 
     #[test]

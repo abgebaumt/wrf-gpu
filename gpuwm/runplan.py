@@ -5371,21 +5371,30 @@ def _hrrr_chain(plan: RunPlan, *, config_path: Path, exp,
     # first two leads and writes the source manifest at its seal.  The
     # fetch beside is ``None`` otherwise, and the window is fetched first.
     from gpuwm.preparation_assets import (analyzed_aerosol_fetch_hints,
+                                          hrrr_start_fetch_hints,
                                           wif_fetch_domains)
 
     if wif_fetch_domains(exp, hints):
         hints = {**hints, "wif": True}
-    hints = analyzed_aerosol_fetch_hints(exp, hints)
-    beside = _native_fetch_beside(plan, hints, exp, data_dir=data_dir,
-                                  run_dir=run_dir, observer=observer,
-                                  prepare_only=prepare_only)
+    hints = hrrr_start_fetch_hints(analyzed_aerosol_fetch_hints(exp, hints))
+    from gpuwm.fetch_folder import RunFolder, chosen_by, say_note
+
+    # Files already in the folder stay where they are: the fetch says which
+    # folder this run's files go in, and the preparation reads that one
+    # (gpuwm.fetch_folder names the breakage).
+    run_folder = RunFolder(run_dir, data_dir, what="a gpuwm go run", say=say_note)
+    with chosen_by(run_folder):
+        beside = _native_fetch_beside(plan, hints, exp, data_dir=data_dir,
+                                      run_dir=run_dir, observer=observer,
+                                      prepare_only=prepare_only)
     posting = None if beside is None else beside.posting
     if posting is None:
         if beside is None:
             observer.enter_stage("fetch", phase="fetch")
-            fetch_report = _run_fetch(
-                _fetch_arguments_from_hints(hints, out=data_dir), run_dir,
-                events=getattr(observer, "events", None), posting_relay=True)
+            with chosen_by(run_folder):
+                fetch_report = _run_fetch(
+                    _fetch_arguments_from_hints(hints, out=data_dir), run_dir,
+                    events=getattr(observer, "events", None), posting_relay=True)
         else:
             # The fetch scheduled nothing (or ended first): its window is
             # here whole, and the preparation binds it as before.
@@ -5393,6 +5402,10 @@ def _hrrr_chain(plan: RunPlan, *, config_path: Path, exp,
                 fetch_report = beside.result()
             finally:
                 beside.close()
+        run_folder.settled()
+        supplements = run_folder.supplements(
+            data_dir, plan.run_options.get("supplement", ()))
+        data_dir = run_folder.folder
         manifest = data_dir / "SHA256SUMS"
         if not manifest.is_file():
             raise PlanError(
@@ -5400,10 +5413,14 @@ def _hrrr_chain(plan: RunPlan, *, config_path: Path, exp,
                 "stage has nothing to bind against")
         from gpuwm.launch_supplements import hrrr_source_manifest
         manifest = hrrr_source_manifest(
-            plan.run_options.get("supplement", ()), source_root=data_dir,
+            supplements, source_root=data_dir,
             fetched_manifest=manifest, output=run_dir / "chain" / "hrrr-source-SHA256SUMS")
         observer.finish_stage(fetch=fetch_report)
     else:
+        # A run with a donor never prepares beside its fetch
+        # (native_whole_window_reason).
+        supplements = plan.run_options.get("supplement", ())
+        data_dir = run_folder.folder
         manifest = None
         observer.finish_stage(fetch={"arguments": beside.arguments,
                                      "as_posted": True,
@@ -5450,7 +5467,7 @@ def _hrrr_chain(plan: RunPlan, *, config_path: Path, exp,
         "--skip-stock-wrf-export",
         "--output-root", str(prep_root),
     ]
-    prepare += [token for binding in plan.run_options.get("supplement", ())
+    prepare += [token for binding in supplements
                 for token in ("--supplement", binding)]
     profile = _asserted_profile(plan, config_path=config_path)
     if profile:
@@ -5466,17 +5483,20 @@ def _hrrr_chain(plan: RunPlan, *, config_path: Path, exp,
     if lead:
         prepare += ["--forecast-start-hour", str(int(lead))]
     def preparation(built=None):
-        return _prepare_stage(
-            prep_root, arguments=prepare,
-            # As posted there is no source manifest before the seal; the
-            # arguments name the posting folder of this run's fetch.
-            stated={**({} if manifest is None else
-                       {"source_manifest_sha256": sha256_file(manifest)}),
-                    "namelist_sha256": sha256_file(inputs["namelist_input"])},
-            run=lambda: run_stage("prepare", prepare, explain=False,
-                                  progress=prep_root / "progress.json",
-                                  observer=_GoObserver(observer)),
-            built=built)
+        try:
+            return _prepare_stage(
+                prep_root, arguments=prepare,
+                # As posted there is no source manifest before the seal; the
+                # arguments name the posting folder of this run's fetch.
+                stated={**({} if manifest is None else
+                           {"source_manifest_sha256": sha256_file(manifest)}),
+                        "namelist_sha256": sha256_file(inputs["namelist_input"])},
+                run=lambda: run_stage("prepare", prepare, explain=False,
+                                      progress=prep_root / "progress.json",
+                                      observer=_GoObserver(observer)),
+                built=built)
+        finally:
+            run_folder.release()
 
     if not prepare_only:
         forecast_dir = _clear_forecast_output(forecast_dir, observer=observer)
@@ -5491,17 +5511,18 @@ def _hrrr_chain(plan: RunPlan, *, config_path: Path, exp,
     def hierarchy(*, observe_stage=True):
         # A nested HRRR run takes a THIRD stage between the root
         # preparation and the forecast, and then a different runner.
-        from gpuwm.static.corridor import config_declares_follow_source
+        from gpuwm.static.corridor import configured_statics_corridor
 
         return _hrrr_hierarchy_stage(
             prep_root=prep_root, inputs=inputs, hints=hints,
             geog_root=geog_root, manifest=manifest, cycle=cycle,
             run_dir=run_dir, observer=observer,
-            # THE predicate, not a copy of it: the same function
-            # `follow_statics_decision` consulted at resolve time, so a
-            # plan reported as corridor-bearing seals one and a plan
-            # reported as still does not.
-            statics_corridor=config_declares_follow_source(exp),
+            # The selection `gpuwm go` hands every other chain's
+            # preparation: every child of a config with a follow source, and
+            # each dormant (`spawn`) nest of one without.  Asking for the
+            # follow source alone prepared a bundle the forecast of a fixed
+            # spawned nest then refused, after the fetch and the preparation.
+            statics_corridor=configured_statics_corridor(exp),
             acknowledgements=tuple(exp.acknowledgements),
             lifecycle_config=(config_path if any(
                 getattr(dc, name, None) is not None for dc in exp.domains
@@ -5710,7 +5731,10 @@ class _NativeFetchBeside:
         import contextvars
 
         from gpuwm import go_cli
+        from gpuwm.fetch_folder import CHOSEN
 
+        #: The folder the fetch chooses (gpuwm.fetch_folder.RunFolder).
+        self.run_folder = CHOSEN.get()
         self.arguments = list(arguments)
         self.fetch_plan = dict(fetch_plan)
         self.folder = go_cli.posting_folder(self.fetch_plan)
@@ -5739,8 +5763,23 @@ class _NativeFetchBeside:
         except BaseException as failure:  # noqa: BLE001 - raised by result()
             self._error = failure
         finally:
+            self._told()
             go_cli._record_fetch_end(self.folder, self.fetch_plan,
                                      since=self.launched, error=self._error)
+
+    def _told(self) -> bool:
+        """Follow the fetch into the folder it chose, once it has said which."""
+
+        from gpuwm import go_cli
+
+        if self.run_folder is None:
+            return True
+        if not go_cli.follow_fetch_folder(self.fetch_plan, self.run_folder):
+            return False
+        self.folder = go_cli.posting_folder(self.fetch_plan)
+        if self.relay is not None:
+            self.relay.follow(self.fetch_plan["data"])
+        return True
 
     def await_schedule(self) -> Path | None:
         """The posting folder once this fetch has scheduled its window.
@@ -5752,11 +5791,14 @@ class _NativeFetchBeside:
         from gpuwm import go_cli
 
         while True:
-            if go_cli._fresh_schedule(self.folder, self.fetch_plan,
-                                      since=self.launched):
+            alive = self._thread.is_alive()
+            # A schedule seen before this fetch has said which folder it
+            # fetches into is another run's.
+            if self._told() and go_cli._fresh_schedule(
+                    self.folder, self.fetch_plan, since=self.launched):
                 self.posting = self.folder
                 return self.posting
-            if not self._thread.is_alive():
+            if not alive:
                 if go_cli._fresh_schedule(self.folder, self.fetch_plan,
                                           since=self.launched):
                     self.posting = self.folder
@@ -6075,7 +6117,7 @@ def _hrrr_hierarchy_stage(*, prep_root: Path, inputs: Mapping[str, Path],
                           hints: Mapping[str, Any], geog_root,
                           manifest: Path | None, cycle: str, run_dir: Path,
                           observer: RunObserver,
-                          statics_corridor: bool = False,
+                          statics_corridor: str | None = None,
                           acknowledgements: Sequence[str] = (),
                           lifecycle_config: Path | None = None,
                           observe_stage: bool = True) -> Path:
@@ -6097,10 +6139,11 @@ def _hrrr_hierarchy_stage(*, prep_root: Path, inputs: Mapping[str, Path],
     answers a moving nest.  On the GFS chain the corridor flag rides the
     rw-wps prepare stage; here the root preparer knows nothing of the
     children, so the flag belongs to THIS stage -- the one holding
-    ``--geog-root`` and the child geometries.  The caller derives the
-    boolean from the corridor module's own follow predicate, so the
-    plan that was resolved as corridor-bearing is the plan that seals
-    one.
+    ``--geog-root`` and the child geometries.  The caller takes the
+    selection from :func:`gpuwm.static.corridor
+    .configured_statics_corridor`: ``"all"`` for a config with a follow
+    source, the dormant nests' grid ids for one whose nests are only
+    born during the run, ``None`` for the rest.
     """
 
     from gpuwm.fetch import sha256_file
@@ -6144,10 +6187,12 @@ def _hrrr_hierarchy_stage(*, prep_root: Path, inputs: Mapping[str, Path],
         "--output-root", str(tree_root),
     ]
     if statics_corridor:
-        # Bare, exactly as the GFS chain passes it: the preparation
-        # reads that as "every child domain", which is also what
-        # corridor_estimate priced for this plan.
+        # Bare for "all", exactly as the GFS chain passes it: the
+        # preparation reads that as "every child domain", which is also
+        # what corridor_estimate priced for this plan.
         command.append("--statics-corridor")
+        if statics_corridor != "all":
+            command.append(statics_corridor)
     # The config's [experiment] acknowledgements.  This stage reads the
     # namelists, which have no spelling for them, so without the flag a
     # tree on a suite that requires one (every shortwave-only suite
@@ -6553,8 +6598,15 @@ class _InitialFetch:
         from gpuwm.initial_source import initial_inputs_from_fetch
         started = time.perf_counter()
         try:
-            report = _run_fetch(arguments, run_dir, events=None)
-            inputs = initial_inputs_from_fetch(source, folder, destination, blend=blend)
+            from gpuwm.fetch_folder import RunFolder, chosen_by, say_note
+            # Its own note: the boundary fetch beside it writes one too.
+            self._run_folder = RunFolder(Path(run_dir) / "chain" / "initial-fetch",
+                                         folder, what="a gpuwm go run", say=say_note)
+            with chosen_by(self._run_folder):
+                report = _run_fetch(arguments, run_dir, events=None)
+            self._run_folder.settled()
+            inputs = initial_inputs_from_fetch(
+                source, self._run_folder.folder, destination, blend=blend)
             self._outcome = (report, inputs)
         except BaseException as error:  # re-raised by result() on the chain's thread
             self._error = error
@@ -6596,8 +6648,13 @@ class _PostedFetch:
         import contextvars
 
         from gpuwm import fetch_as_posted
+        from gpuwm.fetch_folder import CHOSEN
         from gpuwm.source_posting import POSTING_DIRNAME
 
+        #: The folder the fetch chooses (gpuwm.fetch_folder.RunFolder).
+        self.run_folder = CHOSEN.get()
+        #: The relay of its posting files, when the run has a stream.
+        self.relay = None
         self.data_dir = Path(data_dir)
         self.folder = self.data_dir / POSTING_DIRNAME
         cycle = str(hints.get("cycle") or "")
@@ -6632,9 +6689,29 @@ class _PostedFetch:
             if not self.stop_event.is_set():
                 self._box["error"] = failure
         finally:
+            asked = self.data_dir
+            self._told()
             _record_fetch_end(self.folder, self.plan, since=self.launched,
                               error=error, stopped=self.stop_event.is_set())
+            fetch_as_posted.release_stop(asked)
             fetch_as_posted.release_stop(self.data_dir)
+
+    def _told(self) -> bool:
+        """Follow the fetch into the folder it chose, once it has said which."""
+
+        from gpuwm.source_posting import POSTING_DIRNAME
+
+        if self.run_folder is None:
+            return True
+        if not self.run_folder.settled():
+            return False
+        if self.data_dir != self.run_folder.folder:
+            self.data_dir = self.run_folder.folder
+            self.folder = self.data_dir / POSTING_DIRNAME
+            self.plan["data"] = str(self.data_dir)
+        if self.relay is not None:
+            self.relay.follow(self.data_dir)
+        return True
 
     def running(self) -> bool:
         return self._thread.is_alive()
@@ -6704,6 +6781,8 @@ class _PostedFetch:
 
         from gpuwm.source_posting import POSTING_SCHEDULE_NAME
 
+        if not self._told():
+            return None  # one seen now is another run's
         schedule = self._fresh(self.folder / POSTING_SCHEDULE_NAME)
         if schedule is None or schedule.get("source") != self.plan["source"]:
             return None
@@ -7011,7 +7090,7 @@ def _staged_chain(plan: RunPlan, *, config_path: Path, exp,
 
     # -- fetch ---------------------------------------------------------
     observer.enter_stage("fetch", phase="fetch")
-    local_snapshot = None
+    local_snapshot = run_folder = None
     from gpuwm.source_drivability import local_input_requested
     if local_input_requested(hints):
         from gpuwm.local_preparation import (
@@ -7053,17 +7132,24 @@ def _staged_chain(plan: RunPlan, *, config_path: Path, exp,
                         "file_count": len(snapshot["files"])}
     else:
         from gpuwm.preparation_assets import (analyzed_aerosol_fetch_hints,
+                                              hrrr_start_fetch_hints,
                                               wif_fetch_domains)
 
         if wif_fetch_domains(exp, hints):
             hints = {**hints, "wif": True}
-        hints = analyzed_aerosol_fetch_hints(exp, hints)
+        hints = hrrr_start_fetch_hints(analyzed_aerosol_fetch_hints(exp, hints))
         # Acquisition publishes complete extended paths on Windows. Keep the
         # same directory spelling when reading its handoff and writing the
         # verified member list, including cache roots beyond MAX_PATH.
         from gpuwm.filesystem_paths import io_path
         data_dir = io_path(data_dir)
         fetch_arguments = _fetch_arguments_from_hints(hints, out=data_dir)
+        from gpuwm.fetch_folder import RunFolder, chosen_by, say_note
+
+        # Files already in the folder stay where they are: the fetch says
+        # which folder this run's files go in, and the preparation reads that
+        # one (gpuwm.fetch_folder names the breakage).
+        run_folder = RunFolder(run_dir, data_dir, what="a gpuwm go run", say=say_note)
         if _staged_beside_refusal(hints, exp,
                                   separate_initial=(initial_inputs is not None
                                                     or initial_fetch is not None)) is None:
@@ -7077,9 +7163,10 @@ def _staged_chain(plan: RunPlan, *, config_path: Path, exp,
             later = (None if initial_fetch is None else
                      fetch_routes.LATER_LEADS_AFTER.set(initial_fetch.wait))
             try:
-                beside = _PostedFetch(fetch_arguments, run_dir,
-                                      data_dir=data_dir, hints=hints,
-                                      observer=observer)
+                with chosen_by(run_folder):
+                    beside = _PostedFetch(fetch_arguments, run_dir,
+                                          data_dir=data_dir, hints=hints,
+                                          observer=observer)
             finally:
                 if later is not None:
                     fetch_routes.LATER_LEADS_AFTER.reset(later)
@@ -7091,6 +7178,7 @@ def _staged_chain(plan: RunPlan, *, config_path: Path, exp,
                 # (posting_schedule, lead_posted, lead_ready), and its
                 # start wait (source_wait_* with phase start).
                 posting_relay = HostedPostingRelay(events, data_dir=data_dir)
+                beside.relay = posting_relay
                 posting_relay.start(
                     since_unix_ms=int(beside.launched * 1000))
             try:
@@ -7132,9 +7220,12 @@ def _staged_chain(plan: RunPlan, *, config_path: Path, exp,
                                 "posting": str(posting),
                                 "arguments": list(fetch_arguments)}
         else:
-            fetch_report = _run_fetch(
-                fetch_arguments, run_dir,
-                events=getattr(observer, "events", None), posting_relay=True)
+            with chosen_by(run_folder):
+                fetch_report = _run_fetch(
+                    fetch_arguments, run_dir,
+                    events=getattr(observer, "events", None), posting_relay=True)
+        run_folder.settled()
+        data_dir = run_folder.folder
         handoff_path = data_dir / fetch_routes.PREP_ARGUMENTS_NAME
     # The data-store chem sources (HRRR-Smoke's analysed and boundary smoke)
     # are fetched here as the prepared:go chain fetches them (go_cli
@@ -7257,12 +7348,16 @@ def _staged_chain(plan: RunPlan, *, config_path: Path, exp,
         member_notes: dict[str, Any] = {}
 
         def preparation(built=None):
-            return prepare_verified(member_receipt, prep_root, lambda: _prepare_stage(
-                prep_root, arguments=arguments,
-                stated={}, run=run_preparation,
-                built=(None if built is None
-                       else lambda receipt: built({**receipt, **member_notes}))),
-                notes=member_notes)
+            try:
+                return prepare_verified(member_receipt, prep_root, lambda: _prepare_stage(
+                    prep_root, arguments=arguments,
+                    stated={}, run=run_preparation,
+                    built=(None if built is None
+                           else lambda receipt: built({**receipt, **member_notes}))),
+                    notes=member_notes)
+            finally:
+                if run_folder is not None:
+                    run_folder.release()
 
         from gpuwm import stage_cli
 
@@ -9031,6 +9126,10 @@ def _run_fetch(arguments: Sequence[str], run_dir: Path, *,
     page following ``events.jsonl`` could not tell a wait on the source
     from a slow download and had no lead to show.  A caller that relays
     the posting folder itself leaves it off.
+
+    A caller that reads the fetched folder calls this inside
+    :func:`gpuwm.fetch_folder.chosen_by`: files of the folder it was given may
+    have to stay as they are, and the fetch then says which one it chose.
     """
 
     from gpuwm.cli import parse_fetch_arguments
@@ -9045,12 +9144,17 @@ def _run_fetch(arguments: Sequence[str], run_dir: Path, *,
             pass
 
     args = parse_fetch_arguments(arguments)
+    from gpuwm.fetch_folder import CHOSEN
+
+    if CHOSEN.get() is not None:
+        args.folder_note = CHOSEN.get().note
     posting = None
     if (posting_relay and events is not None
             and getattr(args, "out", None) is not None):
         from gpuwm.chain_events import HostedPostingRelay
 
         posting = HostedPostingRelay(events, data_dir=args.out)
+        args.folder_told = posting.follow
         posting.start(since_unix_ms=int(time.time() * 1000))
     try:
         if events is None:

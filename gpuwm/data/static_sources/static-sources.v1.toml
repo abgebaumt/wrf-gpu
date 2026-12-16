@@ -39,6 +39,11 @@
 #                      inventory, so the land surface the source's soil
 #                      state was made on (soil texture above all) carries to
 #                      the new spacing.  Empty: the WPS default, as before.
+#   off_cone_geog_data_res
+#                      the same for a configuration on another map cone that
+#                      did not name the source itself: the file is set aside
+#                      there and the statics build with these tokens.  Empty:
+#                      the WPS default, as before.
 
 schema = "gpuwm-static-sources-v1"
 
@@ -81,7 +86,18 @@ provenance = "GEOGRID V3.9.1 output; BNU 30-second soil, MODIS 20-class 15-secon
 # October leaf area: 0.677 (10 arc-minute default) vs 0.731 here vs 0.728 in
 # the file.  The file's 15-second land use has no WPS token this engine
 # builds, so land use stays on the 30-second MODIS default.
+# No one states the BNU pair's licence, so no default download stages it: it
+# is read where a geography tree holds it, and elsewhere the domain builds on
+# the default soil texture and says so (gpuwm.static.build).
 off_grid_geog_data_res = "bnu_soil_30s+modis_lai"
+# The same soil texture for a domain on its own map cone (every point or
+# polygon domain), where the file is set aside.  2.5 km 480 x 480 Midwest
+# domain, 18 Dec 2025: SoilGrids' dominant category differs from this file's
+# on 58% of land cells, BNU's on 12%.  Leaf area stays on the default set
+# there: lai_modis_30s is a 750 MB archive fetch-geog does not stage unless
+# asked.  The BNU pair (16 MB to download) is read only where the tree holds
+# it, as above.
+off_cone_geog_data_res = "bnu_soil_30s"
 # The land-only fields (masked = water in WPS's GEOGRID.TBL) hold a fill
 # over water in this file (SOILTEMP 0 K).  Sampled plain bilinear at a
 # fractional same-spacing offset, every land cell beside a lake or coast

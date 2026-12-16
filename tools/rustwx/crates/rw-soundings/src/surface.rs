@@ -23,10 +23,17 @@
 //!
 //! A plane whose inputs the frame does not carry is left out and named in the notes' `absent`, never filled.
 //!
-//! Memory: the caller hands over the grid's pressure, temperature and height (moved, not copied); they seed
-//! wrf-core's per-time cache (its own keys for P+PB, T-273.15 and geopotential/g, the values the parallel grid makes
-//! bit for bit), so wrf-core's diagnostics read no 3-D field the grid already read. The cache is cleared between
-//! stages so at most about nine 3-D fields are held at once (the grid itself is seven).
+//! The wrf-core planes (slp, cloudfrac, the four CAPE planes, freezing_level, wspd) are computed here, on every core,
+//! by wrf-core's own arithmetic in its order on the inputs its `getvar` reads (the vendored wrf-core of this
+//! workspace), so each stored value is the one `getvar` gives; the tests hold each to `getvar` bit for bit
+//! (`crate::cape` for CAPE; `exact_tests` here, on a real frame named by RW_COLUMNS_WRFOUT). WHAT BREAKAGE THIS
+//! PREVENTS: through `getvar` the section copied each 3-D field into wrf-core's cache on one thread, read QCLOUD and
+//! QICE again on one thread, walked the grid on one thread for slp, cloud, the freezing level and wind speed, and ran
+//! the four CAPE planes as three separate parcel passes: about 9.5 s of a 12 km CONUS frame's 10 s on 24 threads.
+//!
+//! Memory: the caller hands over the grid's pressure, temperature and height (moved, not copied); the section adds
+//! the temperature in K, QVAPOR and the height above ground, and each 3-D field is dropped once its last plane is
+//! made, so about nine 3-D fields are held at once (the grid itself is seven).
 use crate::input;
 use crate::store::Res;
 use rayon::prelude::*;
@@ -221,49 +228,35 @@ pub fn compute(f: &WrfFile, path: &Path, ti: usize, g: Kept<'_>) -> Res<Surface>
     }
     lap(&mut stages, "planes2d_ms");
 
-    // 2. Seed wrf-core's cache with the grid's own fields (its keys; the same values bit for bit), then T -> K and
-    // QVAPOR, read in parallel.
-    f.prepare_cache_for_time(ti);
-    let seed = |key: &str, v: Vec<f64>| {
-        f.store_cached_field(format!("{key}_{ti}"), v);
-    };
-    seed("pressure", p);
-    seed("temp_c", t_c);
-    seed("height_msl", z);
-    seed("terrain", terrain.to_vec());
-    seed("psfc", ps.to_vec());
-    seed("t2", t2.to_vec());
-    seed("q2", q2.to_vec());
-    let pressure = f.full_pressure(ti).map_err(|e| e.to_string())?;
+    // 2. The 3-D fields wrf-core's diagnostics read, as wrf-core makes them: the grid's own pressure (P+PB),
+    // temperature (C) and height (m MSL), handed over; T -> K and QVAPOR, read in parallel; the height above ground.
+    // Each plane below is computed from these by wrf-core's arithmetic on every core (no copy into wrf-core's cache,
+    // whose one-thread copies and maps of each 3-D field were most of the surface section after CAPE).
     let mut raw = input::read_whole(f, path, ti, &["T", "QVAPOR"])?;
     let (Some(theta), Some(qv)) = (raw.remove("T"), raw.remove("QVAPOR")) else {
         return Err("the frame has no T or QVAPOR".into());
     };
-    if theta.len() != nz * n || qv.len() != nz * n {
+    if theta.len() != nz * n || qv.len() != nz * n || p.len() != nz * n || t_c.len() != nz * n || z.len() != nz * n {
         return Err(format!("T/QVAPOR hold {}/{} values for {nz} levels of {n} columns", theta.len(), qv.len()));
     }
     // wrf-core's temperature, in its order: (T + 300) * (p / P0)^kappa.
-    let tk: Vec<f64> = theta.par_iter().zip(pressure.par_iter()).with_min_len(crate::CELLS_PER_TASK).map(|(th, pr)| (th + 300.0) * (pr / P0).powf(KAPPA)).collect();
+    let tk: Vec<f64> = theta.par_iter().zip(p.par_iter()).with_min_len(crate::CELLS_PER_TASK).map(|(th, pr)| (th + 300.0) * (pr / P0).powf(KAPPA)).collect();
     drop(theta);
-    seed("temp", tk);
-    seed("qvapor", qv);
+    // wrf-core's height_agl, in its order: height_msl - terrain.
+    let hagl: Vec<f64> = z.par_iter().enumerate().with_min_len(crate::CELLS_PER_TASK).map(|(idx, hv)| hv - terrain[idx % n]).collect();
     lap(&mut stages, "seed_ms");
 
     // 3. Sea-level pressure, the map's: the reduction, then the smoothing over high ground.
     let reduced: Result<Vec<f32>, String> = if f.global_attr_str("MPAS_BRIDGE_SCHEMA").is_ok() {
-        (|| {
-            let tk = f.temperature(ti).map_err(|e| e.to_string())?;
-            let qv = f.qvapor(ti).map_err(|e| e.to_string())?;
-            let z = f.height_msl(ti).map_err(|e| e.to_string())?;
-            Ok((0..n)
-                .into_par_iter()
-                .with_min_len(crate::CELLS_PER_TASK)
-                .map(|ij| rw_mpas::mslp::shuell_mslp_pa(ps[ij], terrain[ij], tk[ij], qv[ij], z[ij]) as f32)
-                .collect())
-        })()
+        Ok((0..n)
+            .into_par_iter()
+            .with_min_len(crate::CELLS_PER_TASK)
+            .map(|ij| rw_mpas::mslp::shuell_mslp_pa(ps[ij], terrain[ij], tk[ij], qv[ij], z[ij]) as f32)
+            .collect())
     } else {
-        getvar(f, ti, "slp", Some("Pa"), n, 1).map(|v| plane32(&v))
+        isolate("slp", || Ok(sea_level_pa(&p, &tk, &qv, &z, n, nz))).map(|v| plane32(&v))
     };
+    drop(z);
     match reduced {
         Ok(mut values) => {
             let terrain32: Vec<f32> = terrain.iter().map(|z| *z as f32).collect();
@@ -277,23 +270,36 @@ pub fn compute(f: &WrfFile, path: &Path, ti: usize, g: Kept<'_>) -> Res<Surface>
     }
     lap(&mut stages, "mslp_ms");
 
-    // 4. Instability and the freezing level (wrf-core, grid-parallel).
-    for (var, name) in [("sbcape", "sbcape_jkg"), ("sbcin", "sbcin_jkg"), ("mlcape", "mlcape_jkg"), ("mucape", "mucape_jkg")] {
-        match getvar(f, ti, var, None, n, 1) {
-            Ok(v) => planes.push(Plane { name, units: "J/kg", data: plane32(&v) }),
-            Err(e) => miss(&mut absent, &[name], e),
+    // 4. Instability: wrf-core's sbcape, sbcin, mlcape and mucape, the same numbers, in one pass over the columns
+    // (crate::cape); then the freezing level.
+    let names = ["sbcape_jkg", "sbcin_jkg", "mlcape_jkg", "mucape_jkg"];
+    match isolate("sbcape, sbcin, mlcape and mucape", || crate::cape::planes(&p, &t_c, &qv, &hagl, ps, t2, q2, n, nz)) {
+        Ok(c) => {
+            for (name, v) in names.into_iter().zip([c.sbcape, c.sbcin, c.mlcape, c.mucape]) {
+                planes.push(Plane { name, units: "J/kg", data: plane32(&v) });
+            }
         }
+        Err(e) => miss(&mut absent, &names, e),
     }
     lap(&mut stages, "cape_ms");
-    match getvar(f, ti, "freezing_level", None, n, 1) {
+    match isolate("freezing_level", || Ok(freezing_level(&t_c, &hagl, n, nz))) {
         Ok(v) => planes.push(Plane { name: "freezing_level_agl_m", units: "m", data: plane32(&v) }),
         Err(e) => miss(&mut absent, &["freezing_level_agl_m"], e),
     }
+    drop(t_c);
 
-    // 5. Cloud (wrf-core cloudfrac reads QCLOUD and QICE itself). Without QCLOUD it would read clear sky everywhere,
-    // so the plane is left out instead.
+    // 5. Cloud (wrf-core's cloudfrac on the frame's QCLOUD and QICE). Without QCLOUD it would read clear sky
+    // everywhere, so the plane is left out instead. The hydrometeors are read once, here, for the cloud, the
+    // visibility (stage 7, computed now and stored in its place) and the precipitation type (stage 8, which reads only
+    // the lowest level): no second read of QCLOUD and QICE, and no 3-D hydrometeor held through the winds.
+    let q = input::read_whole(f, path, ti, &["QCLOUD", "QRAIN", "QICE", "QSNOW", "QGRAUP"])?;
     if f.has_var("QCLOUD") {
-        match getvar(f, ti, "cloudfrac", None, n, 3) {
+        let cloud = match q.get("QCLOUD") {
+            Some(qc) => cloud_planes(&p, qc, q.get("QICE").map(Vec::as_slice), n, nz),
+            None => Err("the frame's QCLOUD could not be read".to_string()),
+        };
+        // A frame the parallel reader cannot read whole is left to wrf-core's own reads.
+        match cloud.or_else(|_| getvar(f, ti, "cloudfrac", None, n, 3)) {
             Ok(v) => {
                 for (i, name) in ["cloud_low_pct", "cloud_mid_pct", "cloud_high_pct"].into_iter().enumerate() {
                     planes.push(Plane { name, units: "%", data: plane32(&v[i * n..(i + 1) * n]) });
@@ -304,16 +310,41 @@ pub fn compute(f: &WrfFile, path: &Path, ti: usize, g: Kept<'_>) -> Res<Surface>
     } else {
         miss(&mut absent, &["cloud_low_pct", "cloud_mid_pct", "cloud_high_pct"], "the frame carries no QCLOUD".into());
     }
+    // 7's visibility, from the hydrometeors. Without rain and snow mixing ratios it would read clear air through
+    // precipitation, so it needs QCLOUD, QRAIN and QSNOW (ice and graupel are used when present).
+    let visibility = match (q.get("QCLOUD"), q.contains_key("QRAIN"), q.contains_key("QSNOW")) {
+        (Some(c), true, true) => {
+            let shape = rustwx_calc::GridShape::new(nx, ny).map_err(|e| e.to_string())?;
+            // `p`: the grid's own P+PB (the Kuchera ratio below reads it too)
+            Some(isolate("visibility", || {
+                rustwx_calc::visibility::compute_visibility(rustwx_calc::visibility::VisibilityInputs {
+                    grid: shape,
+                    nz,
+                    pressure_pa: &p,
+                    temperature_k: &tk,
+                    vapor_kgkg: &qv,
+                    cloud_kgkg: c,
+                    rain_kgkg: q.get("QRAIN").map(Vec::as_slice),
+                    ice_kgkg: q.get("QICE").map(Vec::as_slice),
+                    snow_kgkg: q.get("QSNOW").map(Vec::as_slice),
+                    graupel_kgkg: q.get("QGRAUP").map(Vec::as_slice),
+                })
+                .map_err(|e| e.to_string())
+            }))
+        }
+        _ => None,
+    };
+    // Stage 8's precipitation type reads the lowest level of rain, snow and graupel only (rustwx-calc ptype::classify).
+    let q: std::collections::HashMap<&str, Vec<f64>> = q
+        .into_iter()
+        .filter(|(k, _)| ["QRAIN", "QSNOW", "QGRAUP"].contains(k))
+        .map(|(k, v)| (k, if v.len() > n { v[..n].to_vec() } else { v }))
+        .collect();
     lap(&mut stages, "cloud_ms");
 
-    // 6. Winds above the ground: the gust and the hub heights. Keep what the later stages need, clear the rest.
-    let hagl_vec = f.height_agl(ti).map_err(|e| e.to_string())?.to_vec();
-    let (tk_arc, qv_arc) = (f.temperature(ti).map_err(|e| e.to_string())?, f.qvapor(ti).map_err(|e| e.to_string())?);
+    // 6. Winds above the ground: the gust and the hub heights.
     // The melting-layer test of the precipitation type (stage 8), while the heights above ground are held.
-    let warm_aloft = rustwx_calc::ptype::warm_layer_aloft(&tk_arc, &hagl_vec, t2, nz, n);
-    f.clear_cache();
-    f.prepare_cache_for_time(ti);
-    let hagl = f.store_cached_field(format!("height_agl_{ti}"), hagl_vec);
+    let warm_aloft = rustwx_calc::ptype::warm_layer_aloft(&tk, &hagl, t2, nz, n);
     let mut uv = input::read_whole(f, path, ti, &["U", "V"])?;
     if let (Some(us), Some(vs)) = (uv.remove("U"), uv.remove("V")) {
         if us.len() == nz * ny * (nx + 1) && vs.len() == nz * (ny + 1) * nx {
@@ -366,12 +397,16 @@ pub fn compute(f: &WrfFile, path: &Path, ti: usize, g: Kept<'_>) -> Res<Surface>
                 }
                 Err(e) => miss(&mut absent, &["wspd80_ms", "wdir80_deg", "wspd100_ms", "wdir100_deg"], e),
             }
-            f.store_cached_field(format!("u_destag_{ti}"), ud);
-            f.store_cached_field(format!("v_destag_{ti}"), vd);
             match two.get("PBLH") {
                 Some(pblh) => {
                     let gust = (|| {
-                        let wspd = getvar(f, ti, "wspd", None, n, nz)?;
+                        // wrf-core's wspd (grid-relative speed of the destaggered wind, its expression) and wspd10.
+                        let wspd: Vec<f64> = ud
+                            .par_iter()
+                            .zip(vd.par_iter())
+                            .with_min_len(crate::CELLS_PER_TASK)
+                            .map(|(u, v)| (u * u + v * v).sqrt())
+                            .collect();
                         let w10 = getvar(f, ti, "wspd10", None, n, 1)?;
                         Ok::<_, String>(sfc::gust_10m(&hagl, &wspd, pblh, &w10, nz, n))
                     })();
@@ -392,33 +427,11 @@ pub fn compute(f: &WrfFile, path: &Path, ti: usize, g: Kept<'_>) -> Res<Surface>
     f.clear_cache();
     lap(&mut stages, "wind_ms");
 
-    // 7. Visibility, from the hydrometeors. Without rain and snow mixing ratios it would read clear air through
-    // precipitation, so it needs QCLOUD, QRAIN and QSNOW (ice and graupel are used when present).
-    let mut q = input::read_whole(f, path, ti, &["QCLOUD", "QRAIN", "QICE", "QSNOW", "QGRAUP"])?;
-    if let (Some(c), true, true) = (q.remove("QCLOUD"), q.contains_key("QRAIN"), q.contains_key("QSNOW")) {
-        let shape = rustwx_calc::GridShape::new(nx, ny).map_err(|e| e.to_string())?;
-        // `pressure`: the grid's own P+PB (kept by Arc; the Kuchera ratio below reads it too)
-        let vis = isolate("visibility", || {
-            rustwx_calc::visibility::compute_visibility(rustwx_calc::visibility::VisibilityInputs {
-                grid: shape,
-                nz,
-                pressure_pa: &pressure,
-                temperature_k: &tk_arc,
-                vapor_kgkg: &qv_arc,
-                cloud_kgkg: &c,
-                rain_kgkg: q.get("QRAIN").map(Vec::as_slice),
-                ice_kgkg: q.get("QICE").map(Vec::as_slice),
-                snow_kgkg: q.get("QSNOW").map(Vec::as_slice),
-                graupel_kgkg: q.get("QGRAUP").map(Vec::as_slice),
-            })
-            .map_err(|e| e.to_string())
-        });
-        match vis {
-            Ok(out) => planes.push(Plane { name: "visibility_m", units: "m", data: out.visibility_m.iter().map(|v| *v as f32).collect() }),
-            Err(e) => miss(&mut absent, &["visibility_m"], e),
-        }
-    } else {
-        miss(&mut absent, &["visibility_m"], "the frame carries no QCLOUD, QRAIN or QSNOW".into());
+    // 7. Visibility (computed with the cloud, stage 5), stored in its place.
+    match visibility {
+        Some(Ok(out)) => planes.push(Plane { name: "visibility_m", units: "m", data: out.visibility_m.iter().map(|v| *v as f32).collect() }),
+        Some(Err(e)) => miss(&mut absent, &["visibility_m"], e),
+        None => miss(&mut absent, &["visibility_m"], "the frame carries no QCLOUD, QRAIN or QSNOW".into()),
     }
     lap(&mut stages, "visibility_ms");
 
@@ -465,7 +478,7 @@ pub fn compute(f: &WrfFile, path: &Path, ti: usize, g: Kept<'_>) -> Res<Surface>
     drop(q);
     drop(warm_aloft);
     // The Kuchera ratio at this time, from the warmest level up to 500 hPa (the snow_kuchera_window map's ratio).
-    match rustwx_calc::snow::column_max(&tk_arc, &pressure, nz, n) {
+    match rustwx_calc::snow::column_max(&tk, &p, nz, n) {
         Ok(tmax) => planes.push(Plane {
             name: "snow_ratio_kuchera",
             units: "1",
@@ -485,6 +498,126 @@ pub fn compute(f: &WrfFile, path: &Path, ti: usize, g: Kept<'_>) -> Res<Surface>
     notes.retain(|k, _| held.contains(k.as_str()) || ["psfc_hpa", "orog_m", "t2_c", "td2_c", "u10_ms", "v10_ms"].contains(&k.as_str()));
     notes.insert("absent".into(), Value::Object(absent));
     Ok(Surface { planes, notes: Value::Object(notes), stages })
+}
+
+/// wrf-core's `slp` in Pa, as `getvar(.., "slp", units "Pa")` gives it (diag::pressure::compute_slp, wrf-python's
+/// reduction, then its hPa value times 100): its arithmetic and constants, per column on every core.
+fn sea_level_pa(pres: &[f64], tk: &[f64], qv: &[f64], z: &[f64], nxy: usize, nz: usize) -> Vec<f64> {
+    const G_SLP: f64 = 9.81;
+    const RD_SLP: f64 = 287.0;
+    const USSALR: f64 = 0.0065;
+    const PCONST: f64 = 10000.0;
+    const TC: f64 = 273.16 + 17.5;
+    (0..nxy)
+        .into_par_iter()
+        .with_min_len(crate::CELLS_PER_TASK / 8)
+        .map(|ij| {
+            let p_sfc = pres[ij];
+            let mut klo = 0usize;
+            let mut found = false;
+            for k in 0..nz {
+                if (p_sfc - pres[k * nxy + ij]) >= PCONST {
+                    klo = k;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                klo = nz - 1;
+            }
+            let khi = if klo > 0 { klo - 1 } else { klo + 1 };
+            let plo = pres[klo * nxy + ij];
+            let phi = pres[khi * nxy + ij];
+            let qlo = qv[klo * nxy + ij].max(0.0);
+            let qhi = qv[khi * nxy + ij].max(0.0);
+            let tlo = tk[klo * nxy + ij] * (1.0 + 0.608 * qlo);
+            let thi = tk[khi * nxy + ij] * (1.0 + 0.608 * qhi);
+            let zlo = z[klo * nxy + ij];
+            let zhi = z[khi * nxy + ij];
+            let p_at_pconst = p_sfc - PCONST;
+            let (t_at_pconst, z_at_pconst) = if (plo - phi).abs() < 1.0 {
+                (tlo, zlo)
+            } else {
+                let frac = (p_at_pconst.ln() - phi.ln()) / (plo.ln() - phi.ln());
+                (thi + frac * (tlo - thi), zhi + frac * (zlo - zhi))
+            };
+            let t_surf = t_at_pconst * (p_sfc / p_at_pconst).powf(USSALR * RD_SLP / G_SLP);
+            let mut t_sea_level = t_at_pconst + USSALR * z_at_pconst;
+            if t_surf <= TC && t_sea_level >= TC {
+                t_sea_level = TC;
+            } else {
+                t_sea_level = TC - 0.005 * (t_surf - TC) * (t_surf - TC);
+            }
+            let z_sfc = z[ij];
+            let hpa = 0.01 * (p_sfc * (2.0 * G_SLP * z_sfc / (RD_SLP * (t_sea_level + t_surf))).exp());
+            // getvar's unit conversion, hPa -> Pa (units::convert_value).
+            hpa * 100.0
+        })
+        .collect()
+}
+
+/// wrf-core's `freezing_level` (diag::extra::compute_freezing_level): the height above ground of the first 0 C
+/// crossing going up, 0 where the lowest level is below freezing (and where neither applies), per column on every
+/// core.
+fn freezing_level(tc: &[f64], h_agl: &[f64], nxy: usize, nz: usize) -> Vec<f64> {
+    (0..nxy)
+        .into_par_iter()
+        .with_min_len(crate::CELLS_PER_TASK / 8)
+        .map(|ij| {
+            for k in 0..nz - 1 {
+                let idx0 = k * nxy + ij;
+                let idx1 = (k + 1) * nxy + ij;
+                if tc[idx0] >= 0.0 && tc[idx1] < 0.0 {
+                    let frac = (0.0 - tc[idx0]) / (tc[idx1] - tc[idx0]);
+                    return h_agl[idx0] + frac * (h_agl[idx1] - h_agl[idx0]);
+                }
+            }
+            0.0
+        })
+        .collect()
+}
+
+/// wrf-core's `cloudfrac` (diag::cloud::compute_cloudfrac), [low, mid, high] one after another: per column, 100
+/// where some level of the band (low 1100 to 800 hPa, mid 800 to 450, high 450 to 0, ends included) holds cloud
+/// water plus ice above 1e-6 kg/kg, else 0; its arithmetic on its inputs (P+PB over 100; each species' max(0),
+/// summed, a missing QICE counting 0), the three bands in one pass over each column, the columns on every core.
+/// WHAT BREAKAGE THIS PREVENTS: wrf-core reads QCLOUD and QICE again on one thread (a NetCDF-4 frame inflates them
+/// chunk by chunk) and walks the grid three times on one thread.
+fn cloud_planes(pressure_pa: &[f64], qc: &[f64], qi: Option<&[f64]>, n: usize, nz: usize) -> Result<Vec<f64>, String> {
+    if pressure_pa.len() != n * nz || qc.len() != n * nz || qi.is_some_and(|q| q.len() != n * nz) {
+        return Err(format!("cloud: the pressure, QCLOUD and QICE volumes are not {nz} levels of {n} columns"));
+    }
+    const BANDS: [(f64, f64); 3] = [(800.0, 1100.0), (450.0, 800.0), (0.0, 450.0)];
+    let cloud_thresh = 1e-6;
+    let mut out = vec![0.0f64; 3 * n];
+    let (low, rest) = out.split_at_mut(n);
+    let (mid, high) = rest.split_at_mut(n);
+    low.par_iter_mut()
+        .zip(mid.par_iter_mut())
+        .zip(high.par_iter_mut())
+        .enumerate()
+        .with_min_len(crate::CELLS_PER_TASK / 8)
+        .for_each(|(ij, ((lo, mi), hi))| {
+            let mut max_cloud = [0.0f64; 3];
+            for k in 0..nz {
+                let idx = k * n + ij;
+                let p = pressure_pa[idx] / 100.0;
+                let qice = match qi {
+                    Some(q) => q[idx],
+                    None => 0.0,
+                };
+                let cloud = qc[idx].max(0.0) + qice.max(0.0);
+                for (b, (p_top, p_bot)) in BANDS.iter().enumerate() {
+                    if p <= *p_bot && p >= *p_top && cloud > max_cloud[b] {
+                        max_cloud[b] = cloud;
+                    }
+                }
+            }
+            for (v, m) in [lo, mi, hi].into_iter().zip(max_cloud) {
+                *v = if m > cloud_thresh { 100.0 } else { 0.0 };
+            }
+        });
+    Ok(out)
 }
 
 /// The run's own categorical type from its four planes (rain, freezing rain, ice pellets, snow; the NAM route's NAM_CRAIN,
@@ -508,6 +641,103 @@ mod route_type_tests {
         assert_eq!(got[0][..2], [1.0, 0.0]);
         assert!(got[3][2].is_nan());                          // missing stays missing, never 0
         assert!(route_type_planes([Some(&ra[..]), Some(&zr[..]), None, Some(&sn[..])], 3).is_none());
+    }
+}
+
+#[cfg(test)]
+mod exact_tests {
+    use super::*;
+
+    /// On a real history frame (`RW_COLUMNS_WRFOUT`, time 0): the temperature, height above ground, slp (Pa),
+    /// freezing level and wind speed made here are wrf-core's getvar values bit for bit, from the parallel grid's
+    /// own pressure, temperature and height (the inputs the column store hands the section).
+    #[test]
+    fn planes_made_here_are_getvars() {
+        let Ok(path) = std::env::var("RW_COLUMNS_WRFOUT") else { return };
+        let path = std::path::Path::new(&path);
+        let f = WrfFile::open(path).unwrap();
+        let g = crate::input::wrf_grid(&f, path, 0).unwrap();
+        let (n, nz) = (g.nx * g.ny, g.nz);
+        let get = |name: &str, units: Option<&str>| {
+            let opts = ComputeOpts { units: units.map(str::to_string), ..ComputeOpts::default() };
+            wrf_core::getvar(&f, name, Some(0), &opts).unwrap().data
+        };
+        let same = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+        let mut raw = crate::input::read_whole(&f, path, 0, &["T", "QVAPOR"]).unwrap();
+        let (theta, qv) = (raw.remove("T").unwrap(), raw.remove("QVAPOR").unwrap());
+        let tk: Vec<f64> = theta.iter().zip(&g.p).map(|(th, pr)| (th + 300.0) * (pr / P0).powf(KAPPA)).collect();
+        let hagl: Vec<f64> = g.z.iter().enumerate().map(|(idx, hv)| hv - g.terrain[idx % n]).collect();
+        assert!(same(&tk, &f.temperature(0).unwrap()), "temperature");
+        assert!(same(&hagl, &f.height_agl(0).unwrap()), "height_agl");
+        assert!(same(&g.p, &f.full_pressure(0).unwrap()) && same(&g.t, &f.temperature_c(0).unwrap()) && same(&g.z, &f.height_msl(0).unwrap()));
+        assert!(same(&sea_level_pa(&g.p, &tk, &qv, &g.z, n, nz), &get("slp", Some("Pa"))), "slp");
+        assert!(same(&freezing_level(&g.t, &hagl, n, nz), &get("freezing_level", None)), "freezing_level");
+        let ud = f.u_destag(0).unwrap();
+        let vd = f.v_destag(0).unwrap();
+        let wspd: Vec<f64> = ud.iter().zip(vd.iter()).map(|(u, v)| (u * u + v * v).sqrt()).collect();
+        assert!(same(&wspd, &get("wspd", None)), "wspd");
+    }
+}
+
+#[cfg(test)]
+mod cloud_tests {
+    use super::cloud_planes;
+
+    /// The cloud planes are wrf-core's cloudfrac bit for bit: on a real history frame (`RW_COLUMNS_WRFOUT`, time 0)
+    /// when one is named, and always on a small grid whose bands, edges (800 and 450 hPa exactly), negative and NaN
+    /// mixing ratios and missing ice are each met.
+    #[test]
+    fn cloud_planes_are_wrf_cores() {
+        // wrf-core's arithmetic, written out as its three passes (diag::cloud::compute_cloudfrac).
+        fn three_passes(p_pa: &[f64], qc: &[f64], qi: &[f64], n: usize, nz: usize) -> Vec<f64> {
+            let pres_hpa: Vec<f64> = p_pa.iter().map(|v| v / 100.0).collect();
+            let mut out = vec![];
+            for (p_top, p_bot) in [(800.0, 1100.0), (450.0, 800.0), (0.0, 450.0)] {
+                for ij in 0..n {
+                    let mut max_cloud = 0.0f64;
+                    for k in 0..nz {
+                        let idx = k * n + ij;
+                        let p = pres_hpa[idx];
+                        if p <= p_bot && p >= p_top {
+                            let cloud = qc[idx].max(0.0) + qi[idx].max(0.0);
+                            if cloud > max_cloud {
+                                max_cloud = cloud;
+                            }
+                        }
+                    }
+                    out.push(if max_cloud > 1e-6 { 100.0 } else { 0.0 });
+                }
+            }
+            out
+        }
+        let (n, nz) = (64, 12);
+        let mut p = vec![0.0; n * nz];
+        let mut qc = vec![0.0; n * nz];
+        let mut qi = vec![0.0; n * nz];
+        for ij in 0..n {
+            for k in 0..nz {
+                let idx = k * n + ij;
+                p[idx] = [100_000.0, 80_000.0, 45_000.0][k % 3] - 1000.0 * (k / 3) as f64 * (ij % 2) as f64;
+                qc[idx] = [0.0, 2e-6, -1e-3, f64::NAN, 5e-7, 1e-6][(ij + k) % 6];
+                qi[idx] = [0.0, 6e-7, 1e-5, -2e-6][(ij * 3 + k) % 4];
+            }
+        }
+        let got = cloud_planes(&p, &qc, Some(&qi), n, nz).unwrap();
+        let want = three_passes(&p, &qc, &qi, n, nz);
+        assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()));
+        let zeros = vec![0.0; n * nz];
+        let got = cloud_planes(&p, &qc, None, n, nz).unwrap();
+        assert!(got.iter().zip(&three_passes(&p, &qc, &zeros, n, nz)).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert!(got.iter().any(|v| *v == 100.0) && got.iter().any(|v| *v == 0.0));
+
+        let Ok(path) = std::env::var("RW_COLUMNS_WRFOUT") else { return };
+        let path = std::path::Path::new(&path);
+        let f = wrf_core::WrfFile::open(path).unwrap();
+        let want = wrf_core::getvar(&f, "cloudfrac", Some(0), &wrf_core::ComputeOpts::default()).unwrap().data;
+        let mut q = crate::input::read_whole(&f, path, 0, &["QCLOUD", "QICE"]).unwrap();
+        let qi = q.remove("QICE");
+        let got = cloud_planes(&f.full_pressure(0).unwrap(), &q.remove("QCLOUD").unwrap(), qi.as_deref(), f.nx * f.ny, f.nz).unwrap();
+        assert_eq!(got.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count(), 0);
     }
 }
 

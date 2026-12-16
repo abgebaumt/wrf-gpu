@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 import pytest
-from gpuwm import hubwind, rustwx
+from gpuwm import cli, hubwind, render as rendering, rustwx
 
 
 def test_configured_heights_and_row_driven_curve_reach_native_request(tmp_path):
@@ -16,6 +16,10 @@ def test_configured_heights_and_row_driven_curve_reach_native_request(tmp_path):
     assert request['options']['turbine'] == 'new_curve'
     assert request['inputs'] == [str(tmp_path / 'wrfout_d02')]
     assert request['products'] == ['hub_capacity_factor']
+    assert (request['width'], request['height']) == (1200, 900)
+    # No --size: the renderer plans each map's canvas from the domain, where every one was 1200 x 900.
+    planned = hubwind._request(config, [tmp_path / 'wrfout_d02'], tmp_path, [], 'd02', None)
+    assert 'width' not in planned and 'height' not in planned
 
 
 def test_go_forwards_hubwind_forecast_configuration(tmp_path):
@@ -53,6 +57,29 @@ def test_native_rows_are_packaged_and_licensed():
     assert {r['license'] for r in rows['turbines']} == {'BSD-3-Clause'}
     assert all(r['url'].startswith('https://') and r['license_url'] for r in rows['observations'])
     assert {r['height_m'] for r in rows['observations']} >= {100, 300}
+
+
+def test_the_hub_door_hands_its_theme_to_the_renderer(tmp_path, monkeypatch):
+    """`gpuwm render --products hub_speed --theme FILE` dropped the theme: the maps were drawn in the default look and
+    without the source label, and so the licence credit, that the theme names."""
+    monkeypatch.delenv("RUSTWX_THEME", raising=False)
+    monkeypatch.chdir(tmp_path)
+    frame = tmp_path / "wrfout_d02_2024-05-07_06_00_00"
+    frame.write_bytes(b"x")
+    monkeypatch.setattr(rendering, "_file_variables", lambda path: set(hubwind._HUB_FIELDS))
+    monkeypatch.setattr(rendering, "require_renderer", lambda: Path("/native/renderer"))
+    monkeypatch.setattr(rendering, "_history_series_record", lambda path: ("one place", ()))
+    monkeypatch.setattr(rendering, "_grid_spacing_m", lambda path: 3000.0)
+    monkeypatch.setattr(hubwind, "_publish_hubwind_receipt", lambda *a: None)
+    receipt = tmp_path / "receipt.json"
+    receipt.write_text("{}")
+    seen = []
+    monkeypatch.setattr(rustwx.subprocess, "run", lambda *a, **kw: seen.append(kw["env"].get("RUSTWX_THEME"))
+                        or SimpleNamespace(returncode=0, stderr="", stdout=f"RECEIPT\t{receipt}\n"))
+    door = ["render", str(frame), "--products", "hub_speed", "--out", str(tmp_path / "png")]
+    assert cli.main([*door, "--theme", "woof-dark"]) == 0
+    assert cli.main(door) == 0
+    assert seen == ["woof-dark", None]
 
 
 def _png(path: Path) -> Path:

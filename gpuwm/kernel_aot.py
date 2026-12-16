@@ -6,7 +6,6 @@ from __future__ import annotations
 
 from gpuwm.backend import compilation_target as _compilation_target
 
-import base64
 from contextlib import contextmanager
 import hashlib
 import json
@@ -520,13 +519,13 @@ class Pack:
 
     @staticmethod
     def image(row):
-        """The row's verified cubin bytes, or None when they fail their digest."""
+        """The row's verified cubin bytes, or None when they fail their digest or do not unpack."""
+        from gpuwm.kernel_pack import image
         try:
-            if "cubin_xz_base64" in row:
-                blob = lzma.decompress(base64.b64decode(row["cubin_xz_base64"], validate=True))
-            else:
-                blob = base64.b64decode(row["cubin_base64"], validate=True)
-        except (KeyError, ValueError, lzma.LZMAError):
+            blob = image(row)
+        except ValueError as error:
+            # Named once: a damaged group takes every image in it, and the run compiles those instead.
+            _warn_once(("image", str(error)), f"{error}; the kernels it held compile through NVRTC")
             return None
         if blob[:4] != b"\x7fELF" or hashlib.sha256(blob).hexdigest() != row.get("cubin_sha256"):
             return None
@@ -537,13 +536,10 @@ class Pack:
         if row is None:
             return None, reason, None
         try:
-            if "cubin_xz_base64" in row:
-                blob = lzma.decompress(base64.b64decode(row["cubin_xz_base64"], validate=True))
-            else:
-                blob = base64.b64decode(row["cubin_base64"], validate=True)
-            digest = hashlib.sha256(blob).hexdigest()
-            if blob[:4] != b"\x7fELF" or digest != row["cubin_sha256"]:
+            blob = self.image(row)
+            if blob is None:
                 return None, "cubin_digest_mismatch", None
+            digest = row["cubin_sha256"]
             root = Path(cache_directory) / "gpuwm-aot"
             root.mkdir(parents=True, exist_ok=True)
             path = root / (digest + ".cubin")

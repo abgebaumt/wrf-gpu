@@ -99,7 +99,8 @@ def test_rrfs_start_carries_the_five_and_rrfs_boundary_rows_carry_water_vapour_o
     # The fetches agree: the start takes 450 + 30 records, the boundary window 225 + 29 per lead.
     window = resolve_request("rrfs", cycle=datetime(2026, 12, 11, 21), hours=3)
     for obj, state in zip(window.objects, record_profile_plan(window, initial_state_profile("rrfs")).objects):
-        names = {clause[0] for clause in state.record_index["select"]}
+        # A clause may name a record's second index name too (CLMR|CLWMR).
+        names = {name for clause in state.record_index["select"] for name in clause[0].split("|")}
         edge = "|".join(clause[0] for clause in obj.record_index["select"])
         for idx_name in HYDRO:
             assert not re.search(rf"(^|\|){idx_name}($|\|)", edge), (obj.role, idx_name)

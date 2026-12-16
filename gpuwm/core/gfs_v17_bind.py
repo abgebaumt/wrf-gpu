@@ -588,6 +588,10 @@ class GfsV17Bindings:
             rad_dir = ensure_radiation_data_dir(self.radiation_data)
             self._rad = GfsRadiation(self.nlev, precision="double" if self.numerics == "strict" else "single",
                                      data_dir=rad_dir)
+            from gpuwm.core import gfs_radiation_w30
+            if gfs_radiation_w30.enabled():
+                # GPUWM_GFS_RRTMGP_W30=1 (experimental, opt-in): another cloud form.
+                gfs_radiation_w30.attach(self._rad)
         return self._rad
 
     def nsst(self, state, ctx) -> None:

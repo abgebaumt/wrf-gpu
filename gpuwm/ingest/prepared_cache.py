@@ -1056,6 +1056,10 @@ PREPARATION_INERT_RUN_FIELDS = SFIRE_PREPARATION_INERT_RUN_FIELDS | frozenset({
     # forecast SERVES the ring (lateral_bc._held_resident_interval), never
     # while the tables are prepared: one prepared boundary serves any value.
     "run.lbc_hydrometeor_envelope_km",
+    # The RUC snow energy closure is read by forecast physics only (its
+    # start-pack consistency runs at the forecast's cold start).
+    "run.ruc_snow_closure",
+    "run.qv_relaxation_mass",
     # The slab snow switch is read by forecast physics only; preparation
     # writes the same initial snow fields under either value. It remains
     # part of the slab checkpoint identity.
@@ -1089,6 +1093,7 @@ PREPARATION_INERT_RUN_FIELDS = SFIRE_PREPARATION_INERT_RUN_FIELDS | frozenset({
     # diffusion step (ingest/real.py). One verified preparation therefore
     # serves these policies. They remain strict restart/trajectory identity.
     "run.epssm", "run.diff_6th_opt", "run.diff_6th_factor",
+    "run.rain_mix6_off",
     "run.diff_6th_slopeopt",
     # The horizontal scalar transport marker (2582c065c9): whether an
     # order-2 run keeps the historical phi-2 / transport-5 path or runs
@@ -1123,6 +1128,8 @@ PREPARATION_INERT_RUN_FIELDS = SFIRE_PREPARATION_INERT_RUN_FIELDS | frozenset({
     "run.bl_mynn_version",
     "run.bl_mynn_gsd41_unsquared_qtke",
     "run.bl_mynn_cloud_tendency_form",
+    # Correct-mode MY2 (3.0.16), the column water of the same solver.
+    "run.mynn_column_mass",
     # cycling decides only what the first MYNN call keeps from the loaded
     # start; preparation computes nothing from it.
     "run.cycling",
@@ -1266,6 +1273,10 @@ PREPARATION_INERT_RUN_FIELDS = SFIRE_PREPARATION_INERT_RUN_FIELDS | frozenset({
     # radiation and surface calls (gpuwm.core.topo_radiation), from the
     # prepared terrain; no prepared array depends on them.
     "run.slope_rad", "run.topo_shading", "run.shadlen",
+    # The experimental physics options (docs/physics-options.md): read by the
+    # forecast's surface layer and PBL, after its radiation calls and at its
+    # reflectivity output; no prepared array depends on them.
+    "run.pbl3d_opt", "run.cloud_shadow_3d", "run.p3_wet_ice_refl",
     # THE CHEM OPERATOR'S SWITCHES (smoke / GOCART-lite / CAMS program,
     # gpuwm/config.py after adaptive_nest_lattice).  Each is read by the
     # forecast's chem step or chem transport and by nothing that builds a
@@ -2653,6 +2664,14 @@ class PreparedCacheStream:
         if vertical_velocity_initialization.get("policy") == "carried-from-source":
             cache_metadata["vertical_velocity_initialization"] = (
                 vertical_velocity_initialization)
+        # The start's column assembly, by the same emptiness contract: the
+        # row is written only when a model-level source kept its levels near
+        # the surface, so an isobaric or exact-mode cache canonicalizes to the
+        # bytes it did before.
+        column_assembly = _json_copy(
+            getattr(initial_result, "vertical_column_assembly", {}) or {})
+        if column_assembly.get("zap_close_levels_pa", 500.0) != 500.0:
+            cache_metadata["vertical_column_assembly"] = column_assembly
         # The water surface's receipt, and the skin temperatures taken from
         # the other surface because the source held none of the target's
         # own, ride the bundle only when there is something to say, by the

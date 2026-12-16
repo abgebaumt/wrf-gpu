@@ -140,19 +140,29 @@ def test_moving_report_keeps_each_segment_edge_receipt():
     assert _moving_edge_record([{}]) is None
 
 
+def _one_column(side):
+    import numpy as np
+    value = np.zeros((1, 40, 40), dtype="f")
+    value[(slice(None), 20) if side in ("west", "east") else (..., 20)] = 1
+    return value
+
+
 def test_ring_reports_weighted_sides_per_member(capsys):
     from types import SimpleNamespace as NS
     import numpy as np
     from gpuwm.ingest import lateral_bc as bc
 
-    def sample(start, end, drops):
+    def sample(start, end, cells):
+        # A deck along the whole edge comes in; a cell one column wide is
+        # not served.
         fields = {}
         for side in ("west", "east", "south", "north"):
-            value = np.full((1, 12, 12), 0 if side == "east" else 1, dtype="f")
-            tendency = -value / (end - start) if side in drops else value * 0
-            fields[side] = NS(value=value, tendency=tendency, time_law=None)
+            value = np.full((1, 40, 40), 0 if side == "east" else 1, dtype="f")
+            if side in cells:
+                value = _one_column(side)
+            fields[side] = NS(value=value, tendency=value * 0, time_law=None)
         iv = NS(start_seconds=start, end_seconds=end, fields={"qr": NS(**fields)})
-        return bc._held_host_sides_served(iv, 1)[1]
+        return bc._held_host_sides_served(iv, 12)[1]
 
     bc.reset_hydrometeor_ring_ledger()
     try:
@@ -161,7 +171,8 @@ def test_ring_reports_weighted_sides_per_member(capsys):
         b = sample(1, 3, {"north"})
         z = bc.hydrometeor_ring_receipt(cfg)
         assert z["served_fraction_of_source_by_side"]["qr"] == {
-            "west": 1., "east": None, "south": .8, "north": .5}
+            "west": 1., "east": None, "south": pytest.approx(80 / 81),
+            "north": pytest.approx(40 / 42)}
         assert "qr/south" in capsys.readouterr().err
         members = bc.ensemble_hydrometeor_ring_receipt(
             cfg, ("qr",), {1: {(0, 1): a}, 2: {(1, 3): b}})["members"]
@@ -186,12 +197,11 @@ def test_concurrent_forecasts_keep_separate_ring_receipts(capsys):
         bc.reset_hydrometeor_ring_ledger()
         fields = {}
         for name in ("west", "east", "south", "north"):
-            value = np.ones((1, 12, 12), dtype="f")
-            fields[name] = NS(value=value, tendency=-value if side == name else 0 * value,
-                              time_law=None)
+            value = _one_column(name) if side == name else np.ones((1, 40, 40), dtype="f")
+            fields[name] = NS(value=value, tendency=0 * value, time_law=None)
         interval = NS(start_seconds=0, end_seconds=1, fields={"qr": NS(**fields)})
         sync.wait()
-        bc._held_host_sides(interval, 1)
+        bc._held_host_sides(interval, 12)
         sync.wait()
         return bc.hydrometeor_ring_receipt(cfg)["near_zero"]
 

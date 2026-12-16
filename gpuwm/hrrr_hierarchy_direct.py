@@ -30,6 +30,7 @@ from gpuwm.experiment import build_experiment, deferred_perturbation_config
 from gpuwm.hrrr_forecast import hrrr_forcing_end_hour
 from gpuwm.hrrr_native_static import (
     sha256_file,
+    require_root_selection,
     verified_static_catalog,
     verify_hrrr_native_static,
 )
@@ -2085,11 +2086,7 @@ def prepare_hrrr_hierarchy(
             Path(wps_namelist), Path(geog_root),
             [domain.grid_id for domain in native_exp.domains],
             **selection_carrier_kwargs(static_highres))
-        if catalog_receipt["selections"]["d01"] != static_receipt.get(
-                "geog_selection"):
-            raise ValueError(
-                "WPS d01 GEOG selection differs from the sealed root static "
-                "selection")
+        require_root_selection(catalog_receipt, static_receipt)
         catalog = NestedInputCatalog(
             snapshots=snapshots, static_catalog=static_catalog,
             water_temperature_policy=case_policy["water_temperature_policy"],

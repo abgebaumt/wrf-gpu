@@ -164,8 +164,9 @@ gpuwm go CONFIG --hydro [SETTINGS.toml]
 These are templates for complete settings, not completed demo results.
 Standalone duration must be an exact positive multiple of the hydro interval.
 `hydro run` also accepts `--device N` and `--restart PATH`. For coupled runs,
-`go --hydro` without a path uses the forecast configuration's `[hydro]` table;
-a `[hydro]` table with `enabled = true` also enables coupling without the flag.
+`go --hydro on` finds or builds the fabric that covers the domain, and
+`go --hydro SETTINGS.toml` reads a settings file's `[hydro]` table. `gpuwm go`
+and `gpuwm check` refuse a `[hydro]` table in the forecast configuration itself.
 The hydro interval must match its parent land-surface cadence.
 All accepted flags appear in [CLI-OPTIONS.md](CLI-OPTIONS.md).
 

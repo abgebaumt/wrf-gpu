@@ -233,6 +233,7 @@ def restore(collector):
             source_label=getattr(collector, "source_label", None),
             # A resumed run's maps name their totals' period from the run's start, as before its restart.
             totals_since=getattr(collector, "start_time", None),
+            percentile_unavailable=getattr(collector, "percentile_unavailable", None),
             # THE BREAKAGE THIS PREVENTS (restart check, 11 Dec 2026): a spool restored from the
             # restart roster had no member pool, so a resumed roster run wrote no pool frame after its restart (m15
             # kept f00-f03 of six hours, m16 none) and the pooled maps could not take its members.

@@ -271,8 +271,7 @@ def test_a_nest_off_the_hrrr_static_grid_plans_the_sources_own_datasets(tmp_path
     """A 1 km nest under ``[static] source = "hrrr-conus-v4"`` is rebuilt from
     the source's off-grid datasets; fetch-geog --config and go's preflight
     must name them.  Defect (2026-10-24): the plan named the default
-    inventory and preparation refused at the nest for bnu_soiltype_top,
-    bnu_soiltype_bot and lai_modis_30s."""
+    inventory and preparation refused at the nest for the source's own."""
     import tomllib
     from gpuwm.cli import main
     from gpuwm.geog_assets import geography_for_run
@@ -285,5 +284,8 @@ def test_a_nest_off_the_hrrr_static_grid_plans_the_sources_own_datasets(tmp_path
     raw = tomllib.loads(config.read_text(encoding="utf-8"))
     assert (raw.get("static") or {}).get("source") == "hrrr-conus-v4"
     plan = geography_for_run(config)
-    for name in ("bnu_soiltype_top", "bnu_soiltype_bot", "lai_modis_30s"):
-        assert name in plan["datasets"], plan
+    assert "lai_modis_30s" in plan["datasets"], plan
+    # The source's soil pair has no stated licence, so the plan stages the
+    # default texture the nest builds on without it.
+    assert "soilgrids" in plan["datasets"], plan
+    assert not {"bnu_soiltype_top", "bnu_soiltype_bot"} & set(plan["datasets"]), plan
