@@ -231,8 +231,10 @@ def test_relay_refuses_changed_prefix_interval_and_keeps_old_bytes(tmp_path):
 def test_a_dead_producer_is_a_clean_stream_failure(tmp_path):
     writer, _, prefix = _prefix(tmp_path)
     with pytest.raises(stream.BoundaryProducerFailed, match="exited 7"):
+        # The producer's interpreter start counts against the time limit; 30 s
+        # leaves a loaded host room, and a missed exit still ends on the limit.
         continue_prefix(prefix, tmp_path / "absent", producer_argv=[sys.executable, "-c", "raise SystemExit(7)"],
-                        poll_seconds=.01, timeout_seconds=5)
+                        poll_seconds=.01, timeout_seconds=30)
     assert "exited 7" in (prefix / "boundary-stream/failed.json").read_text()
     writer._stop_heartbeat(final="stopped")
 

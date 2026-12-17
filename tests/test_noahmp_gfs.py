@@ -53,13 +53,20 @@ def test_fpvs_table_equals_gpvs():
     assert mine["tb"][0].tobytes() == ref[2:].tobytes()
 
 
-def test_only_the_verified_option_set_is_accepted():
-    cp = pytest.importorskip("cupy")
-    from gpuwm.core.noahmp_gfs import NoahmpGFS
-    with pytest.raises(ValueError):
-        NoahmpGFS(options={"sfc": 1})
+def test_another_option_set_runs_the_forward():
+    """Up to 3.0.16 every option set but GFS v17's was refused here, naming no breakage of the forward (only the
+    derivative is built for one set; it refuses the others, tests/test_noahmp_gfs_option_sets.py)."""
+    cp = _device_or_skip()
+    from gpuwm.core.noahmp_gfs import GFS_V17_OPTIONS, NoahmpGFS
     with pytest.raises(ValueError):
         NoahmpGFS(precision="f16")
+    with pytest.raises(ValueError, match="RUN=5 is refused"):
+        NoahmpGFS(options={"run": 5})
+    m, a, _ = _run_fixture("f64", dict(GFS_V17_OPTIONS, CRS=1, SFC=1))
+    _, b, _ = _run_fixture("f64", GFS_V17_OPTIONS)
+    assert (m.options["CRS"], m.options["SFC"]) == (1, 1)
+    ta, tb = cp.asnumpy(a["tskin"]), cp.asnumpy(b["tskin"])
+    assert np.isfinite(ta).all() and not np.array_equal(ta, tb)
 
 
 def _device_or_skip():

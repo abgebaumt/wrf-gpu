@@ -10,11 +10,11 @@
     "cupy.ReductionKernel",
     "cupy.cuda.compiler.compile_using_nvrtc"
   ],
-  "site_count": 584,
+  "site_count": 587,
   "site_count_by_kind": {
     "cupy.ElementwiseKernel": 52,
     "cupy.RawKernel": 59,
-    "cupy.RawModule": 353,
+    "cupy.RawModule": 356,
     "cupy.ReductionKernel": 14,
     "cupy.cuda.compiler.compile_using_nvrtc": 106
   },
@@ -32,7 +32,7 @@
     "tests": {
       "cupy.ElementwiseKernel": 6,
       "cupy.RawKernel": 20,
-      "cupy.RawModule": 116,
+      "cupy.RawModule": 119,
       "cupy.ReductionKernel": 2,
       "cupy.cuda.compiler.compile_using_nvrtc": 32
     },
@@ -6062,6 +6062,48 @@
       "call_sha256": "06537d68999f52c3558cc744441e9720777f554ad59ec938742358c50ff23ad8"
     },
     {
+      "site": "tests/test_ad_regional_sw_pifm_gpu.py::_forward_layers#0",
+      "file": "tests/test_ad_regional_sw_pifm_gpu.py",
+      "qualname": "_forward_layers",
+      "ordinal": 0,
+      "surface": "tests",
+      "constructor": "cp.RawModule",
+      "constructor_kind": "cupy.RawModule",
+      "enclosing": "_forward_layers",
+      "takes_caller_options": true,
+      "options_argument_present": true,
+      "options_expression": "(\"-std=c++17\", \"--fmad=false\")",
+      "options": [
+        "-std=c++17",
+        "--fmad=false"
+      ],
+      "options_element_expressions": [
+        "\"-std=c++17\"",
+        "\"--fmad=false\""
+      ],
+      "options_are_literal": true,
+      "text": "mod = cp.RawModule(code=_forward_pifm_source() + _FWD_KERNEL, options=(\"-std=c++17\", \"--fmad=false\"))",
+      "call_sha256": "68a60660229fdfec7781a94850ab94a2533ee79942fd07063c104d182b7d7de2"
+    },
+    {
+      "site": "tests/test_ad_regional_sw_pifm_gpu.py::_layer_tangents#0",
+      "file": "tests/test_ad_regional_sw_pifm_gpu.py",
+      "qualname": "_layer_tangents",
+      "ordinal": 0,
+      "surface": "tests",
+      "constructor": "cp.RawModule",
+      "constructor_kind": "cupy.RawModule",
+      "enclosing": "_layer_tangents",
+      "takes_caller_options": true,
+      "options_argument_present": true,
+      "options_expression": "opts",
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "mod = cp.RawModule(code=code, options=opts)",
+      "call_sha256": "5e97b58784820cb4d7b91bd0f4b1c368eac30bb5bf1fb46a1c9667784dab3e6e"
+    },
+    {
       "site": "tests/test_ad_store_semantics_gpu.py::test_a_store_into_an_input_view_does_not_compile#0",
       "file": "tests/test_ad_store_semantics_gpu.py",
       "qualname": "test_a_store_into_an_input_view_does_not_compile",
@@ -8638,6 +8680,28 @@
       "options_are_literal": true,
       "text": "module = cp.RawModule(code=source, options=(\"-std=c++17\",))",
       "call_sha256": "6e4eee9406801d06705c8670fbde0d1301384fc4ec4accadf6a137dd8d172a3e"
+    },
+    {
+      "site": "tests/test_thompson_closed_selections_gpu.py::test_closed_selections_match_fmax_on_this_card#0",
+      "file": "tests/test_thompson_closed_selections_gpu.py",
+      "qualname": "test_closed_selections_match_fmax_on_this_card",
+      "ordinal": 0,
+      "surface": "tests",
+      "constructor": "cp.RawModule",
+      "constructor_kind": "cupy.RawModule",
+      "enclosing": "test_closed_selections_match_fmax_on_this_card",
+      "takes_caller_options": true,
+      "options_argument_present": true,
+      "options_expression": "(\"-std=c++17\",)",
+      "options": [
+        "-std=c++17"
+      ],
+      "options_element_expressions": [
+        "\"-std=c++17\""
+      ],
+      "options_are_literal": true,
+      "text": "mod = cp.RawModule(code=_helpers() + _KERNEL, options=(\"-std=c++17\",))",
+      "call_sha256": "0cf2e52ed4944c5bc721d6f64ed7bfd12b0ad7de8e46dc4619ad35fd10d88261"
     },
     {
       "site": "tests/test_thompson_fast_pow_gpu.py::test_each_algebraic_form_stays_within_a_few_ulp_of_the_call_it_replaces#0",

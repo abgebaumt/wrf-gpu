@@ -253,16 +253,7 @@ def batch_memory(shape, member, *, profile=None):
     the free memory it is compared with is read with the context already made.
     """
     from gpuwm.core import preflight
-    from gpuwm.core.grid import make_base_state, make_vertical_coord
-    from gpuwm.experiment import experiment_from_run_config
-    from gpuwm.verify.cases import convective_boundary_layer as cbl
-    cfg = stepped_config(shape, member)
-    experiment = experiment_from_run_config(cfg, member.start)
-    # The radiation column goes on above the model top, so the workspace
-    # depends on the pressure there.
-    base = make_base_state(make_vertical_coord(cfg.nz), cbl._theta_profile, p_surf=cfg.p_surf, ztop=cfg.ztop)
-    experiment = dataclasses.replace(
-        experiment, vertical=dataclasses.replace(experiment.vertical, p_top=float(base.p_top)))
+    experiment = _member_experiment(shape, member)
     price = preflight.estimate_experiment(experiment, profile=profile)
     domain = price.domains[0]
     itemized = domain.resident_bytes + domain.transient_bytes + price.workspace_bytes
@@ -326,7 +317,9 @@ def build_member(shape, member):
     """Build one member on the current device, stream and allocator.
 
     The same construction as ``tools/les_throughput.py`` (the probe behind the
-    measured single-run and MPS rates), with the member's own values.
+    measured single-run and MPS rates), with the member's own values, and with
+    full physics the radiation chunk workspace the member's price counts
+    (:func:`member_radiation_workspace`).
     """
     import numpy as np
     from gpuwm.verify.cases import convective_boundary_layer as cbl
@@ -348,7 +341,51 @@ def build_member(shape, member):
             radiation_longitude=np.full((cfg.ny, cfg.nx), member.lon))
         if state.physics is None:
             state.physics = driver
+        workspace = member_radiation_workspace(shape, member)
+        if workspace is not None:
+            from gpuwm.core.radiation_composition import attach_modern_workspace
+            attach_modern_workspace(state.physics.radiation_callable, workspace)
     return cfg, state
+
+
+def _member_experiment(shape, member):
+    """The member's experiment as its price reads it, model top included."""
+    from gpuwm.core.grid import make_base_state, make_vertical_coord
+    from gpuwm.experiment import experiment_from_run_config
+    from gpuwm.verify.cases import convective_boundary_layer as cbl
+    cfg = stepped_config(shape, member)
+    experiment = experiment_from_run_config(cfg, member.start)
+    # The radiation column goes on above the model top, so the workspace
+    # depends on the pressure there.
+    base = make_base_state(make_vertical_coord(cfg.nz), cbl._theta_profile, p_surf=cfg.p_surf, ztop=cfg.ztop)
+    return dataclasses.replace(
+        experiment, vertical=dataclasses.replace(experiment.vertical, p_top=float(base.p_top)))
+
+
+def member_radiation_workspace(shape, member, *, array_module=None):
+    """The RRTMGP chunk workspace a member's price counts, made on the current
+    device, stream and allocator; None where the member's radiation has none.
+    ``array_module`` (NumPy) makes it on the host, for a check without a card.
+
+    THE BREAKAGE THIS PREVENTS: the member's price (:func:`batch_memory`) is
+    the engine's itemized price, which runs radiation in column chunks over
+    one workspace held for the run, as a forecast does. The member ran it
+    without one: every call took the whole domain at once and allocated its
+    own optical depths (653 MiB for 64 x 64 x 60), which the pool then split
+    for the step's small arrays, so the next call allocated another. One
+    member held 1,853 MiB at its second radiation call against the 1,331 MiB
+    pool share its price counts, and two members fitted the room their price
+    asks only when one's call ended before the other's began (a release
+    gate's loaded GPU lane wrote one off).
+    """
+    if shape.physics != "full":
+        return None
+    from gpuwm.core.model import SharedRRTMGPChunkWorkspace, uses_modern_rrtmgp_workspace
+    experiment = _member_experiment(shape, member)
+    if not uses_modern_rrtmgp_workspace(experiment):
+        return None
+    return SharedRRTMGPChunkWorkspace(nz=experiment.root.run.nz, column_chunk=experiment.column_chunk,
+                                      p_top=experiment.vertical.p_top, _array_module=array_module)
 
 
 def _stamp(start, seconds):

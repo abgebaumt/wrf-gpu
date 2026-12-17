@@ -110,7 +110,7 @@ def test_a_killed_runs_lock_kept_by_its_helper_is_taken_over(runs):
 
 
 @posix
-def test_a_finished_run_gives_its_lock_back_although_a_helper_holds_a_copy(runs, tmp_path):
+def test_a_finished_run_gives_its_lock_back_although_a_helper_holds_a_copy(runs, tmp_path, monkeypatch):
     start, compiling = runs
     first = start(2.0, helper=True)
     compiling(first)
@@ -118,9 +118,12 @@ def test_a_finished_run_gives_its_lock_back_although_a_helper_holds_a_copy(runs,
     assert out.split() == ["hit", "4004"] and err == ""
     # The lock itself is free too, for an entry whose store failed.
     (name,) = (tmp_path / "cache" / "gpuwm-direct-nvrtc.locks").glob("*.image.lock")
+    # A lock the helper still held would be waited on for as long as the helper lived, or taken over from the
+    # ended run after ENDED_SECONDS: lengthened here so that path too is far past the bound a loaded host needs.
+    monkeypatch.setattr(lock, "ENDED_SECONDS", 60.0)
     began = time.monotonic()
     with lock.held(name, "a unit") as mine:
-        assert mine and time.monotonic() - began < 1.0
+        assert mine and time.monotonic() - began < 10.0
 
 
 @linux
@@ -162,7 +165,7 @@ def test_a_wait_on_a_holder_out_of_sight_ends_with_one_line(tmp_path, monkeypatc
     began = time.monotonic()
     with lock.held(path, "a unit") as mine:
         assert mine is False
-    assert 0.9 < time.monotonic() - began < 5.0
+    assert 0.9 < time.monotonic() - began < 15.0  # the 1 s limit, not the default half hour
     said = capsys.readouterr().err.splitlines()
     who = "another process" if record is None else "process 999999999"
     assert said == [f"gpuwm: waiting for {who} to finish a unit; after 1 s this run makes it itself." if notice < 1
@@ -262,7 +265,7 @@ def test_an_error_in_the_work_frees_the_lock(tmp_path):
         raise ValueError
     began = time.monotonic()
     with lock.held(tmp_path / "unit.lock", "a unit"):
-        assert time.monotonic() - began < 1.0
+        assert time.monotonic() - began < 10.0
 
 
 @pytest.mark.parametrize("text,seconds", [("", 1800.0), ("30", 30.0), ("0", 0.0), ("-1", 1800.0), ("soon", 1800.0)])

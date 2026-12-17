@@ -188,6 +188,8 @@ DEFAULT_OFF = frozenset({
     # a header written before the key (checkpoint_identity).
     "ghg_input",
     "rain_mix6_off",
+    # Theta relaxed on inflow cells only (experimental): off is absent.
+    "relax_theta_inflow_only",
     # 3.0.2: the boundary hydrometeor envelope at 25 km, the constant every
     # earlier run served with, is absent as in a header written before the
     # key (checkpoint_identity).

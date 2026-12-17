@@ -1977,6 +1977,58 @@ def _add_interior_zero(tendency, active_width) -> None:
         cp.add(interior, cp.float32(0.0), out=interior)
 
 
+def keep_outflow_theta_unrelaxed(state, cfg, tendency, before) -> None:
+    """``relax_theta_inflow_only``: outflow cells of the relaxed rows keep their unrelaxed theta word.
+
+    Called after the ordinary one-pass relaxation of theta has written ``tendency`` from ``before``.
+    A relaxed cell (``spec_zone`` .. ``relax_zone - 1`` from its side, south and north owning the
+    corners, as the relaxation kernel assigns them) whose normal wind at its own level leaves the
+    domain takes ``before + 0``: the word the one pass writes for a cell it does not relax.  Every
+    other word stays the kernel's.  Array operations only, so no kernel source, pin or first-run
+    pack moves; WRF's zone is the key off.
+    """
+    import cupy as cp
+
+    nz, ny, nx = tendency.shape
+    u, v = state.u, state.v
+    plain = before + cp.float32(0.0)
+    for d in range(int(cfg.spec_zone), int(cfg.relax_zone)):
+        cols = slice(d, nx - d)
+        rows = slice(d + 1, ny - d - 1)
+        for row, low, high, outward_sign in ((d, d, d + 1, -1), (ny - 1 - d, ny - 1 - d, ny - d, 1)):
+            flow = v[:, low, cols] + v[:, high, cols]
+            leaving = flow < 0 if outward_sign < 0 else flow > 0
+            cp.copyto(tendency[:, row, cols], plain[:, row, cols], where=leaving)
+        for col, low, high, outward_sign in ((d, d, d + 1, -1), (nx - 1 - d, nx - 1 - d, nx - d, 1)):
+            flow = u[:, rows, low] + u[:, rows, high]
+            leaving = flow < 0 if outward_sign < 0 else flow > 0
+            cp.copyto(tendency[:, rows, col], plain[:, rows, col], where=leaving)
+
+
+def _inflow_only_theta(state, cfg) -> bool:
+    """Whether this boundary application relaxes theta on inflow cells only (and may)."""
+    if not (cfg.specified and not cfg.nested
+            and getattr(cfg, "relax_theta_inflow_only", False)):
+        return False
+    import os
+    if os.environ.get("GPUWM_RK3_GRAPH", "").strip().lower() in {"1", "true", "yes", "on"}:
+        # Named breakage: the RK3 CUDA graph replays its captured kernels
+        # without the array operations that keep the outflow cells, so the
+        # run would say inflow-only and do WRF's zone.  Read from the
+        # environment, as gpuwm.core.rk3_graph.enabled reads it: this module
+        # ships in the standalone preparation wheel, which carries no
+        # executor module to import.
+        raise RuntimeError(
+            "relax_theta_inflow_only = true does not run inside the RK3 CUDA "
+            "graph (GPUWM_RK3_GRAPH=1).  Unset it, or set the key false.")
+    if _relax_side_mask(getattr(state, "lateral_boundaries", None)) != _ALL_RELAX_SIDES:
+        raise RuntimeError(
+            "relax_theta_inflow_only = true runs on whole domains; a streamed "
+            "tile's seams carry no relaxation rule for it.  Run untiled, or "
+            "set the key false.")
+    return True
+
+
 def fused_relaxation_enabled() -> bool:
     """Whether the held relaxation and its application run as one pass.
 
@@ -3306,13 +3358,26 @@ def apply_state_lateral_boundaries(state, cfg, *, rk_stage: int) -> None:
         time_t = {"u": getattr(state, "u0", None), "v": getattr(state, "v0", None),
                   "w": getattr(state, "w0", None), "theta": getattr(state, "thp0", None),
                   "phi": getattr(state, "php0", None)}
-        if (fused_relaxation_enabled() and getattr(state, "mup0", None) is not None
-                and all(time_t[name] is not None for name, _ in held_rows)):
+        fused = (fused_relaxation_enabled() and getattr(state, "mup0", None) is not None
+                 and all(time_t[name] is not None for name, _ in held_rows))
+        inflow_only = _inflow_only_theta(state, cfg)
+        if inflow_only and not fused:
+            # Named breakage: the held two-call form (an attached tape's)
+            # runs the sealed ordinary kernel, which relaxes every cell; the
+            # run would say inflow-only and do WRF's zone.
+            raise RuntimeError(
+                "relax_theta_inflow_only = true runs on the fused relaxation "
+                "of fast numerics; this step takes the held two-call form "
+                "(an attached tape, or no RK time-t copies), which relaxes "
+                "theta on every cell.  Set it false for this run.")
+        if fused:
             # The held increment is the stage-1 relaxation of the time-t
             # state; the RK time-t copies hold that state on every stage, so
             # each stage forms it again from them in the same pass that
             # applies it (clear_specified == 2), with no held buffer.
             for name, tendency in held_rows:
+                before = (tendency.copy() if inflow_only and name == "theta"
+                          else None)
                 apply_specified_relaxation(
                     getattr(state, {"theta": "thp", "phi": "php"}.get(
                         name, name)), tendency, device_interval.fields[name],
@@ -3320,6 +3385,8 @@ def apply_state_lateral_boundaries(state, cfg, *, rk_stage: int) -> None:
                     weights=weights, source_field=time_t[name],
                     source_mup=state.mup0, clear_specified=2,
                     divide_msf=(state.has_msf and name in ("theta", "phi")))
+                if before is not None:
+                    keep_outflow_theta_unrelaxed(state, cfg, tendency, before)
             held_rows = []
         for name, tendency in held_rows:
             held = state.scratch(tendency.shape, "lbc_relax_" + name)

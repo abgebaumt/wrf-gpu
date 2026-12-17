@@ -889,6 +889,9 @@ tests/test_thompson_fast_pow_gpu.py
 # path writes the host form's words.  GPUWM_NEST_FAST_INTERP (opt-in) moves only the tendency.
 tests/test_nest_force_graph_gpu.py
 tests/test_lbc_fused_relaxation_gpu.py
+# 3.0.17: relax_theta_inflow_only on the card: outflow cells of the relaxed rows keep the model theta,
+# every other word is the WRF zone word.
+tests/test_relax_theta_inflow_only_gpu.py
 tests/test_inflow_perturbation_device_gpu.py
 # The fast-libm units compile to no binary64 arithmetic (NVRTC, compute capability 12.0).
 tests/test_fast_libm_les_nest_units.py
@@ -907,6 +910,9 @@ tests/test_rrtmg_sw_layout_identity.py
 # each stream waits on the upload event before its first kernel (K=2 packing).
 tests/test_rrtmg_sw_stream_order.py
 tests/test_dfi_capture_upload_waits.py
+# The advection unit's backward tier damps a two-grid wave integrated with dt < 0;
+# its forward tier grows it (the digital filter's backward pass went to not-a-number).
+tests/test_dfi_backward_advection_gpu.py
 tests/test_rrtmgp_night.py
 tests/test_rrtmgp_mcica.py
 # RTE+RRTMGP edge ring and OLR level (2.9.1): Morrison ring columns radiate
@@ -1083,6 +1089,7 @@ tests/test_pxlsm_wrf461_parity.py
 tests/test_rrtmg_sw_cuda.py
 # 3.0.16: Thompson's closed limiter, and the number TEMPO's transported ice takes.
 tests/test_thompson_closed_limiter_gpu.py
+tests/test_thompson_closed_selections_gpu.py
 tests/test_transported_ice_number.py
 tests/test_gfs_radiation_w30.py
 # The declared rural-drag divergence of the flag_bep arm: the column test
@@ -1888,6 +1895,7 @@ tests/test_p3_nc_state_gpu.py
 tests/test_p3_three_moment_state_gpu.py
 tests/test_tiled_hail_size_gpu.py
 tests/test_tiled_first_step_gpu.py
+tests/test_tiled_two_boundary_intervals_gpu.py
 tests/test_pbl_boulac_down_sign.py
 tests/test_phy_prep_strict_gpu.py
 tests/test_physics.py
@@ -2013,6 +2021,7 @@ tests/test_ad_regional_options.py
 tests/test_ad_regional_precision.py
 tests/test_ad_regional_precision_gpu.py
 tests/test_ad_regional_smag_branches_gpu.py
+tests/test_ad_regional_sw_pifm_gpu.py
 tests/test_ad_regional_tables_and_grads_gpu.py
 tests/test_ad_regional_word_tables_gpu.py
 tests/test_ad_samf_host_probe.py

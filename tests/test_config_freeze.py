@@ -344,6 +344,11 @@ def test_new_fields_are_reviewed_defaults_appended_last():
     assert groundwater.kw_only and groundwater.default == 30.0
     assert names.index("wtddt")==names.index("opt_tdrn")+1
     names.remove("wtddt")
+    # Theta relaxed on inflow cells only (experimental, opt-in): off,
+    # keyword-only, appended last.
+    assert names.pop() == "relax_theta_inflow_only"
+    assert RunConfig.__dataclass_fields__["relax_theta_inflow_only"].default is False
+    assert RunConfig.__dataclass_fields__["relax_theta_inflow_only"].kw_only
     assert names.pop() == "rain_mix6_off"
     assert RunConfig.__dataclass_fields__["rain_mix6_off"].default is False
     assert RunConfig.__dataclass_fields__["rain_mix6_off"].kw_only
@@ -986,6 +991,7 @@ def _check_frozen_defaults(actual):
     for key, value in (("sst_skin", 0), ("sst_update", 0), ("surface_analysis", ""), ("tmn_update", 0), ("lagday", 150)):
         assert actual.pop(key) == value
     assert actual.pop("rain_mix6_off") is False
+    assert actual.pop("relax_theta_inflow_only") is False
     assert actual.pop("aercu_opt") == 0
     # Derived marker (2582c065c99): whether h_sca_adv_order was left unset.
     actual.pop("_legacy_h_sca")

@@ -288,6 +288,7 @@ GFS_V17_EXPERIMENTAL_ENVS = (
     "GPUWM_GFS_V17_START_FAST",
     "GPUWM_GFS_V17_RAD_LID_LAYERS",
     "GPUWM_GFS_RRTMGP_W30",
+    "GPUWM_GFS_V17_NOAHMP_OPTIONS",
 )
 
 #: Experimental dynamics switches that are not speed switches, so no umbrella turns them on:

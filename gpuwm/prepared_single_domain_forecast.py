@@ -6514,15 +6514,18 @@ def refuse_ring_without_numbers(cfg, reader, *, source: str,
     """Refuse to START on a preparation whose ring should hold numbers and does not.
 
     Until 3.0.16 the lateral boundary of TEMPO and of Thompson graupel-hail
-    (gpuwm.boundary_fields HANDOVER_SEEDED_NUMBERS) brought the source's
-    cloud, rain and ice in without their numbers, and the scheme sized them
-    at its limits for the whole forecast; the same preparation's start lacks
-    them too.  Only a start is refused here: a resume is judged against its
+    (gpuwm.boundary_fields HANDOVER_SEEDED_NUMBERS), and until 3.0.17 that of
+    RCON (mp_physics = 29), brought the source's cloud, rain and ice in
+    without their numbers, and the scheme sized them at its limits for the
+    whole forecast; the same preparation's start lacks them too
+    (gpuwm.boundary_fields RING_NUMBERS_SINCE names the release per scheme).
+    Only a start is refused here: a resume is judged against its
     checkpoint's own identity.
     """
-    from gpuwm.boundary_fields import (HANDOVER_SEEDED_NUMBERS,
+    from gpuwm.boundary_fields import (RING_NUMBERS_SINCE,
                                        cold_start_number_pairs)
-    if int(getattr(cfg, "mp_physics", 0) or 0) not in HANDOVER_SEEDED_NUMBERS:
+    since = RING_NUMBERS_SINCE.get(int(getattr(cfg, "mp_physics", 0) or 0))
+    if since is None:
         return
     header = getattr(reader, "header", None)
     metadata = header.get("metadata") if isinstance(header, Mapping) else None
@@ -6538,7 +6541,7 @@ def refuse_ring_without_numbers(cfg, reader, *, source: str,
             raise ValueError(
                 ("this prepared cache" if prepared_root is None
                  else f"the prepared cache under {prepared_root}")
-                + " was made before 3.0.16: its lateral boundary brings "
+                + f" was made before {since}: its lateral boundary brings "
                 "cloud, rain and ice in with no number concentration "
                 f"({', '.join(lacking)}), and the scheme (mp_physics = "
                 f"{int(cfg.mp_physics)}) sizes such a mass at its limits.  "
@@ -6548,10 +6551,10 @@ def refuse_ring_without_numbers(cfg, reader, *, source: str,
 def refuse_start_without_ring_numbers(inputs) -> None:
     """:func:`refuse_ring_without_numbers` on one forecast's bound inputs: a
     single domain's, a tree's (its root), or one ensemble member's."""
-    from gpuwm.boundary_fields import HANDOVER_SEEDED_NUMBERS
+    from gpuwm.boundary_fields import RING_NUMBERS_SINCE
     root = getattr(getattr(inputs, "experiment", None), "root", None)
     cfg = getattr(root, "run", None)
-    if int(getattr(cfg, "mp_physics", 0) or 0) not in HANDOVER_SEEDED_NUMBERS:
+    if int(getattr(cfg, "mp_physics", 0) or 0) not in RING_NUMBERS_SINCE:
         return
     domains = getattr(inputs, "domains", None)
     refuse_ring_without_numbers(

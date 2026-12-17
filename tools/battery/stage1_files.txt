@@ -1626,6 +1626,7 @@ tests/test_tui_products.py
 tests/test_tui_sim_products.py
 tests/test_remote_cli.py
 tests/test_remote_snapshot.py
+tests/test_remote_stop_deadline.py
 tests/test_remote_worker_linux.py
 
 # Research recipes, native attributes and supplied archives retain scientific intent.
@@ -3257,6 +3258,9 @@ tests/test_dfi_startup_contract.py
 tests/test_single_domain_dfi.py
 tests/test_hrrr_route_dfi.py
 tests/test_dfi_selector_doors.py
+# REASON: the digital filter's backward pass advects with WRF's sign of the time step
+# (the backward tier's source, the launchers' selection, dycore.step's direction).
+tests/test_dfi_backward_advection.py
 tests/test_documented_source_spellings.py
 tests/test_domain_wizard_forcing.py
 tests/test_download_budget.py
@@ -3522,6 +3526,7 @@ tests/test_thompson_fast_pow.py
 # in-place Dudhia launch's merge conditions.
 tests/test_regional_fast_physics.py
 tests/test_thompson_f32_aerosol.py
+tests/test_thompson_f32_closed.py
 tests/test_rrtmgp_fast_form.py
 tests/test_dudhia_in_place_gpu.py
 tests/test_rrtmgp_fwd_v2.py
@@ -4250,6 +4255,7 @@ tests/test_hydro_calibrate_noah.py
 tests/test_hydro_calibrate_windows.py
 tests/test_hydro_coupling_memory.py
 tests/test_hydro_data_memory.py
+tests/test_hydro_forecast_table.py
 tests/test_hydro_initial_state.py
 tests/test_hydro_kernel_prebuild.py
 tests/test_hydro_memory_contract.py
@@ -5055,3 +5061,29 @@ tests/test_wrf_edge_advection.py
 # PerDomainWrfoutWriters.__init__ sets (an attribute added there stopped the gate on
 # AttributeError inside submit; the gate now refuses it by name, and this holds it on the CPU).
 tests/test_history_gate_writer_stub.py
+# 3.0.17: an ensemble member takes only a published prepared head; each member hears only its own preparation steps
+# (prevents a member stopping on a head still being staged).
+tests/test_ensemble_head_watch_published.py
+tests/test_preparation_relay_own_member.py
+# 3.0.17: a 20CRv3 start falls back to PSL OPeNDAP, then to NCAR RDA ds131.3, and a shared store serves later machines
+# (prevents a start failing when PSL serves a cold year slowly).
+tests/test_cf_archive_opendap_twin.py
+tests/test_cf_archive_mirror.py
+# 3.0.16: five manual citations of CONFIGURATION.md rows pointed at the wrong rows at a commit every release gate
+# had passed; this file found them and ran on no release gate (prevents a moved documentation anchor reaching a cut).
+tests/test_doc_anchors.py
+# A checkpoint names the packaged tables it read by package path and SHA-256, never by the install folder
+# (an ERA5 run could not resume under another install).
+tests/test_checkpoint_install_identity.py
+# 3.0.17: gfs_v17 Noah-MP with another option set: the forward runs every value the land model has a branch for,
+# values NOAA's driver cannot run are refused by name, and the derivative refuses any set but GFS v17's (CPU only).
+tests/test_noahmp_gfs_option_sets.py
+# RCON (mp_physics = 29) start and ring numbers: real.exe's own rows, the refusal of an older preparation, the
+# closure price, and the first frame's reflectivity (3.0.17).
+tests/test_rcon_start_numbers.py
+# 3.0.17: relax_theta_inflow_only (experimental, opt-in): off by default and absent from every identity,
+# refused under strict numerics, and read only by the composed one-pass kernel (lbc_state.cu stays WRF).
+tests/test_relax_theta_inflow_only.py
+# 3.0.17: the GPU extras keep CuPy below 14.3 (prevents a fresh install taking 14.3.0, which removed the
+# cache-key function gpuwm calls).
+tests/test_cupy_extras_cap.py

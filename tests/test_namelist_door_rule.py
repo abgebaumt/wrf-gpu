@@ -354,7 +354,7 @@ def test_hailcast_off_preserves_explicit_opt_out(tmp_path):
 
 # ---- DFI carries the native controls through the stock door -----------------
 
-@pytest.mark.parametrize('selector',(1,))  # 2 and 3: tests/test_dfi_selector_doors.py
+@pytest.mark.parametrize('selector',(1,2,3))
 def test_digital_filter_request_is_carried(tmp_path,selector):
     inp = INPUT_TEXT + f"&dfi_control\n dfi_opt = {selector},\n dfi_nfilter = 7,\n dfi_bckstop_year=1999, dfi_bckstop_month=5, dfi_bckstop_day=3, dfi_bckstop_hour=11, dfi_bckstop_minute=58,\n dfi_fwdstop_year=1999, dfi_fwdstop_month=5, dfi_fwdstop_day=3, dfi_fwdstop_hour=12, dfi_fwdstop_minute=2,\n/\n"
     text,report = _import(tmp_path,inp)

@@ -425,7 +425,10 @@ def test_a_frame_is_timed_from_its_own_hand_off(tmp_path):
     frame1 = tmp_path / "wrfout_d01_1"
     frame0.write_bytes(b"x")
     frame1.write_bytes(b"x")
-    time.sleep(0.5)                       # preflight, cache restore, ...
+    # Preflight, cache restore, ...: 2 s, so frame 0 timed from the log's
+    # creation reads at least 2 s while its own hand-off reads about none,
+    # with a second of room either side for a loaded host.
+    time.sleep(2.0)
     log.frame_submitted(domain=1, valid_time=valid0)
     log.output_committed(domain=1, valid_time=valid0, path=frame0)
     log.domain_step(grid_id=1, step_count=1, model_seconds=3600.0,
@@ -441,5 +444,5 @@ def test_a_frame_is_timed_from_its_own_hand_off(tmp_path):
             (tmp_path / "p.jsonl").read_text().splitlines()]
     latencies = [r["durable_after_seconds"] for r in rows
                  if r["event"] == "output_written"]
-    assert latencies[0] < 0.4, "frame 0 was timed from the log's creation"
+    assert latencies[0] < 1.0, "frame 0 was timed from the log's creation"
     assert latencies[1] >= 0.3, "frame 1 was timed from a later step"

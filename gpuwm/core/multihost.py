@@ -25,7 +25,11 @@ its own ranks.  The hosts meet:
 * whenever a rank's interior lands in the host store (frame downloads,
   drains, checkpoints): every host sends the windows its ranks wrote and
   writes the others' windows, so every host's store equals a one-host
-  run's store, and the forecast loop on every host takes the same branches;
+  run's store, and the forecast loop on every host takes the same branches.
+  A frame download's windows cross on the session's frame-share thread
+  (:class:`FrameShares`), in download order, while the model steps on; the
+  frame's reader waits for them.  Drains and checkpoints cross on the
+  stepping thread;
 * at the domain reductions that read every rank (the WRF CFL fold, the
   stability fold, the radiation-halo agreement).
 
@@ -49,6 +53,7 @@ import ctypes.util
 import json
 import os
 from pathlib import Path
+import queue
 import secrets
 import shlex
 import signal
@@ -68,10 +73,16 @@ ENV_PORT = "GPUWM_MULTIHOST_PORT"
 ENV_NCCL_LIBRARY = "GPUWM_NCCL_LIBRARY"
 
 #: The TCP links each joined host opens to the first host.  ``step`` carries
-#: what the stepping thread exchanges (store windows, CFL and stability
-#: folds); ``sweep`` what rank threads exchange inside a step (the radiation
-#: agreement, seam band checks); ``ctl`` the start and the end.
-CHANNELS = ("ctl", "step", "sweep")
+#: what the stepping thread exchanges (drain and checkpoint windows, CFL and
+#: stability folds); ``sweep`` what rank threads exchange inside a step (the
+#: radiation agreement, seam band checks); ``frame`` the windows of frame
+#: downloads, moved by the frame-share thread while the model steps;
+#: ``ctl`` the start and the end.
+CHANNELS = ("ctl", "step", "sweep", "frame")
+#: Channels one thread owns: each host walks its operations in one order,
+#: and a second thread would interleave with it in an order the other hosts
+#: need not share.
+_ONE_THREAD_CHANNELS = ("step", "frame")
 
 _FORWARD_PREFIXES = ("GPUWM_", "NCCL_", "CUPY_", "PYTHON", "OMP_", "OPENBLAS_",
                      "RAYON_", "FI_", "UCX_", "CUDA_CACHE", "TMPDIR")
@@ -172,6 +183,16 @@ def _recv_exact(sock: socket.socket, size: int) -> bytearray:
     return out
 
 
+def _recv_into(sock: socket.socket, view: memoryview) -> None:
+    """Fill ``view`` (a flat byte view) from ``sock``."""
+    got, size = 0, len(view)
+    while got < size:
+        n = sock.recv_into(view[got:], min(size - got, 64 << 20))
+        if not n:
+            raise MultiHostError("a host closed its link (it stopped or failed)")
+        got += n
+
+
 def _tune(sock: socket.socket) -> None:
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     for option in (socket.SO_SNDBUF, socket.SO_RCVBUF):
@@ -213,6 +234,53 @@ class Link:
                 f"{self.name}: the hosts left lockstep: this host is at {tag!r}, the other "
                 f"sent {head.get('tag')!r}; stopped rather than mixing their bytes")
         return head.get("meta"), payload
+
+    def send_windows(self, tag: str, rows: list, views: list) -> int:
+        """One message: ``rows`` (each window's place) as its head, then each
+        window's bytes, copied out one window at a time as it is sent."""
+        import numpy as np
+        size = sum(int(view.size) for view in views)
+        head = json.dumps({"tag": tag, "meta": rows}).encode()
+        self.sock.sendall(_FRAME.pack(len(head), size) + head)
+        for view in views:
+            if view.size:
+                self.sock.sendall(memoryview(np.ascontiguousarray(view).reshape(-1)))
+        self.sent += _FRAME.size + len(head) + size
+        return size
+
+    def recv_windows(self, tag: str, place) -> tuple[list, int]:
+        """Receive one :meth:`send_windows` message: each window's bytes land
+        in ``place(row)`` (a uint8 view of the store) as they arrive."""
+        import numpy as np
+        try:
+            head_size, size = _FRAME.unpack(_recv_exact(self.sock, _FRAME.size))
+            head = json.loads(bytes(_recv_exact(self.sock, head_size)))
+            if head.get("tag") != tag:
+                raise MultiHostError(
+                    f"{self.name}: the hosts left lockstep: this host is at {tag!r}, the other "
+                    f"sent {head.get('tag')!r}; stopped rather than mixing their bytes")
+            rows = head.get("meta") or []
+            views = [place(row) for row in rows]
+            if sum(int(view.size) for view in views) != size:
+                raise MultiHostError(f"{self.name}: {tag}: the other host sent {size} bytes "
+                                     f"for windows of {sum(int(v.size) for v in views)}")
+            scratch = None
+            for view in views:
+                if not view.size:
+                    continue
+                if view.flags.c_contiguous:
+                    _recv_into(self.sock, memoryview(view.reshape(-1)))
+                    continue
+                if scratch is None or scratch.size < view.size:
+                    scratch = np.empty(max(int(v.size) for v in views), np.uint8)
+                part = scratch[:view.size]
+                _recv_into(self.sock, memoryview(part))
+                view[...] = part.reshape(view.shape)
+        except socket.timeout as error:
+            raise MultiHostError(f"{self.name}: no message for {tag!r} in {self.timeout:.0f} s "
+                                 "(another host stopped or is stuck)") from error
+        self.received += _FRAME.size + head_size + size
+        return rows, size
 
     def close(self) -> None:
         try:
@@ -429,22 +497,31 @@ class Session:
     # The collective every exchange is built on: each host's (meta, payload),
     # in host order, on every host.  Through the first host: a star, so the
     # first host relays; at two hosts that is a direct exchange.
-    def allgather(self, channel: str, tag: str, payload=b"", meta=None):
-        started = time.perf_counter()
-        if channel == "step":
-            # The stepping thread's channel: one thread, so its operations
-            # come in one order on every host.  Another thread here would
-            # interleave with it in an order the other hosts need not share.
-            me = threading.get_ident()
-            holder = self.__dict__.setdefault("_step_thread", me)
-            if holder != me:
-                raise MultiHostError(
-                    f"[devices] hosts: {tag!r} reached the stepping thread's channel "
-                    f"from another thread ({threading.current_thread().name}); its order "
-                    "across hosts would not be defined")
+    def _own(self, channel: str, tag: str) -> None:
+        """The stepping thread's channel and the frame-share thread's: one
+        thread each, so its operations come in one order on every host.
+        Another thread here would interleave with it in an order the other
+        hosts need not share."""
+        if channel not in _ONE_THREAD_CHANNELS:
+            return
+        me = threading.get_ident()
+        holder = self.__dict__.setdefault(f"_{channel}_thread", me)
+        if holder != me:
+            owner = "stepping thread's" if channel == "step" else f"{channel} thread's"
+            raise MultiHostError(
+                f"[devices] hosts: {tag!r} reached the {owner} channel "
+                f"from another thread ({threading.current_thread().name}); its order "
+                "across hosts would not be defined")
+
+    def _next(self, channel: str, tag: str) -> str:
+        self._own(channel, tag)
         seq = self.counters[channel]
         self.counters[channel] = seq + 1
-        full = f"{tag}#{seq}"
+        return f"{tag}#{seq}"
+
+    def allgather(self, channel: str, tag: str, payload=b"", meta=None):
+        started = time.perf_counter()
+        full = self._next(channel, tag)
         if self.host_index == 0:
             rows = [(meta, bytes(payload) if not isinstance(payload, (bytes, bytearray)) else payload)]
             for host in range(1, self.nhosts):
@@ -488,13 +565,89 @@ class Session:
         if any(v != values[0] for v in values[1:]):
             raise MultiHostError(f"the hosts disagree on {tag}: {values}")
 
+    def exchange_windows(self, channel: str, tag: str, rows: list, views: list, place) -> int:
+        """Every host's store windows into every host's store, both ways at once.
+
+        ``rows`` names this host's windows and ``views`` holds their bytes
+        (uint8 views of the store); ``place(row)`` is the store view a row
+        names.  Every host sends its windows to the first host while the first
+        host sends its own to every host, so each link carries both
+        directions at the same time; with three hosts or more the first host
+        then sends each host the windows of the others from its store, which
+        holds them all by then.  Bytes are copied window by window as they go
+        out and land in place as they arrive.  Returns the bytes received."""
+        started = time.perf_counter()
+        full = self._next(channel, tag)
+        received = 0
+        failures: list[BaseException] = []
+
+        def sending(link):
+            def send():
+                try:
+                    link.send_windows(full, rows, views)
+                except BaseException as error:   # noqa: BLE001 - raised on the caller's thread
+                    failures.append(error)
+            thread = threading.Thread(target=send, name=f"gpuwm-multihost-{channel}-send",
+                                      daemon=True)
+            thread.start()
+            return thread
+
+        def finish(threads):
+            for thread in threads:
+                thread.join()
+            if failures:
+                raise failures[0]
+
+        if self.host_index == 0:
+            links = self.links[channel]
+            senders = [sending(links[host]) for host in range(1, self.nhosts)]
+            theirs = {}
+            try:
+                for host in range(1, self.nhosts):
+                    theirs[host], size = links[host].recv_windows(full, place)
+                    received += size
+            finally:
+                finish(senders)
+            for host in range(1, self.nhosts) if self.nhosts > 2 else ():
+                relay = [row for other in range(1, self.nhosts) if other != host
+                         for row in theirs[other]]
+                links[host].send_windows(f"{full}/relay", relay, [place(r) for r in relay])
+        else:
+            link = self.links[channel]
+            sender = sending(link)
+            try:
+                _rows, size = link.recv_windows(full, place)
+                received += size
+                if self.nhosts > 2:
+                    _rows, size = link.recv_windows(f"{full}/relay", place)
+                    received += size
+            finally:
+                finish([sender])
+        self.bytes_moved[channel] += received + sum(int(view.size) for view in views)
+        self.seconds[channel] += time.perf_counter() - started
+        return received
+
+    def frame_shares(self) -> "FrameShares":
+        """This session's frame-share thread (made on first use)."""
+        shares = self.__dict__.get("_frame_shares")
+        if shares is None:
+            shares = self._frame_shares = FrameShares(self)
+        return shares
+
+    def _stop_frame_shares(self) -> None:
+        shares = self.__dict__.pop("_frame_shares", None)
+        if shares is not None:
+            shares.stop()
+
     def receipt(self) -> dict:
+        shares = self.__dict__.get("_frame_shares")
         return dict(hosts=[dict(name=h.name, cards=list(h.cards), launch=h.launch)
                            for h in self.hosts],
                     host_index=self.host_index,
                     exchanges={name: self.counters[name] for name in CHANNELS},
                     tcp_bytes={name: self.bytes_moved[name] for name in CHANNELS},
                     tcp_seconds={name: round(self.seconds[name], 3) for name in CHANNELS},
+                    frame_shares=None if shares is None else shares.receipt(),
                     nccl=None if self.nccl is None else self.nccl.receipt(),
                     nccl_hostid=os.environ.get("NCCL_HOSTID"))
 
@@ -613,6 +766,7 @@ class LaunchSession(Session):
     def finish(self) -> dict:
         """Every host is done: say so on the lifelines, wait for the others to exit."""
         self.finished = True
+        self._stop_frame_shares()
         for sock in self.lifelines.values():
             try:
                 sock.sendall(b"D")
@@ -639,6 +793,7 @@ class LaunchSession(Session):
         self.close()
 
     def close(self) -> None:
+        self._stop_frame_shares()
         for links in self.links.values():
             for link in links.values():
                 link.close()
@@ -694,6 +849,7 @@ class JoinedHost(Session):
 
     def finish(self) -> dict:
         self.finished = True
+        self._stop_frame_shares()
         for link in self.links.values():
             link.close()
         try:
@@ -967,13 +1123,24 @@ def _region_view(array, depth, y0, y1, xb0, xb1):
     return planes[:depth, y0:y1, xb0:xb1]
 
 
-def share_store(session: Session, tag: str, writes, stores) -> int:
+def share_store(session: Session, tag: str, writes, stores, *, channel: str = "step") -> int:
     """Every host's rank windows into every host's store.
 
     ``writes`` is ``[(store_index, regions)]`` for this host's ranks (what
     their scatter plans wrote), ``stores`` the stores by index, the same on
-    every host.  Returns the bytes received."""
+    every host.  ``channel`` is the stepping thread's (drains, checkpoints)
+    or ``frame``, the frame-share thread's, whose windows go both ways at
+    once (:meth:`Session.exchange_windows`).  Returns the bytes received."""
     import numpy as np
+    if channel == "frame":
+        rows, views = [], []
+        for store_index, regions in writes:
+            for name, depth, y0, y1, xb0, xb1 in regions:
+                rows.append([int(store_index), name, depth, y0, y1, xb0, xb1])
+                views.append(_region_view(stores[store_index][name], depth, y0, y1, xb0, xb1))
+        return session.exchange_windows(
+            channel, tag, rows, views,
+            lambda row: _region_view(stores[int(row[0])][row[1]], *row[2:]))
     meta, chunks = [], []
     for store_index, regions in writes:
         for name, depth, y0, y1, xb0, xb1 in regions:
@@ -997,3 +1164,102 @@ def share_store(session: Session, tag: str, writes, stores) -> int:
             raise MultiHostError(f"{tag}: host {host} sent {data.size} bytes for windows of {offset}")
         received += offset
     return received
+
+
+class FrameShare:
+    """One frame download's windows on their way between hosts."""
+
+    def __init__(self, tag: str):
+        self.tag = tag
+        self.error: BaseException | None = None
+        self.received = 0
+        self.seconds = 0.0
+        self.ready_seconds = 0.0
+        self._done = threading.Event()
+
+    @property
+    def done(self) -> bool:
+        return self._done.is_set()
+
+    def wait(self) -> float:
+        """Block until every host's windows of this frame are in this host's
+        store; raise what stopped them.  Returns the seconds waited."""
+        started = time.perf_counter()
+        self._done.wait()
+        if self.error is not None:
+            raise MultiHostError(f"[devices] hosts: the windows of {self.tag} did not cross "
+                                 f"hosts: {self.error}") from self.error
+        return time.perf_counter() - started
+
+
+class FrameShares:
+    """The thread that moves frame downloads' windows between hosts.
+
+    THE BREAKAGE THIS PREVENTS: the stepping thread waited for each frame's
+    copies to the host and then moved every rank window to every host over
+    TCP before it stepped again: 38.7 and 42.7 s of each hourly frame on 16
+    cards on two machines (CONUS 1799 x 1059 x 50, 9 Dec 2026), so the model
+    stood still while the frame crossed.  Here the stepping thread only queues
+    the share; this thread waits for the frame's copies and exchanges the
+    windows (``frame`` channel), one frame after another in the order they
+    were queued, which is the order every host queues them.  What reads the
+    frame (the writer, a drain, a checkpoint) waits for :class:`FrameShare`.
+    """
+
+    def __init__(self, session: Session):
+        self.session = session
+        self.queue: "queue.Queue[tuple | None]" = queue.Queue()
+        self.failure: BaseException | None = None
+        self.shares = 0
+        self.bytes_received = 0
+        self.seconds: list[float] = []
+        self.ready_seconds: list[float] = []
+        self.thread = threading.Thread(target=self._run, name="gpuwm-multihost-frame-share",
+                                       daemon=True)
+        self.thread.start()
+
+    def submit(self, tag: str, ready, writes, stores) -> FrameShare:
+        """Queue one share.  ``ready()`` returns once this host's windows of
+        the frame are in its store (the frame's copies to the host); then
+        :func:`share_store` moves ``writes`` (``[(store_index, regions)]``)
+        between the hosts' ``stores``."""
+        share = FrameShare(tag)
+        self.queue.put((share, ready, writes, stores))
+        return share
+
+    def _run(self) -> None:
+        while True:
+            job = self.queue.get()
+            if job is None:
+                return
+            share, ready, writes, stores = job
+            try:
+                if self.failure is not None:
+                    raise MultiHostError(f"an earlier frame share failed ({self.failure})")
+                started = time.perf_counter()
+                ready()
+                crossed = time.perf_counter()
+                share.received = share_store(self.session, share.tag, writes, stores,
+                                             channel="frame")
+                share.ready_seconds = crossed - started
+                share.seconds = time.perf_counter() - crossed
+                self.shares += 1
+                self.bytes_received += share.received
+                self.seconds.append(round(share.seconds, 6))
+                self.ready_seconds.append(round(share.ready_seconds, 6))
+            except BaseException as error:   # noqa: BLE001 - raised to the frame's reader
+                self.failure = self.failure or error
+                share.error = error
+            finally:
+                share._done.set()
+
+    def stop(self) -> None:
+        self.queue.put(None)
+
+    def receipt(self) -> dict:
+        ordered = sorted(self.seconds)
+        return dict(shares=self.shares, bytes_received=self.bytes_received,
+                    seconds_total=round(sum(self.seconds), 6),
+                    seconds_max=ordered[-1] if ordered else None,
+                    seconds=list(self.seconds), ready_seconds=list(self.ready_seconds),
+                    failed=None if self.failure is None else str(self.failure))

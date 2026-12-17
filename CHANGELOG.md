@@ -1,5 +1,95 @@
 # Changelog
 
+## 3.0.17 (2026-12-17)
+
+New:
+- `GPUWM_CF_ARCHIVE_STORE=s3://bucket/prefix/` keeps every CF archive answer in a shared S3 store and reads it there
+  before asking any upstream (boto3 and the machine's own role; refused by name without boto3).
+  `GPUWM_CF_ARCHIVE_READ_S` sets one request's read timeout, 180 s by default.
+- Experimental, opt-in: a roster's regional row may take `rrfs-ens` edges. They are the leads of the row's own start
+  member (`start.member`, m001-m005; refused by name without one), and each REFS row is its own trajectory.
+- A forecast configuration may ask for hydrology itself: a `[hydro]` table with `enabled = true` couples it as
+  `--hydro on` does, on `gpuwm go`, `gpuwm check` and the one-domain runner started without `go`, and refuses a domain
+  no fabric covers. The loader refuses an unknown key or a wrong value by name. docs/public/CONFIGURATION.md, `[hydro]`.
+- Experimental, opt-in: the gfs_v17 suite's Noah-MP runs option sets other than GFS v17's, from
+  `GPUWM_GFS_V17_NOAHMP_OPTIONS` (for example `CRS=1,RUN=3`) or `gpuwm.core.noahmp_gfs.use_options`. Values the kernel
+  or NOAA's driver does not run (`RUN=5`, `SOIL` or `PEDO` other than 1, `CROP` other than 0) are refused by name, and
+  the Noah-MP tangent-linear and adjoint refuse any set but GFS v17's. docs/gfs-v17.md.
+
+Fixed:
+- **A `gpuwm les-batch run` member runs radiation on the chunk workspace its price counts.** Each radiation call
+  allocated its optical depths for the whole domain (653 MiB at 64 x 64 x 60), which the memory pool then split, so a
+  member held 1,853 MiB against the 1,331 MiB pool share its price counts, and when two members' calls overlapped one
+  could be written off out of memory. A member now holds 1,280 MiB, plus the shared tables once in the batch. Member
+  histories move by round-off (outgoing longwave by one unit in the last place at the start).
+- An ensemble member's forecast takes only a published prepared boundary head. A member could stop a minute into its
+  forecast with "head.json is not a readable gpuwm-boundary-stream-head-v1" when another member's preparation step
+  made its watch read a head that was still being staged; the start canaries read only published heads too. Each
+  member's preparation steps now reach only that member's event stream and head watch.
+- A 20CRv3 start (`20crv3-cf`) no longer fails when NOAA PSL serves a year slowly or one of its services fails: the
+  fetch asks PSL's OPeNDAP service for the same selection when its subset or file service fails, and NCAR RDA ds131.3
+  when both fail, remade on PSL's 1 degree grid by NCEP's budget interpolation, the method PSL's grid was made with
+  (within 0.71 of PSL's packing step on every value measured). A failed service is skipped on that machine for 30
+  minutes; the file's History line and the fetch manifest name the route each file took. The soil files still need
+  PSL, and say so by name.
+- Thompson (`mp_physics = 8`) runs its water-conserving limiter faster on compute capability 12.0 cards, with the same
+  output byte for byte: its bound picks run on the integer pipe, and it skips its factors where no bound binds. In a 3
+  km 400 x 300 x 50 forecast on a 32 GB compute 12.0 card, scheme 8 takes 4.94 ms a step, against 5.33 ms in 3.0.16
+  and 4.36 ms with WRF's limiter. Other cards run the limiter as before.
+- Experimental, opt-in `[devices] hosts`: a history frame's rank windows now cross machines on a thread of their own,
+  both ways at once, while the model steps on; the step loop no longer stands still while each frame is shared.
+- Experimental, opt-in: `GPUWM_THOMPSON_F32=1` runs the same Thompson limiter as the run without it. Its
+  aerosol-aware units (`mp_physics = 28`) kept WRF's limiter, which creates water, where a fast run without the switch
+  runs the closed limiter; they are now built from the closed form. Runs without the switch are unchanged.
+- An ArWen start from a REFS member carries clouds and rain. A CONUS `rrfs-ens` member start, its own or inside
+  `refs-gfs`, takes the same cycle's deterministic RRFS cloud water, ice, rain, snow and graupel, level for level
+  (the member publishes none); its boundary times are read as before. Before, the first map was empty under the
+  storms. 14 Dec 2026 12Z, REFS m001 inside GFS, 1500 x 1100 km at 3 km: composite reflectivity FSS (20 dBZ, 27 km)
+  against MRMS was 0.00 at the start and 0.70 at +1 h, and is now 0.95 and 0.84. Alaska, Hawaii and Puerto Rico
+  members have no condensate row and start as before.
+- A run on REFS member m002-m005 with no separate start starts from that member; it took m001's start.
+- The REFS members of an ensemble prepare one after another. Each composes the whole CONUS RRFS beside its member
+  and sizes that to the host's headroom; five REFS members of one `--recipe wofs` order were admitted three at a time
+  and the kernel killed their engines (exit -9, a 24-core, 123 GB host). Their downloads still run side by side, and
+  the receipt's `preparation_execution.one_at_a_time_for_companion_sources` names the sources. Other sources are
+  unchanged.
+- A checkpoint no longer binds the folders gpuwm and its GEOG data are installed in: the packaged tables and GEOG
+  indexes in its identity are named by their place in the package or GEOG tree and their SHA-256, so a run resumes
+  under another install. A checkpoint from 3.0.16 or earlier resumes in the install that wrote it; under any other, the
+  refusal says why.
+- Hub-height maps drawn for several frames at once into one folder are all drawn: each request, receipt and statistics
+  file is named by its domain and its frames' valid times (`<domain>-<frames>-hubwind-receipt.json`).
+- `dfi_opt = 2` (DDFI) and `3` (TDFI) run again. Their backward pass grew to not-a-number because the advection's
+  upwind dissipation lacked WRF's sign of the time step; it carries the sign now, and that pass moves only water vapour,
+  as WRF's does. `moist_adv_dfi_opt` 1 and 2, whose transports lack the sign, are refused with them by name.
+  docs/public/PHYSICS.md, "Digital-filter initialization".
+- The kernel pre-warm of a `dfi_opt` run stopped on the filter's window, so the forecast compiled its kernels as it
+  stepped; it warms them now.
+- On the HRRR route, `mynn_boulac_down_sign = false` and the other correct-mode keys a forecast scheme reads
+  (`mynn_fixes_v61`, `pbl_boulac_down_sign`, `ntiedtke_dry_mass_coupling`, the WSM and WDM `*_conservative_surface`
+  keys, `noahmp_melt_reset_esat`) were refused at emission ("config False vs namelist True"); they are taken from the
+  configuration now. `hydrometeor_handover_numbers`, which preparation reads, is still refused there by name.
+- The regional adjoint differentiates the shortwave layer the forecast runs. Since 3.0.16 the default forecast
+  solves each shortwave layer in an energy-conserving form; the adjoint kept the earlier form's derivative, which in a
+  water cloud of optical depth 10 to 40 gave 0.93 to 0.45 of the reflectance's response to optical depth. Forecasts
+  are unaffected.
+- `gpuwm remote stop` waits for a busy node to finish stopping the job. The node allowed a fixed 16 s, and on a
+  loaded node ending a job whose processes ignore the first signals took longer, so a stop that was finishing was
+  answered "stop has not confirmed termination". The node now waits while the job's watcher is still stopping it, up
+  to 60 s, and the client waits up to 150 s for its answer; a stop whose cleanup could not end every process says so at
+  once, with what to do. A remote job's background maps and native plots wait for the same ladder up to 60 s instead of
+  15 s, so a job that ends on a busy node no longer fails them with "Producer completion deadline expired".
+- RCON (`mp_physics = 29`) gives every cloud, rain and ice mass a number at the start and on its boundary, as
+  real.exe does: on a 3 km HRRR start 18,873 cells started without one and the boundary carried none. A preparation
+  made for it by 3.0.16 or earlier is refused at a start with the command that prepares it again.
+- `[tiles]` in the configuration of a time-lagged, multi-model or roster ensemble, or `gpuwm go --tiles` on one,
+  now streams every member as it streams a single run and refuses a tiling the single run refuses. Before, it
+  was priced at admission and each member stepped whole on the card. docs/public/ENSEMBLE.md.
+- Experimental, opt-in: `relax_theta_inflow_only = true` relaxes potential temperature in a specified domain's relaxation zone only where the wind enters the domain; where it leaves, the model's own air passes out unrelaxed, so frames that drift from the model no longer hold a cold or warm strip along an outflow edge (fast numerics; refused under strict numerics; off is WRF's zone, byte for byte).
+- The GPU extras keep CuPy below 14.3 (`gpu-cu12` and `gpu-cu13` add `cupy-cuda12x<14.3`, `cupy-cuda13x<14.3`). CuPy 14.3.0,
+  published on 17 Dec 2026, removed the cache-key function gpuwm uses to name its compiled kernels, so a fresh install
+  that took it skipped the first-run kernel images and compiled its kernels at its first run (3.0.16 and earlier too).
+
 ## 3.0.16 (2026-12-16)
 
 New:

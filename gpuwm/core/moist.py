@@ -1122,6 +1122,10 @@ def advance_scalars_stage(state: DomainState, cfg: RunConfig,
     # took the unlimited final stage plus the clamp, which manufactured
     # scalar mass wherever the unlimited stage undershot zero.
     pd = final and cfg.moist_adv_opt == 1
+    # WRF solve_em: "backward integration needs to advect only QV"
+    # (DFI_BCK: num_3d_m = P_QV, no scalars).  The other species and scalars
+    # keep their values through the digital filter's backward pass.
+    backward = float(getattr(cfg, "dt", 0.0)) < 0
     eeps_scalars = pbl_scalar_species(state)
     from gpuwm.core.dyn_lightning import DYN_LIGHTNING_SCALARS
     scalar_pd = (final and (getattr(state, "qke_adv", None) is not None
@@ -1164,7 +1168,7 @@ def advance_scalars_stage(state: DomainState, cfg: RunConfig,
             from gpuwm.ingest.lateral_bc import _active_device_interval
             supplied = _active_device_interval(state, cfg)[0].fields
             for name in potential_external_scalar_fields(cfg):
-                if name not in supplied:
+                if name not in supplied or (backward and name != "qv"):
                     continue
                 # Keep the finite slot inventory explicit for the allocation
                 # census; each slot is priced and classified independently.
@@ -1214,7 +1218,7 @@ def advance_scalars_stage(state: DomainState, cfg: RunConfig,
     open_fct = ((pd or scalar_pd or tracer_pd) and implicit is None
                 and _open_pd_edges(cfg) and open_pd_fct.enabled())
     for name in (("qv",) if getattr(state, "etanew_restart_state", None) is not None
-                 else (name for name in getattr(state, "_scheme_base_fields", SPECIES) if getattr(state, name, None) is not None)):
+                 else (name for name in (("qv",) if backward else getattr(state, "_scheme_base_fields", SPECIES)) if getattr(state, name, None) is not None)):
         q = getattr(state, name)
         q0 = getattr(state, name + "0")
         if WRF_EXACT:
@@ -1361,7 +1365,7 @@ def advance_scalars_stage(state: DomainState, cfg: RunConfig,
                 clamp=final)
 
     # () for a state with neither qi nor mp=95's qt.
-    if extra_moist_species(state):
+    if extra_moist_species(state) and not backward:
         for name in extra_moist_species(state):
             # QKE and EEPS follow scalar_adv_opt. Preserve every pre-existing
             # field's selector when the new carrier is absent.
@@ -1482,7 +1486,7 @@ def advance_scalars_stage(state: DomainState, cfg: RunConfig,
                            if fixed_tendencies is not None else None),
                     clamp=(final and name not in TR17_NAMES
                            and name not in DYN_LIGHTNING_SCALARS))
-    if cfg.specified:
+    if cfg.specified and not backward:
         _apply_specified_scalar_flow_boundaries(
             state, cfg, ru, rv, {*held_lbc, *recomputed_lbc})
 

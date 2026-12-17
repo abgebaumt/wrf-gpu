@@ -288,6 +288,22 @@ class _DownloadAdmission:
                 "basis": "outside the host-RAM preparation slots; each download sized from its assigned even share of the box budget"}
 
 
+def _composes_companion(source) -> bool:
+    """Does SOURCE's preparation compose a companion run with each member (REFS: the whole CONUS RRFS)?
+
+    Read from the source's packaged composition (a binding that declares a
+    ``companion``), never from its name.
+    """
+    from gpuwm.mapped_direct import _companion_roles
+    from gpuwm.source_adapters import get_source_adapter
+    from gpuwm.source_authorities import packaged_authorities
+    try:
+        profile = get_source_adapter(str(source)).packaged_profile
+        return profile is not None and bool(_companion_roles(packaged_authorities(profile)["composition"]))
+    except (ValueError, KeyError, OSError):
+        return False
+
+
 class _MemberStages:
     """Which bound one member preparation is under, from the stages it enters.
 
@@ -1046,11 +1062,21 @@ class _HeadWatch:
     and hands ``(prepared_root, head_sha256)`` to ``on_head`` once.  A head
     published at its seal, or none, leaves the door waiting for the seal as
     before.
+
+    Only a published head is taken (:func:`gpuwm.ingest.boundary_stream.
+    published_heads`): never one still in the route's ``.tmp-*`` staging
+    folder, which the route renames a moment later.  The watch also runs
+    on other members' head events (the preparation relay is process-wide),
+    so it can look while this member is between writing its head and that
+    rename; a staging head bound then failed the run (3.0.16).  One lock
+    keeps ``on_head`` to one call when several members' threads ask at once.
     """
 
     def __init__(self, folder, on_head, *, since):
+        import threading
         self.folder, self.on_head, self.since = Path(folder), on_head, float(since)
         self.found = None
+        self._lock = threading.Lock()
 
     def __call__(self, event, fields):
         if self.found is not None or event != "warning":
@@ -1059,25 +1085,24 @@ class _HeadWatch:
         if not isinstance(stage, dict) or (stage.get("stage"), stage.get("event")) not in _HEAD_STAGES:
             return
         from gpuwm.ingest.boundary_stream import fresh_chained_head
-        for path in self._head_documents():
-            root = path.parent.parent
-            head = fresh_chained_head(root, since=self.since)
-            if head is not None:
-                self.found = (root, str(head["head_sha256"]))
-                self.on_head(*self.found)
+        with self._lock:
+            if self.found is not None:
                 return
+            for path in self._head_documents():
+                root = path.parent.parent
+                head = fresh_chained_head(root, since=self.since)
+                if head is not None:
+                    self.found = (root, str(head["head_sha256"]))
+                    break
+            else:
+                return
+        self.on_head(*self.found)
 
     def _head_documents(self):
-        from gpuwm.ingest.boundary_stream import HEAD_NAME, STREAM_DIRNAME
+        from gpuwm.ingest.boundary_stream import published_heads
         if not self.folder.is_dir():
             return []
-        found = []
-        for child in self.folder.iterdir():
-            if child.is_dir() and child.name != "downloads":
-                found.extend(path for path in child.rglob(HEAD_NAME)
-                             if path.parent.name == STREAM_DIRNAME
-                             and "downloads" not in path.relative_to(self.folder).parts)
-        return sorted(found)
+        return published_heads(self.folder, skip=("downloads",))
 
 
 def prepare_member(config, experiment, *, source, directory, downloads, geog_root,
@@ -1204,6 +1229,28 @@ def member_inputs(shared_inputs, prepared, *, runtime_run_overrides=None):
                      experiment_config=config,
                      wps_namelist=Path(prepared["wps_namelist"]))
     return preflight_prepared_forecast(**arguments)
+
+
+def member_tiles(experiment, bundle):
+    """The configuration's ``[tiles]`` for the members' forecast runner, or None.
+
+    The single-run door hands a native preparation's forecast its ``[tiles]``
+    as ``--tiles`` (runplan ``_staged_forecast_stage``): the preparation
+    renders its own experiment document, which has no ``[tiles]`` table
+    (:func:`gpuwm.prepared_single_domain_forecast.preflight_prepared_forecast`).
+    The base member's preflight applies it and every other member's preflight
+    inherits it (:func:`member_inputs`), so each member streams as the single
+    run would and is refused where the single run is.  Breakage it prevents:
+    ``[tiles] mode = "on"`` in an ensemble configuration was priced at
+    admission and then not used; every member stepped whole on the card, and a
+    tile the single run refuses (tile plus two halos wider than the domain) was
+    accepted.  A prepared tree reads ``[tiles]`` from its own experiment, as
+    the single run's tree does.
+    """
+    tiles = getattr(experiment, "tiles", None)
+    if tiles is None or not tiles.enabled or bundle.get("layout") != "single":
+        return None
+    return tiles
 
 
 def _member_head_inputs(shared_inputs, prepared, root, head_sha256):
@@ -1651,6 +1698,8 @@ def run_recipe_ensemble(args, request, *, observer=None, options=None) -> int:
     ``options`` is what the calling door carries into every member's
     fetch: ``transport``, ``as_posted`` and ``late_after_minutes``.  The
     doors refuse, by name, the flags of theirs this door does not consume.
+    The configuration's ``[tiles]`` is every member's forecast mode
+    (:func:`member_tiles`).
     """
     import sys
     import tempfile
@@ -1871,6 +1920,18 @@ def run_recipe_ensemble(args, request, *, observer=None, options=None) -> int:
             if not worker_cap.isdecimal() or int(worker_cap) < 1:
                 raise ValueError("GPUWM_ENSEMBLE_PREPARATION_WORKERS must be a positive integer")
             workers = min(workers, int(worker_cap))
+        # A member that composes a companion run (REFS: its start and each boundary
+        # time decode the whole CONUS RRFS beside the member, 8 to 22 GB an engine)
+        # sizes its decodes to the host's headroom; two such members side by side
+        # each take that headroom.  They prepare one after another; their downloads
+        # still run side by side.  Breakage it prevents: five REFS members of one
+        # wofs order (14 Dec 2026 12Z, 1000 x 1000 km) were admitted three at a
+        # time at the 16 GiB a member is priced before one is measured, and the
+        # kernel killed their engines (exit -9), on two runs (a 24-core, 123 GB host, 17 Dec 2026).
+        companions = sorted({str(plan.member.trajectory.source) for plan in plans
+                             if _composes_companion(plan.member.trajectory.source)})
+        if companions:
+            workers = 1
         preparation_started = time.monotonic()
         preparation_started_unix = time.time()
         admission = _PreparationAdmission(workers)
@@ -1880,6 +1941,7 @@ def run_recipe_ensemble(args, request, *, observer=None, options=None) -> int:
         receipt["preparation_execution"] = {"backend": "independent_member_workers",
             "workers": workers, "available_cpu_workers": cpu_workers,
             "requested_worker_cap": worker_cap,
+            **({"one_at_a_time_for_companion_sources": companions} if companions else {}),
             "host_admission": admission.receipt(),
             "shared_binding_policy": "one preparation per exact source and physics binding"}
         jobs, by_binding = [], {}
@@ -2348,6 +2410,7 @@ def run_recipe_ensemble(args, request, *, observer=None, options=None) -> int:
                 physics_profile=None, progress_format="jsonl",
                 render_products=options.get("render_products"),
                 **({"devices": args.devices} if getattr(args, "devices", None) is not None else {}),
+                tiles=member_tiles(experiment, bundle),
                 memory_gate=not options.get("no_memory_gate"))
             with receipt_lock:
                 receipt["status"] = "forecasting"

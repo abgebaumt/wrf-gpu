@@ -7653,6 +7653,10 @@ def _go_recipe(args, request, *, observer=None) -> int:
     if cycle is not None:
         config, payload = _at_flag_cycle(args, config, payload, cycle)
     _hydro_cycle_applied(args)
+    # --tiles reaches every member as the config's [tiles] does
+    # (recipe_door.member_tiles).  Breakage it prevents: the flag was parsed
+    # and dropped on this route, and every member stepped whole on the card.
+    config, payload = _at_flag_tiles(args, config, payload)
     _extend_outdir(args, config, payload)
     # --prepare-only on the recipe route prepares EVERY member and stops at
     # the forecast (recipe_door.run_recipe_ensemble).  Breakage it prevents:

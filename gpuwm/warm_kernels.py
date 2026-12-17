@@ -304,6 +304,13 @@ def forecast_column_config(run):
     # perturbation ... requires nested=true", so no domain's kernels warmed.
     if getattr(run, "inflow_perturbation", False):
         common["inflow_perturbation"] = False
+    # The digital filter runs before the forecast, not in the two-step
+    # column, whose end comes before any filter window does.  Breakage: every
+    # dfi_opt run's pre-warm stopped at "DFI forward window extends beyond the
+    # configured model end time", so its forecast compiled its kernels as it
+    # stepped.
+    if getattr(run, "dfi_opt", 0):
+        common["dfi_opt"] = 0
     if bool(getattr(run, "specified", False) or getattr(run, "nested", False)):
         extent = max(_NX, 2 * int(run.spec_bdy_width) + 4)
         return validate_run_config(replace(

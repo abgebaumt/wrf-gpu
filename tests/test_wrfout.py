@@ -114,7 +114,7 @@ def _dead_full_async_writer(failure):
     writer._abort_event = threading.Event()
     writer._thread = threading.Thread(target=lambda: None)
     writer._thread.start()
-    writer._thread.join(timeout=1.0)
+    writer._thread.join(timeout=60.0)
     assert not writer._thread.is_alive()
     return writer
 
@@ -1093,7 +1093,7 @@ def test_async_admission_raises_recorded_failure_when_worker_dies_with_full_queu
     failure = OSError("worker failed while admission was blocked")
 
     def fail_worker():
-        if attempted.wait(timeout=1.0):
+        if attempted.wait(timeout=60.0):
             writer._failure = failure
 
     writer._thread = threading.Thread(target=fail_worker)
@@ -1192,7 +1192,7 @@ def test_async_interrupted_admission_after_insert_stays_balanced_and_drains(
 
         drainer = threading.Thread(target=drain, daemon=True)
         drainer.start()
-        drain_terminated = drained.wait(timeout=1.0)
+        drain_terminated = drained.wait(timeout=60.0)
     finally:
         # Keep the deliberately anti-hang regression self-cleaning while it
         # is red against an implementation that drives _pending negative.
@@ -1225,8 +1225,8 @@ def test_async_shutdown_terminates_for_dead_worker_with_full_queue(operation):
 
     caller = threading.Thread(target=shut_down, daemon=True)
     caller.start()
-    assert finished.wait(timeout=1.0), f"{operation} blocked on a dead worker"
-    caller.join(timeout=1.0)
+    assert finished.wait(timeout=60.0), f"{operation} blocked on a dead worker"
+    caller.join(timeout=60.0)
     assert len(raised) == 1
     assert isinstance(raised[0], RuntimeError)
     assert raised[0].__cause__ is failure

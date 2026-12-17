@@ -58,7 +58,7 @@ terminal, native weather processing, and remote-control workflows can run on a
 computer without a local CUDA installation.
 
 Only an intentionally viewer-only or remote-control installation should use
-`gpuwm[render]==3.0.16` without a GPU extra. It cannot execute local forecasts.
+`gpuwm[render]==3.0.17` without a GPU extra. It cannot execute local forecasts.
 
 ## Geography and offline setup
 
@@ -85,7 +85,7 @@ For a manual free-threaded environment:
 
 ```bash
 uv venv --seed --python 3.14t .venv
-.venv/bin/python -m pip install --prefer-binary 'gpuwm[all-cu12]==3.0.16'
+.venv/bin/python -m pip install --prefer-binary 'gpuwm[all-cu12]==3.0.17'
 ```
 
 On Windows, use `.venv\Scripts\python.exe` for the second line.

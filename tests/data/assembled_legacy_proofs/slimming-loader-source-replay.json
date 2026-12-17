@@ -1,15 +1,15 @@
 {
   "schema": "measured-slimming-loader-source-replay-v1",
-  "base": "130b7a65cca9b54c981a05673734cb6585d6a8e2",
-  "tip": "745ad008de500eddf524d02dc17c7802686bf557",
+  "base": "745ad008de500eddf524d02dc17c7802686bf557",
+  "tip": "af085969d8ede2574060c921b5e2d1a38fae33ba",
   "source": "gpuwm/core/kernels/__init__.py",
   "before": {
     "bytes": 110085,
     "sha256": "1331c304b00b38532f13cf52356f5ba037139bce4569b4a694383511e92ee54b"
   },
   "after": {
-    "bytes": 110085,
-    "sha256": "1331c304b00b38532f13cf52356f5ba037139bce4569b4a694383511e92ee54b"
+    "bytes": 113089,
+    "sha256": "ce577c7b51fb2459f3dff2ca713f30a3a807e343951d9fc75a29dc148013656e"
   },
   "generator": "tools/assembled_legacy_replay.py",
   "generator_sha256": "f53f4c541b052cdbef7ad554f8aae5b4c624e91a2b40515496b2523bea9e42fb",
@@ -40,22 +40,22 @@
     }
   },
   "artifacts": {
-    "base-coordinate/source-audit.json": "1ec5e884f5ca9648f8a1799249d365433cecdf5bbfaab07f09206f4064495484",
-    "base-coordinate/direct-native-proof.json": "694757d62c999cf707e65119d6f2fffcbd519635eaa3f497500f186177effe2f",
-    "tip-coordinate/source-audit.json": "6d0e05313e3d5246274d4ab1f41ff60bdcc3746b728ebae03c2f75bacee89b2f",
-    "tip-coordinate/direct-native-proof.json": "8f5a4323f905a2290864b2dcfb5de61af3dc54fd1a74be3462f651cdb0f72cc5",
-    "base-drivers/source-audit.json": "d86646804d81eaf568fefc4faf02cc1345b29cbc82b83d1d08740ce0e4f2e858",
+    "base-coordinate/source-audit.json": "9f399342401f7f9bc3dac0d663c695fbccb5b967476cb9ec1a13705ab7bee057",
+    "base-coordinate/direct-native-proof.json": "8f5a4323f905a2290864b2dcfb5de61af3dc54fd1a74be3462f651cdb0f72cc5",
+    "tip-coordinate/source-audit.json": "c2b08784148f682a5f8041fea07da9b089abe84329c39b96bc875ce67cac1d10",
+    "tip-coordinate/direct-native-proof.json": "d487f4d71afc703148922ca56fb342f5cd126fe4fdf3e0fab91ab9efc53d62f1",
+    "base-drivers/source-audit.json": "8ac53410aea211b4a68bf49d55a596955cae88489915778e2213ff03036f89b4",
     "base-drivers/horizontal-driver.json": "288b85f5f4358a06076c7d4914974c3460ca05f076a7c899d188ba55ed4bca35",
     "base-drivers/vertical-driver.json": "319920fe2bd369712434eff1cb677fa5305cb4a7a71d46bef6853d052cb31348",
     "base-drivers/km-mutations.json": "0ad75f053859694b81d88c13f8be3c0c59237ddf0783448d51e279e5c9684ffd",
-    "tip-drivers/source-audit.json": "8ac53410aea211b4a68bf49d55a596955cae88489915778e2213ff03036f89b4",
+    "tip-drivers/source-audit.json": "b9f2f16a005a25b934e7581e65103c5352089da028836d6d14052d9959c13bda",
     "tip-drivers/horizontal-driver.json": "288b85f5f4358a06076c7d4914974c3460ca05f076a7c899d188ba55ed4bca35",
     "tip-drivers/vertical-driver.json": "319920fe2bd369712434eff1cb677fa5305cb4a7a71d46bef6853d052cb31348",
     "tip-drivers/km-mutations.json": "0ad75f053859694b81d88c13f8be3c0c59237ddf0783448d51e279e5c9684ffd",
-    "base-acoustic/source-audit.json": "3db6b18e4784e2cc7f889281b7d7a5b127a47db36666f19b7e122676fc9d4bb9",
-    "base-acoustic/acoustic-published-default-proof.json": "83a966b81d73c1d79574066d2ad78cb006f739da0a8b0cac5748e66fab6ed1c7",
-    "tip-acoustic/source-audit.json": "0585c79ac068ec5a4e678fcbd8d88f441a355561333582d1a03ae4c77e603539",
-    "tip-acoustic/acoustic-published-default-proof.json": "32dea6e9f5d75189166d7c1d222e232674ddb26f6494ff44851db1e126c2ee0f"
+    "base-acoustic/source-audit.json": "0585c79ac068ec5a4e678fcbd8d88f441a355561333582d1a03ae4c77e603539",
+    "base-acoustic/acoustic-published-default-proof.json": "32dea6e9f5d75189166d7c1d222e232674ddb26f6494ff44851db1e126c2ee0f",
+    "tip-acoustic/source-audit.json": "08e5cc7569a97aa8ce230be12266d4e639d9a7ed720d8ca1b54ec5b01e3a3ed8",
+    "tip-acoustic/acoustic-published-default-proof.json": "42369a5b4b54a07f1d31374f4172895559017eed304a2b4b99f0c7293c55451e"
   },
   "ysu_comment_transition": {
     "before": "21a4a38e2682777da75c5634f5ff94d68aa52ed9d6a416acc2dbfec03b9570ba",
@@ -118,24 +118,14 @@
   },
   "ysu_compiled_source_sha256": "21a4a38e2682777da75c5634f5ff94d68aa52ed9d6a416acc2dbfec03b9570ba",
   "moved_sources": {
-    "gpuwm/core/acoustic.py": {
-      "sealed": {
-        "bytes": 51228,
-        "sha256": "63881bf16e84e4671b5d3b04d1f5ab028a47042e9d1c9b0a084280fff06901f3"
-      },
-      "after": {
-        "bytes": 51559,
-        "sha256": "0eaf726eb90889df477c57b6cd4e5f524c1ec500baac3fdaf627e0a5ba179c01"
-      }
-    },
     "gpuwm/core/dycore.py": {
       "sealed": {
-        "bytes": 307906,
-        "sha256": "650bbcd8f8fe9187046d58505b72cafb22a9907b697ff58cd1f6b08b55c9ab81"
-      },
-      "after": {
         "bytes": 312538,
         "sha256": "6184bd72c8b9024fecb0703a2d0d5ecfc1affacf0f5e89934baacb9b0640bda6"
+      },
+      "after": {
+        "bytes": 313461,
+        "sha256": "77e946efbe94e17720e377c73ffabd692b0cb9865bcc289f09919d9b8cb5b204"
       }
     }
   },

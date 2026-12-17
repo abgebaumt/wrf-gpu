@@ -1174,12 +1174,19 @@ def stamped(path, value):
         (root / "publish-stamp.json").write_text(
             '{"published_monotonic_ns": %d}' % time.monotonic_ns())
 rw._write = stamped
+walk_seconds = float(sys.argv[2])
+if walk_seconds:
+    # A loaded node: every walk of /proc for the job's processes is slow.
+    walk = rw._owned_processes
+    rw._owned_processes = lambda token, **kw: time.sleep(walk_seconds) or walk(token, **kw)
 raise SystemExit(rw.run_worker(Path(sys.argv[1]), os.environ[rw.TOKEN_ENV]))
 '''
 
 
-@pytest.mark.parametrize("mode,floor", [("prompt", 0.0), ("descendants", 5.0)], ids=["prompt", "full-ladder"])
-def test_measured_wrapper_settlement_fits_the_completion_budget(tmp_path, mode, floor):
+@pytest.mark.parametrize("mode,walk_seconds,floor", [
+    ("prompt", 0, 0.0), ("descendants", 0, 5.0), ("descendants", 2, 15.0)],
+    ids=["prompt", "full-ladder", "full-ladder-slow-walks"])
+def test_measured_wrapper_settlement_fits_the_completion_budget(tmp_path, mode, walk_seconds, floor):
     """Observe the interval COMPLETION_SECONDS budgets, on the real clock.
 
     Measures the interval between the runner's last instruction and the
@@ -1203,7 +1210,10 @@ def test_measured_wrapper_settlement_fits_the_completion_budget(tmp_path, mode, 
     SIGTERM, which is the worst case the budget exists for: three cleanup
     stages of three seconds plus a one second child wait. The floor proves that
     worst case was really paid, so it may only be compared against a clock that
-    cannot step.
+    cannot step. The slow-walks case is the same ladder on a loaded node, where
+    each walk of /proc for the job's processes takes seconds: here 2 s each, so
+    the ladder takes over 16 s however fast the host is, past the 15 s budget
+    this used to have.
     """
     directory, output, config, plan = job_inputs(tmp_path, "settle-fixture")
     record = job_record(tmp_path, directory, output, config, plan,
@@ -1212,7 +1222,7 @@ def test_measured_wrapper_settlement_fits_the_completion_budget(tmp_path, mode, 
                    "PYTHONPATH": str(Path(rw.__file__).resolve().parents[1])}
     log = (directory / "test-wrapper.log").open("wb")
     try:
-        wrapper = subprocess.Popen([sys.executable, "-c", PLAIN_WRAPPER, str(directory)],
+        wrapper = subprocess.Popen([sys.executable, "-c", PLAIN_WRAPPER, str(directory), str(walk_seconds)],
             env=environment, stdout=log, stderr=log, start_new_session=True)
     finally:
         log.close()

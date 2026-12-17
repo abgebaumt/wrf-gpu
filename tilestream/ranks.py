@@ -1159,6 +1159,10 @@ class RankedRun(multigpu.MultiGPUDomain):
             for dev, event in download["events"]:
                 with cp.cuda.Device(dev):
                     event.synchronize()
+            shared = download.get("shared")
+            if shared is not None:
+                # [devices] hosts: the other hosts' windows of this frame.
+                shared.wait()
         waited = perf_counter() - start
         self.output_report["frame_wait_seconds"].append(round(waited, 6))
         return waited
@@ -1212,6 +1216,10 @@ class RankedRun(multigpu.MultiGPUDomain):
             # downloads of the same generation write other members only.
             self._guard_store()
             self._guarded_generation = self._generation
+        if self.hosts:
+            # [devices] hosts: a frame share still sending this host's
+            # windows of one of these members would send these bytes.
+            self._await_frame_shares(names)
         # Event queries need the recording card current just like waits.
         # A caller can still be on card 0 while every rank uses other cards.
         pending = []
@@ -1222,6 +1230,9 @@ class RankedRun(multigpu.MultiGPUDomain):
                     if not event.done:
                         complete = False
                         break
+            shared = download.get("shared")
+            if complete and shared is not None and not shared.done:
+                complete = False
             if not complete:
                 pending.append(download)
         self._downloads = pending
@@ -1291,14 +1302,17 @@ class RankedRun(multigpu.MultiGPUDomain):
                     self.output_report["fallback_downloads"] += 1
                 self._snapshot_done[rank] = done
                 events.append((dev, done))
+        download = {"events": events, "names": tuple(names)}
         if self.hosts:
             # Every host's store takes every rank's windows of this frame
-            # before anything reads it (the writer on each host).
-            for dev, event in events:
-                with cp.cuda.Device(dev):
-                    event.synchronize()
-            moved += self._share_store(f"download-{self._generation}", plans, [self._home])
-        self._downloads.append({"events": events, "names": tuple(names)})
+            # before anything reads it (the writer on each host, through
+            # wait_downloads).  The stepping thread only queues the share:
+            # the session's frame-share thread waits for these copies and
+            # moves the windows while the model steps on
+            # (multihost.FrameShares).
+            download["shared"] = self._queue_frame_share(
+                f"download-{self._generation}", events, plans)
+        self._downloads.append(download)
         self._fresh.update(names)
         self._downloaded.update(names)
         report = self.output_report
@@ -1588,6 +1602,31 @@ class RankedRun(multigpu.MultiGPUDomain):
             copied_bytes += self._share_store(
                 f"scatter-{self._generation}", plans, [self._home])
         return copied_bytes
+
+    def _queue_frame_share(self, tag, events, plans):
+        """[devices] hosts: queue this frame's windows to cross hosts.
+
+        Returns the :class:`gpuwm.core.multihost.FrameShare` its readers
+        wait for.  The share thread waits for ``events`` (this host's copies
+        of the frame into the store), then moves the windows ``plans`` wrote."""
+        import cupy as cp
+        from gpuwm.core import multihost
+        writes = [(0, multihost.plan_regions(plan, None)) for plan in plans]
+
+        def ready():
+            for dev, event in events:
+                with cp.cuda.Device(dev):
+                    event.synchronize()
+        return multihost.session().frame_shares().submit(tag, ready, writes, [self._home])
+
+    def _await_frame_shares(self, names):
+        """[devices] hosts: wait for the frame shares still crossing that
+        carry any of ``names``."""
+        names = set(names)
+        for download in self._downloads:
+            shared = download.get("shared")
+            if shared is not None and names.intersection(download["names"]):
+                shared.wait()
 
     def _share_store(self, tag, plans, stores, store_of=None):
         """[devices] hosts: every host's ``stores`` take every rank's windows.

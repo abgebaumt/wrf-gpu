@@ -515,33 +515,18 @@ DEFAULT_TOLERANT_IDENTITY_FIELDS = frozenset({
     # exists to close, reopened by the merge that adopted its fix.
     "run.mp28_aerosol_source", "run.wif_climatology_path",
     "run.ntiedtke_tiedtke_closure",
-    # Correct-mode keys (gpuwm/correct_mode.py, WB5/WB4): False is the
-    # matched arithmetic every prepared tree written before them describes.
+    # Correct-mode keys (gpuwm/correct_mode.py): HN1 alone is ruled here.
     # thompson_cloud_surface_booking (WB1) is output-only
     # (correct_mode.OUTPUT_ONLY_KEYS) and so is ruled on once, in
-    # INERT_DIAGNOSTIC_IDENTITY_FIELDS through CONFIG_DIAGNOSTIC_FIELDS.
-    "run.wsm6_conservative_surface", "run.ntiedtke_dry_mass_coupling",
-    "run.wdm6_conservative_surface",
-    "run.wsm3_conservative_surface", "run.wsm5_conservative_surface",
-    "run.wsm7_conservative_surface",
+    # INERT_DIAGNOSTIC_IDENTITY_FIELDS through CONFIG_DIAGNOSTIC_FIELDS.  The
+    # step-time keys (WB4, WB5, SN1, MY1, ML1 and its second key) were ruled
+    # here until 3.0.17 and are PREPARATION_INERT_RUN_FIELDS now, which
+    # tolerates their absence a fortiori.
     # HN1 (2.9.7), read by preparation (the handover closure on every
-    # forcing frame).  An older tree was prepared with it off; as for the
-    # keys above, its absence is tolerated at the RunConfig default, and an
-    # exact-mode run (off) against an older header re-prepares.
+    # forcing frame).  An older tree was prepared with it off; its absence
+    # is tolerated at the RunConfig default, and an exact-mode run (off)
+    # against an older header re-prepares.
     "run.hydrometeor_handover_numbers",
-    # SN1 (2.9.14), Noah-MP snowmelt reset: a step-time key; an older tree
-    # was prepared before it existed and preparation never reads it.
-    "run.noahmp_melt_reset_esat",
-    # MY1 (3.0.3), the MYNN v6.1 fixes, now on by default: a step-time key;
-    # a tree prepared while it defaulted off never recorded it, and
-    # preparation never reads it.
-    "run.mynn_fixes_v61",
-    # ML1 (3.0.3), MYNN BouLac downward length sign: a step-time key;
-    # preparation never reads it.
-    "run.mynn_boulac_down_sign",
-    # ML1's second key (3.0.3), the BouLac and k-epsilon PBL length sign:
-    # step-time; preparation never reads it.
-    "run.pbl_boulac_down_sign",
     # The New SAS knobs (cu_physics = 96 port), on the p3_backend argument
     # below: scheme-scoped (gpuwm.config refuses a non-default value under
     # any other cumulus scheme), so a tree prepared before they existed
@@ -1060,6 +1045,9 @@ PREPARATION_INERT_RUN_FIELDS = SFIRE_PREPARATION_INERT_RUN_FIELDS | frozenset({
     # start-pack consistency runs at the forecast's cold start).
     "run.ruc_snow_closure",
     "run.qv_relaxation_mass",
+    # Theta relaxed on inflow cells only: read when the forecast relaxes the
+    # zone (lateral_bc.outflow_free_bit), never while tables are prepared.
+    "run.relax_theta_inflow_only",
     # The slab snow switch is read by forecast physics only; preparation
     # writes the same initial snow fields under either value. It remains
     # part of the slab checkpoint identity.
@@ -1130,6 +1118,20 @@ PREPARATION_INERT_RUN_FIELDS = SFIRE_PREPARATION_INERT_RUN_FIELDS | frozenset({
     "run.bl_mynn_cloud_tendency_form",
     # Correct-mode MY2 (3.0.16), the column water of the same solver.
     "run.mynn_column_mass",
+    # The other step-time correct-mode keys (gpuwm/correct_mode.py): each is
+    # compiled into, or read by, one forecast scheme (MYNN's length kernels
+    # and v6.1 fixes, the BouLac and k-epsilon PBL, New Tiedtke, the WSM/WDM
+    # sedimentation, Noah-MP's snowmelt reset); nothing under gpuwm/ingest
+    # reads any of them, so one prepared bundle serves either value, and the
+    # HRRR route can take them from the forecast's TOML
+    # (hrrr_route_inputs.ROUTE_FORECAST_TOML_FIELDS).  Until 3.0.17 they were
+    # DEFAULT_TOLERANT_IDENTITY_FIELDS, which compared a set value.  They
+    # stay in the restart and trajectory identity.
+    "run.mynn_boulac_down_sign", "run.mynn_fixes_v61", "run.pbl_boulac_down_sign",
+    "run.ntiedtke_dry_mass_coupling",
+    "run.wsm3_conservative_surface", "run.wsm5_conservative_surface",
+    "run.wsm6_conservative_surface", "run.wsm7_conservative_surface",
+    "run.wdm6_conservative_surface", "run.noahmp_melt_reset_esat",
     # cycling decides only what the first MYNN call keeps from the loaded
     # start; preparation computes nothing from it.
     "run.cycling",

@@ -52,6 +52,7 @@ class NoahmpAdFastTwin:
         if not forward_source_matches():
             raise ForwardChanged("gpuwm/core/kernels/noahmp_gfs/noahmp_gfs_gen.cuh changed after generation")
         from gpuwm.core import noahmp_gfs as fwd
+        fwd.derivative_options()  # refuses, by name, a process whose forecast runs another option set
         self.fwd = fwd
         self.held_phase_change = bool(held_phase_change)
         self.nthr_max = int(nthr_max)

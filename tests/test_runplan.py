@@ -1377,6 +1377,16 @@ def test_the_staged_chain_starts_the_forecast_at_the_prepared_head(
         while not (Path(bound["root"]) / "proof.json").exists():
             assert time.monotonic() < deadline, "the preparation never sealed"
             time.sleep(0.01)
+        # Run on past the seal's own event, so a loaded host that reports the
+        # seal late cannot close the gap measured below; a seal reported only
+        # when the forecast ends is never seen here.
+        deadline = time.monotonic() + 10
+        while not any(record["event"] == "prepare_sealed"
+                      for record in read_events(observer.events.path,
+                                                allow_partial_tail=True)):
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
         time.sleep(0.5)
 
     monkeypatch.setattr(stage_cli, "resolve_head_bundle", head_bundle)

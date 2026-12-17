@@ -405,7 +405,9 @@ def test_frames_are_admitted_in_order_within_the_memory_budget():
         time.sleep(0.01)
     big = threading.Thread(target=draw, args=("big", 6 * unit))
     big.start()
-    time.sleep(0.1)
+    deadline = time.monotonic() + 60
+    while not slots._waiting and time.monotonic() < deadline:   # the big frame is in line
+        time.sleep(0.01)
     small = threading.Thread(target=draw, args=("small", 3 * unit))
     small.start()
     # 6 + 3 fits, but the 6 that asked first is still waiting.

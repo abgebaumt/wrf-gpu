@@ -285,7 +285,12 @@ def run_streamed(command, stdout, stderr, *, env=None, cwd=None):
         finally:
             pipe.close()
 
-    workers = [threading.Thread(target=drain, args=pair, daemon=True)
+    # Each drain runs in a copy of the caller's context, so what the child
+    # says is heard as the caller would hear it: a member preparation's steps
+    # reach that preparation's relay only (runplan._preparation_relay), not
+    # every member's stream in the process (3.0.16).
+    workers = [threading.Thread(target=contextvars.copy_context().run,
+                                args=(drain, *pair), daemon=True)
                for pair in ((process.stdout, stdout), (process.stderr, stderr))]
     for worker in workers:
         worker.start()

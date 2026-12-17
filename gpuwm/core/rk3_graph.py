@@ -492,6 +492,11 @@ def _rk3_graph_eligible(state, cfg, acoustic: bool, mass_flux_observer, mass_flu
     from gpuwm import numerics
     if dycore.WRF_EXACT or numerics.mode() == "strict" or not acoustic:
         return False
+    if float(cfg.dt) < 0:
+        # The graph's pointer kernels are the forward advection tier; a
+        # backward step (the digital filter's) needs WRF's sign(1,time_step)
+        # on the upwind dissipation, which the ordinary launchers select.
+        return False
     if launch_observer.OBSERVER is not None or ad_seams.HANDLER is not None:
         return False
     if mass_flux_observer is not None or mass_flux_accumulator is not None:

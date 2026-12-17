@@ -1,7 +1,7 @@
 {
   "schema": "measured-legacy-source-extension-v1",
   "baseline": "cd336e62d6e6b6312c9636e0fdfff84801909b6a",
-  "measured_tip": "745ad008de500eddf524d02dc17c7802686bf557",
+  "measured_tip": "af085969d8ede2574060c921b5e2d1a38fae33ba",
   "sources": {
     "gpuwm/core/acoustic.py": {
       "before": {
@@ -29,8 +29,8 @@
         "sha256": "d4cc20c6a23c94f169228d19937724bb678b51b4e597495af09a1672ce8c263b"
       },
       "after": {
-        "bytes": 312538,
-        "sha256": "6184bd72c8b9024fecb0703a2d0d5ecfc1affacf0f5e89934baacb9b0640bda6"
+        "bytes": 313461,
+        "sha256": "77e946efbe94e17720e377c73ffabd692b0cb9865bcc289f09919d9b8cb5b204"
       }
     },
     "gpuwm/core/kernels/__init__.py": {
@@ -39,8 +39,8 @@
         "sha256": "e44a76e72880e6cbacee4a3cf299ab7e1a0b418e737355b3b64bfd60358b67cc"
       },
       "after": {
-        "bytes": 110085,
-        "sha256": "1331c304b00b38532f13cf52356f5ba037139bce4569b4a694383511e92ee54b"
+        "bytes": 113089,
+        "sha256": "ce577c7b51fb2459f3dff2ca713f30a3a807e343951d9fc75a29dc148013656e"
       }
     },
     "gpuwm/wrf_exact.py": {
@@ -162,7 +162,7 @@
   },
   "loader_slimming_replay": {
     "receipt": "slimming-loader-source-replay.json",
-    "sha256": "8e44520fe47e66c88fbc84e37b2cb242cffd96e9c582094bf184d0ce80948069"
+    "sha256": "37fbdc44dd4ccde87f685c47e403813fdc2f8583356b2fc682fdefc829f572cb"
   },
   "module_sources": {
     "acoustic": {

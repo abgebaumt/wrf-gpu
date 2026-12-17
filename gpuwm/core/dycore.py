@@ -5162,9 +5162,23 @@ def step(state: DomainState, cfg: RunConfig, *, acoustic: bool = True,
     periodic-only.  The non-monotonic
     ``diff_6th_opt = 1`` with moisture raises ``ValueError`` (unlimited
     fluxes bypass the PD limiter).  Coriolis/curvature is boundary-aware.
+
+    A negative ``cfg.dt`` (the digital filter's backward pass, WRF DFI_BCK)
+    runs inside :func:`gpuwm.core.advection.time_direction`: every advection
+    kernel of the step then carries WRF's ``sign(1,time_step)`` on its upwind
+    dissipation.
     """
     if cp is None:
         require_forecast_gpu()
+    if float(cfg.dt) < 0:
+        from gpuwm.core.advection import integrating_backward, time_direction
+        if not integrating_backward():
+            with time_direction(cfg.dt):
+                return step(state, cfg, acoustic=acoustic,
+                            mass_flux_observer=mass_flux_observer,
+                            mass_flux_accumulator=mass_flux_accumulator,
+                            refl_10cm_due=refl_10cm_due,
+                            fire_history_due=fire_history_due)
     if cfg.polar:
         if not acoustic or mass_flux_observer is not None or mass_flux_accumulator is not None:
             raise ValueError('global hydrostatic stepping requires its acoustic loop; regional mass-flux observers do not describe spherical cell areas')
@@ -5652,7 +5666,9 @@ def step(state: DomainState, cfg: RunConfig, *, acoustic: bool = True,
                         # and the tendency is still pure advection.
                         export_advective_forcing=(istage == 0 or cfg.cu_physics == 16),
                         **scalar_implicit)
-                if getattr(state, "tke", None) is not None:
+                # WRF DFI_BCK sets km_opt = 1, so a backward step carries no
+                # TKE equation (dfi_bck_init; the TKE stays as it was).
+                if getattr(state, "tke", None) is not None and float(cfg.dt) > 0:
                     from gpuwm.core.moist import advance_tke_stage
                     advance_tke_stage(
                         state, cfg, ru_m, rv_m, ww_m, nsub * dtau,

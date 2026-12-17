@@ -2194,8 +2194,10 @@ class NoahmpGfsCompactF32:
         fp_rec["c2xpvs"] = np.float32(fp_f64["c2"][0])
         fp_rec["tbpvs"] = fp_f64["tb"][0].astype(np.float32)
         self.d_fpvs = cp.asarray(fp_rec.view(np.uint8))
-        from gpuwm.core.noahmp_gfs import suite_options
-        self._mod = _noahmp_compact_f32_module(tuple(sorted(suite_options().items())))
+        from gpuwm.core.noahmp_gfs import announce, suite_options
+        opts = suite_options()
+        announce(opts)
+        self._mod = _noahmp_compact_f32_module(tuple(sorted(opts.items())))
         self._kcompact = self._mod.get_function("noahmp_gfs_kernel_compact")
         self._kbool = self._mod.get_function("nmp_pack_bool_from_i32")
         self._kpatch = self._mod.get_function("nmp_patch_scalars")

@@ -3,7 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 
-SOURCE_EXTENSION_SHA = 'bd2220e1a8b02700ebc1db9d80b6cbd87c82c161d29f584e5931be7f472cfca5'
+SOURCE_EXTENSION_SHA = '6fc8011ac53cd29ab9e1853918ce6eec0acdab5f07032b7a5d8e54b44358bb35'
 DIFFUSION_CACHE_EXTENSION_SHA = "fccde31a74c2dcc0c9e2a045000f94712eb41556796cc1a53d93dfef3f259952"
 
 PROOF_SHAS = {
@@ -279,7 +279,12 @@ def _source_extension(root, name, before, after, schema=None):
         # Measured again at 745ad008de after the opt-in folds moved dycore.py and acoustic.py (ArWen+ 2d12207820 and
         # 7b70ee401a, the sixth-order filter bypass fe13acecf0; each off by default): the same base, zero differing
         # words in all three families; no pin changes.
-        assert replay["base"] == "130b7a65cca9b54c981a05673734cb6585d6a8e2"
+        # Re-measured for 3.0.17 after the backward advection tier (f439a880f2: the loader builds the advection
+        # unit's dt < 0 tier in memory; dycore.py runs a negative step inside it, with a8e9a60526) moved the loader
+        # and dycore.py: base 745ad008de (the tip of the previous seal) against af085969d8 (3.0.17 candidate
+        # 39128a515a plus the registry history), RTX 5090, NVRTC 13.4, GPUWM_NUMERICS=strict, zero differing words
+        # in all three families; dycore.py re-earned as a moved source; no pin changes. Previously 130b7a65cc.
+        assert replay["base"] == "745ad008de500eddf524d02dc17c7802686bf557"
         assert replay["measurements"] == measured["measurements"]
         assert replay["numerics"] == "strict"
         assert replay["generator"] == "tools/assembled_legacy_replay.py"

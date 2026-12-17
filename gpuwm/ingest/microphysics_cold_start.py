@@ -83,8 +83,9 @@ def source_absent_microphysics(cfg):
         # number species a cold start owns are nc, nr and ni, and every
         # one of them is allocated at exact zero -- the value
         # gpuwm/core/state.py allocates and the value real.exe keeps where
-        # the paired analysed mass is zero. For mp=28, real.exe seeds the
-        # number where mass is positive (cold_start_seeded_numbers below).
+        # the paired analysed mass is zero. For mp=28 and RCON (mp=29),
+        # real.exe seeds the number where mass is positive
+        # (cold_start_seeded_numbers below).
         # WRF v4.7.1 module_initialize_real.F:4801-4804 excludes mp=38
         # from that block: in exact mode its initial numbers remain zero
         # everywhere, and correct-mode HN1 seeds them as for TEMPO, with its
@@ -140,10 +141,11 @@ def cold_start_seeded_numbers(cfg):
     key)}``.  :func:`source_absent_microphysics` gives the ALLOCATION value
     of every source-absent field; for the fields named here that value is
     exact only where the paired mass is zero.  WRF v4.7.1
-    dyn_em/module_initialize_real.F:4829-4852 fills each of them where the
-    mass is above zero and the number is at or below zero, with
-    make_DropletNumber (QNCLOUD, mp=28 only: mp=8's cloud number is the
-    constant Nt_c), make_RainNumber and make_IceNumber, and
+    dyn_em/module_initialize_real.F:4801-4852 fills each of them where the
+    mass is above zero and the number is at or below zero, on mp=8, mp=28
+    and RCON (mp=29), with make_DropletNumber (QNCLOUD, mp=28 and mp=29:
+    mp=8's cloud number is the constant Nt_c), make_RainNumber and
+    make_IceNumber, and
     gpuwm.ingest.real's cold-start closure does the same and records each
     fill under the seed receipt key of its ``cold_start_moment_closure``.
     Every other microphysics option returns an empty map: its source-absent
@@ -152,9 +154,9 @@ def cold_start_seeded_numbers(cfg):
     cfg = SimpleNamespace(**cfg) if isinstance(cfg, dict) else cfg
     mp = int(cfg.mp_physics)
     seeded = {}
-    if mp == 28:
+    if mp in (28, 29):
         seeded["nc"] = ("qc", "droplet_number_seed")
-    if mp in (8, 28):
+    if mp in (8, 28, 29):
         seeded["nr"] = ("qr", "rain_number_seed")
         seeded["ni"] = ("qi", "ice_number_seed")
     if mp == 10:

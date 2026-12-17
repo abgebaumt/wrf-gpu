@@ -430,8 +430,10 @@ class GfsV17Bindings:
     def surface(self):
         if self._surface is None:
             from gpuwm.core.gfs_surface import GfsSurface, GfsSurfaceSettings
+            from gpuwm.core.noahmp_gfs import suite_options
+            # the 2 m diagnostic of GFS takes the DIAG word of the land model (GPUWM_GFS_V17_NOAHMP_OPTIONS)
             self._surface = GfsSurface(self.ncol, GfsSurfaceSettings(
-                precision="double" if self.numerics == "strict" else "single"))
+                precision="double" if self.numerics == "strict" else "single", opt_diag=suite_options()["DIAG"]))
         return self._surface
 
     def bindings_full(self) -> dict:

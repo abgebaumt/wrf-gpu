@@ -22,7 +22,7 @@ WHAT THIS DOES.  Where a child scheme's number is at or below zero and its
 paired mass is above the scheme's activity floor, the number is diagnosed
 from the mass with relations of that scheme's family; a number the state
 already holds above zero (one carried from the parent) is kept.  Thompson
-(mp 8 and 28) keeps its own real.exe seeding, already exact in
+(mp 8 and 28) and RCON (mp 29) keep their own real.exe seeding, already exact in
 :mod:`gpuwm.ingest.real` for the analysed-state routes; this module applies
 the same make_RainNumber / make_IceNumber / make_DropletNumber
 (:mod:`gpuwm.core.thompson_entry`) on the routes that do not pass through
@@ -409,10 +409,10 @@ def close_numbers(mp_physics: int, masses: Mapping[str, object],
         if idx[0].size:
             _, value = graupel_moments(mp, xp.asarray(q)[idx], 1.0)
             volume[idx] = value.astype(volume.dtype)
-    if mp in (8, 28, 38, 900) and bound_thompson:
+    if mp in (8, 28, 29, 38, 900) and bound_thompson:
         # TEMPO's rain and ice checks are the same bounds (tempo_column.cuh
-        # rain_check_and_update, ice_check_and_update), and graupel-hail runs
-        # the very block.
+        # rain_check_and_update, ice_check_and_update), and graupel-hail and
+        # RCON (module_mp_rcon.F:1895-1948) run the very block.
         _bound_thompson_numbers(masses, numbers, rho=rho, at=at,
                                 receipt=receipt)
     return receipt

@@ -101,9 +101,13 @@ def test_interrupt_roster_after_matching_seal(tmp_path):
 
     if not sys.platform.startswith("linux"):
         pytest.skip("Linux forecast process tree")
-    # A simulated worker publishes a flag after its parent dies unless the
-    # interruption reaches the worker. It exits promptly even on test failure.
-    worker = "import time,pathlib; time.sleep(.6); pathlib.Path('late-write').touch()"
+    # A simulated worker publishes a flag once its parent dies unless the
+    # interruption reaches the worker first. It watches its parent rather than
+    # a fixed sleep, so a slow interruption on a loaded host cannot let it
+    # write while the roster still runs. It exits promptly even on test failure.
+    worker = ("import os,pathlib,time\nparent, end = os.getppid(), time.monotonic() + 60\n"
+              "while os.getppid() == parent and time.monotonic() < end: time.sleep(.01)\n"
+              "pathlib.Path('late-write').touch()")
     script = """
 import json, pathlib, subprocess, sys, time
 p = subprocess.Popen([sys.executable, '-c', sys.argv[1]])

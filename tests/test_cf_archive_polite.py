@@ -133,9 +133,11 @@ def test_refused_for_good_names_the_service_and_asks_a_bounded_number_of_times(t
 def test_a_wait_past_the_budget_is_not_waited(tmp_path):
     with Server(lambda n, path: (429, {"Retry-After": "600"}, 0)) as server:
         began = time.time()
+        # A 60 s budget and half of it as the bound: a loaded host's cooldown write alone has taken 1.84 s, and
+        # a refusal that waits out the budget instead still reads twice the bound.
         with pytest.raises(RuntimeError, match="the service asked for"):
-            cf._download(server.url("/a.nc"), tmp_path / "a.nc", policy(wait_budget_seconds=5))
-        assert time.time() - began < 3 and len(server.requests) == 1
+            cf._download(server.url("/a.nc"), tmp_path / "a.nc", policy(wait_budget_seconds=60))
+        assert time.time() - began < 30 and len(server.requests) == 1
 
 
 def test_requests_to_one_host_never_exceed_its_cap(tmp_path):
@@ -148,7 +150,19 @@ def test_requests_to_one_host_never_exceed_its_cap(tmp_path):
         for t in threads:
             t.join()
         assert len(server.requests) == 4 and server.most == 1
-    with Server(lambda n, path: (200, {}, 0.3)) as server:
+    # Each answer waits until two requests are in flight at once: a fixed 0.3 s let a loaded host start the second
+    # request after the first had been answered. A cap held to one never gets there; the first wait to give up lets
+    # the rest through.
+    two = threading.Event()
+
+    def together(n, path):
+        if server.inflight >= 2:
+            two.set()
+        if not two.wait(30):
+            two.set()
+        return 200, {}, 0
+
+    with Server(together) as server:
         threads = [threading.Thread(target=cf._download, args=(server.url(f"/w{i}.nc"), tmp_path / f"w{i}.nc",
                                                                    policy(max_concurrent=2)))
                    for i in range(4)]

@@ -25,7 +25,8 @@ THE NUMBER MOMENTS AT THE RING.  WRF's ``have_bcs_scalar``
 (solve_em.F:2812-2815, :2912-2917) specifies every scalar.  Here the ring
 carries exactly the number moments the cold start seeds from the masses it
 carries (:data:`COLD_START_SEEDED_NUMBERS`: real.exe's make_RainNumber and
-make_IceNumber on mp=8 and mp=28, and make_DropletNumber on mp=28), taken
+make_IceNumber on mp=8, mp=28 and mp=29, and make_DropletNumber on mp=28 and
+mp=29), taken
 from the same forcing frame.  Every forcing frame is initialized through
 the same cold start as the start time, so the ring's number is the one
 the rule gives its own analysed mass, and the ring's sizes are the start
@@ -63,14 +64,21 @@ BOUNDARY_HYDROMETEOR_MASSES = ("qc", "qr", "qi", "qs", "qg")
 
 #: The number moments a Thompson cold start seeds from a carried mass, per
 #: scheme: (mass, number) in the order the closure runs.  WRF v4.7.1
-#: dyn_em/module_initialize_real.F:4829-4852 (make_DropletNumber on
-#: THOMPSONAERO only, make_RainNumber and make_IceNumber on THOMPSON and
-#: THOMPSONAERO).  The cold-start closure in :mod:`gpuwm.ingest.real`
+#: dyn_em/module_initialize_real.F:4801-4852 names THOMPSON, THOMPSONAERO
+#: and RCON_MP_SCHEME and seeds every number the package carries
+#: (make_DropletNumber where P_QNC exists, so not on THOMPSON;
+#: make_RainNumber and make_IceNumber on all three).  RCON (mp=29) is
+#: aerosol-aware Thompson with a lognormal cloud: the same three numbers,
+#: the same make_ functions, and rain and ice entry blocks word for word
+#: Thompson's (module_mp_rcon.F:1895-1948).  Until 3.0.17 its row was
+#: missing, so an RCON start and ring brought every cloud, rain and ice mass
+#: in with no number.  The cold-start closure in :mod:`gpuwm.ingest.real`
 #: reads its pairs from here, so the ring and the start state cannot seed
 #: different moments.
 COLD_START_SEEDED_NUMBERS = {
     8: (("qr", "nr"), ("qi", "ni")),
     28: (("qc", "nc"), ("qr", "nr"), ("qi", "ni")),
+    29: (("qc", "nc"), ("qr", "nr"), ("qi", "ni")),
 }
 
 #: The same pairs for a scheme real.exe seeds no number for, seeded under
@@ -114,6 +122,20 @@ HANDOVER_SEEDED_NUMBERS = {
 #: :func:`gpuwm.ingest.handover_numbers.graupel_moments` gives both, each
 #: scheme's by its own relation.
 HANDOVER_GRAUPEL_MOMENTS = {38: ("ng", "qvolg"), 900: ("ng", "volg")}
+
+
+#: The release from which each scheme's start and specified ring carry the
+#: numbers seeded from their analysed masses.  A preparation made before it
+#: holds the masses alone on its ring (and none of those numbers at its
+#: start): its inventory is admitted as known
+#: (:func:`admissible_boundary_inventory`), and a forecast that STARTS on it
+#: is refused with the command that prepares it again
+#: (:func:`gpuwm.prepared_single_domain_forecast.refuse_ring_without_numbers`),
+#: while a resume keeps the boundary its checkpoint ran on.
+RING_NUMBERS_SINCE = {
+    **dict.fromkeys(HANDOVER_SEEDED_NUMBERS, "3.0.16"),
+    29: "3.0.17",
+}
 
 
 def graupel_volume_field(mp_physics) -> str | None:
@@ -329,11 +351,12 @@ def admissible_boundary_inventory(cfg, scalars) -> bool:
         expected = boundary_hydrometeor_fields(cfg, masses)
     except (AttributeError, TypeError, ValueError):
         return False
-    # Such a scheme's ring sealed before 3.0.16 holds the masses alone: a known
-    # inventory, refused by name where a forecast starts on it
+    # Such a scheme's ring sealed before its RING_NUMBERS_SINCE release holds
+    # the masses alone: a known inventory, refused by name where a forecast
+    # starts on it
     # (gpuwm.prepared_single_domain_forecast.refuse_ring_without_numbers).
     return set(expected) == rest or (
-        int(getattr(cfg, "mp_physics", 0)) in HANDOVER_SEEDED_NUMBERS
+        int(getattr(cfg, "mp_physics", 0)) in RING_NUMBERS_SINCE
         and set(masses) == rest)
 
 

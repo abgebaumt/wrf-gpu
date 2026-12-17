@@ -398,7 +398,13 @@ def test_every_gpu_extra_has_one_current_resolved_toolchain_pin():
         from packaging.requirements import Requirement
         for extra_line in extras[pin.extra][1:]:
             constraint = Requirement(extra_line)
-            assert constraint.name in ("nvidia-cuda-nvrtc", "nvidia-nvjitlink"), (pin.extra, extra_line)
+            cupy_name = Requirement(pin.requirement).name
+            assert constraint.name in ("nvidia-cuda-nvrtc", "nvidia-nvjitlink", cupy_name), (pin.extra, extra_line)
+            if constraint.name == cupy_name:
+                # The CuPy cap of 3.0.17 (14.3.0 removed the cache-key function gpuwm calls): it must still admit
+                # the CuPy the pin was resolved with.
+                assert constraint.specifier.contains("14.2.0"), (pin.extra, extra_line)
+                continue
             assert constraint.specifier.contains(pin.nvrtc_build), (
                 f"{pin.extra}'s {extra_line} excludes the pinned NVRTC {pin.nvrtc_build}; re-resolve and re-declare")
     for pin in kfr.RESOLVED_TOOLCHAIN_PINS:

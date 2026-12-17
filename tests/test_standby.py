@@ -91,7 +91,10 @@ class Backend:
 
 def test_prestage_before_object_launch_within_poll_no_repeated_stages(tmp_path):
     payload = b"GRIB" + b"x" * 100 + b"7777"
-    with appearing_store(payload, delay=1.0) as (url, state):
+    # The object appears 2.5 s into the 3 s poll, so the poll that sees it
+    # launches about 0.5 s later, with room for a loaded host under the 3 s
+    # bound, and a launch one poll late (3.5 s) is still over it.
+    with appearing_store(payload, delay=2.5) as (url, state):
         backend = Backend(state)
         receipt = run_standby(backend, urls=[url], outdir=tmp_path,
                               poll_s=3.0, timeout_s=10)

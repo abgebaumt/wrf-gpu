@@ -71,6 +71,7 @@ class NoahmpGFSTwin:
                                  f"{__version__} (the generator is not in the wheel or sdist): python "
                                  "tools/ad/gfsv17/noahmp_twin.py, then its tests")
         from gpuwm.core import noahmp_gfs as fwd
+        fwd.derivative_options()  # refuses, by name, a process whose forecast runs another option set
         self.fwd = fwd
         self.held_phase_change = bool(held_phase_change)
         self.layout = json.loads((fwd.KDIR / "noahmp_gfs_layout.json").read_text(encoding="utf-8"))

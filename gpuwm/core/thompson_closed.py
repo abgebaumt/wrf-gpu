@@ -20,6 +20,26 @@ heat of fusion beside the melting it already took out.  The kernels are the ordi
 unified diffs in ``gpuwm/core/kernels/closed/`` applied in memory (each hunk at its own line, old
 text checked), so the files themselves are unchanged.
 
+SPEED.  The closure picks every bound with fmax(0.0, x) and "fmax(0.0, x) > 0".  On GeForce cards
+each is a double-precision compare at 1/64 rate, and the cold network ran out of its 128 registers and
+spilled, so scheme 8's call took 1.2 to 1.7 times as long as with WRF's limiter.  On sm_120 the two
+forecast networks (``thompson_warm_frozen_source_network``, ``thompson_frozen_vapor_cloud_network``)
+take those selections on the integer pipe, written as inline PTX so the
+compiler cannot fold them back or re-form a multiply-add (``thc_pos``, ``thc_posn``, ``thc_ispos``,
+``thc_isposn``: equal to fmax on every input, tests/test_thompson_closed_selections_gpu.py).  The
+arithmetic is the closed form's instruction for instruction, so forecasts are byte for byte the same.
+There too, where no species' bound binds (every bound factor exactly 1.0), both networks skip the
+process factors and the leftover products, which are then exactly 1.0 and +0.
+On sm_89 the same selections changed which products the assembler fused (9 of 35 fields moved by
+round-off on a scheme 8 call), so sm_89, like every other target, compiles the closed form as before.
+These sm_120 hunks are a diff of their own, ``kernels/closed/thompson_sm120.cu.diff``, which the forward
+applies on top of the closed diff (:data:`SM120_UNITS`).  THE BREAKAGE THIS PREVENTS (3.0.17 cut, 17 Dec
+2026): carried inside the closed diff, they reached the regional adjoint's generator
+(tools/ad/regional/gen_thompson.py), which put ``thc_posn`` on the adjoint's dual and tape types, where no
+header defines it, and the sm_120 skip branch into the derivative, so the closed twin no longer compiled.
+The generator reads the closed diff alone: the adjoint differentiates the closed form, whose values the
+sm_120 form gives on every input.
+
 THE SWITCH.  On in a fast-numerics process that entered one of ArWen's doors (``gpuwm``, the
 prepared runners; :func:`gpuwm.core.regional_speed.arwen_door_scope`).  Off, without a word,
 under strict numerics and ``GPUWM_WRF_EXACT=1``: those runs keep WRF's limiter word for word,
@@ -28,8 +48,8 @@ forecast recorded by the adjoint runs the limiter the same forecast runs without
 adjoint differentiates that limiter (its closed twin, generated from this form by
 tools/ad/regional/gen_thompson.py).  ``GPUWM_THOMPSON_CLOSED=0`` keeps WRF's limiter in a fast
 run; ``=1`` asks for the closed limiter outside a door (refused under strict numerics and WRF-exact).
-``GPUWM_THOMPSON_F32`` (experimental) composes its binary32 units from the ordinary files and
-keeps WRF's limiter.
+``GPUWM_THOMPSON_F32`` (experimental) rewrites its binary32 units from this form where it holds, so a
+run with that switch runs the same limiter as the run without it (gpuwm.core.thompson_f32).
 """
 from __future__ import annotations
 
@@ -44,6 +64,11 @@ DIFF_UNITS = {
     "thompson_aerosol_cold.cu": "thompson_aerosol_cold.cu.diff",
     "thompson_aerosol_warm.cu": "thompson_aerosol_warm.cu.diff",
     "thompson_aerosol_common.cuh": "thompson_aerosol_common.cuh.diff",
+}
+#: ordinary file name -> its sm_120 speed diff in kernels/closed/, applied by the forward on top of the
+#: closed form (SPEED above); the regional adjoint's generator does not read it
+SM120_UNITS = {
+    "thompson.cu": "thompson_sm120.cu.diff",
 }
 
 
@@ -90,7 +115,8 @@ def default_fix_holds() -> bool:
 
 
 def patched(file_name: str, source: str) -> str:
-    """The closed form of ordinary ``file_name`` (``source`` unchanged for a file with no diff)."""
+    """The closed form the forward compiles of ordinary ``file_name``: its closed diff, then its sm_120 speed
+    diff where it has one (``source`` unchanged for a file with no diff)."""
     diff_name = DIFF_UNITS.get(file_name)
     if diff_name is None:
         return source
@@ -100,5 +126,10 @@ def patched(file_name: str, source: str) -> str:
         from gpuwm.core.regional_speed import note_not_read
         note_not_read(micro_w30.ENV, "Thompson 28 and 38 have no wave-30 rewrite beyond the closed limiter "
                                      "they run by default")
-    return micro_w30.apply_unified_diff(source, (_DIR / diff_name).read_text(encoding="utf-8"),
-                              label=file_name, directory="closed", switch=ENV)
+    out = micro_w30.apply_unified_diff(source, (_DIR / diff_name).read_text(encoding="utf-8"),
+                                       label=file_name, directory="closed", switch=ENV)
+    speed_name = SM120_UNITS.get(file_name)
+    if speed_name is not None:
+        out = micro_w30.apply_unified_diff(out, (_DIR / speed_name).read_text(encoding="utf-8"),
+                                           label=speed_name[:-len(".diff")], directory="closed", switch=ENV)
+    return out

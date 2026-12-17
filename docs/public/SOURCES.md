@@ -161,7 +161,12 @@ A preparation that composes a member with its deterministic companion
 (`gpuwm go`, `gpuwm prep`) composes one valid time per engine process, as
 `gpuwm source-intermediate` does, with as many engine workers as the host's
 available memory holds beside one valid time (`--preprocess-workers` names
-the count).
+the count). A start from a member (`rrfs-ens`, its own or inside the
+`refs-gfs` blended start) also takes the companion's cloud water, ice, rain,
+snow and graupel, level for level, because the member publishes none
+(`rrfs-ens-member-companion-condensate-grib2-v1`, since 3.0.17); its boundary
+times are read without them. A roster row's `rrfs-ens` edges come from the
+row's own start member.
 `rrfs-ens-ak`, `rrfs-ens-hi` and `rrfs-ens-pr` are the same member subset on
 NOAA's other RRFS v1 domains, each with the deterministic RRFS run of the same
 domain as its companion: Alaska 1649x1105 polar stereographic at 2976 m,

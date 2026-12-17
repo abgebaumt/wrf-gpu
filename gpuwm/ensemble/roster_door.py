@@ -307,6 +307,14 @@ def _fetch(roster, row, base_fetch, hours, anomaly_path, expanded_dir, raw, expe
         if start.get("member") is not None:
             # One member of an ensemble analysis inside (refs-gfs: an rrfs-ens member under GFS outside).
             fetch["initial_member"] = start["member"]
+        if _member_source(boundary["source"]):
+            # A REFS row's own edges (boundary rrfs-ens) are its start member's own leads.  Breakage it
+            # prevents: the edge fetch took the route's default member (m001) whatever member the row
+            # started from, so m002-m005 ran inside m001's edges.
+            if start.get("member") is None:
+                raise RosterRefusal(f"row {row['id']}: edges from {boundary['source']} come from one of its "
+                                    "members; name it in start.member (m001-m005)")
+            fetch["member"] = str(start["member"])
         if start.get("analysis") is not None:
             # A start read from local files (a gpuwm-hex export of an analysis run): absolute, as the
             # member's config is written again in its own folder.
@@ -338,7 +346,19 @@ def _fetch(roster, row, base_fetch, hours, anomaly_path, expanded_dir, raw, expe
     # The member's trajectory is the run that makes its edges (its identity binds the shared downloads).
     trajectory = ({"source": boundary["source"], "cycle": roster.stamp(boundary["cycle"])} if kind == "initial"
                   else {"source": fetch["source"], "cycle": fetch["cycle"]})
+    if fetch.get("member") is not None:
+        # Two REFS rows of one cycle are two trajectories, not one shared download.
+        trajectory["member"] = fetch["member"]
     return fetch, trajectory, boundary
+
+
+def _member_source(source):
+    """Does SOURCE publish members, so that its edges come from one of them (rrfs-ens)?"""
+    from gpuwm.source_adapters import get_source_adapter
+    try:
+        return bool(get_source_adapter(source).member_set)
+    except ValueError:
+        return False
 
 
 def _stochastic(rows):

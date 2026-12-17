@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -220,3 +221,152 @@ def test_ssh_mock_uses_a_synthetic_account():
 
     example = inspect.getsource(test_the_first_host_address_follows_an_ssh_alias_and_never_guesses_loopback)
     assert r"user testuser\nhostname" in example
+
+
+def _hosts(monkeypatch, tmp_path, count):
+    """A first host and ``count - 1`` joined hosts in this process, over loopback."""
+    monkeypatch.setenv(multihost.ENV_ADDRESS, "127.0.0.1")
+    monkeypatch.setenv("NCCL_HOSTID", "test")   # the launcher sets it; restored after
+    hosts = tuple(multihost.parse_hosts(",".join(f"local{i}:0" for i in range(count))))
+    first = multihost.LaunchSession(hosts, runner_argv=["--outdir", str(tmp_path / "o")],
+                                    outdir=tmp_path / "o", timeout=30)
+    box, threads = {}, []
+    for host in range(1, count):
+        join = dict(address="127.0.0.1", port=first.rendezvous.port, token=first.token,
+                    host=host, hosts=multihost.hosts_text(hosts), timeout=30)
+        thread = threading.Thread(target=lambda h=host, j=join: box.setdefault(
+            h, multihost.JoinedHost(hosts, j)))
+        thread.start()
+        threads.append(thread)
+    first.connect_links()
+    for thread in threads:
+        thread.join(30)
+    return [first] + [box[host] for host in range(1, count)]
+
+
+def _close(sessions):
+    # The joined sides first: a joined host whose first host goes away
+    # stops its process (the lifeline), as it should in a run.
+    for session in sessions[1:]:
+        session.finish()
+    sessions[0].close()
+
+
+_TRUTH = {"t": np.arange(3 * 6 * 8, dtype=np.float32).reshape(3, 6, 8),
+          "s": np.arange(6 * 9, dtype=np.int32).reshape(6, 9)}
+
+
+def _own_windows(host, count):
+    """Host ``host``'s columns of every member (a 1 x count split), written
+    into a store of zeros; returns (store, writes) as a scatter leaves them."""
+    store = {k: np.zeros_like(v) for k, v in _TRUTH.items()}
+    regions = []
+    for name, value in _TRUTH.items():
+        nx, item = value.shape[-1], value.dtype.itemsize
+        depth = value.shape[0] if value.ndim == 3 else 1
+        x0, x1 = host * nx // count, (host + 1) * nx // count
+        region = (name, depth, 0, 6, x0 * item, x1 * item)
+        multihost._region_view(store[name], *region[1:])[...] = (
+            multihost._region_view(_TRUTH[name], *region[1:]))
+        regions.append(region)
+    return store, [(0, regions)]
+
+
+def _whole(store):
+    return all(np.array_equal(store[name], value) for name, value in _TRUTH.items())
+
+
+def test_frame_windows_cross_on_their_own_thread_while_the_caller_steps_on(monkeypatch, tmp_path):
+    """The stepping thread queues a frame's share and goes on, before the
+    frame's copies have landed and before the other host has reached the
+    frame; the frame's reader waits for it, and then both stores are whole.
+
+    THE BREAKAGE THIS PREVENTS: the stepping thread moved every frame's
+    windows between hosts itself (38.7 and 42.7 s per hourly frame on 16
+    cards on two machines), so the model stood still while each frame
+    crossed."""
+    sessions = _hosts(monkeypatch, tmp_path, 2)
+    try:
+        first, joined = sessions
+        copies_landed = threading.Event()
+        late = {}
+
+        def joined_host():
+            time.sleep(0.5)    # the other host reaches the frame later
+            store, writes = _own_windows(1, 2)
+            share = joined.frame_shares().submit("download-1", lambda: None, writes, [store])
+            share.wait()
+            late["store"] = store
+
+        thread = threading.Thread(target=joined_host)
+        thread.start()
+        store, writes = _own_windows(0, 2)
+        started = time.perf_counter()
+        share = first.frame_shares().submit("download-1", copies_landed.wait, writes, [store])
+        queued = time.perf_counter() - started
+        assert queued < 0.2, queued
+        assert not share.done
+        copies_landed.set()
+        share.wait()
+        thread.join(30)
+        assert _whole(store) and _whole(late["store"])
+        receipt = first.receipt()
+        assert receipt["frame_shares"]["shares"] == 1
+        assert receipt["frame_shares"]["bytes_received"] > 0
+        assert receipt["exchanges"]["frame"] == 1
+        # Nothing of the frame went through the stepping thread's channel.
+        assert receipt["exchanges"]["step"] == 0
+    finally:
+        _close(sessions)
+
+
+def test_frame_windows_reach_every_host_of_three(monkeypatch, tmp_path):
+    """Three hosts: each host's windows reach the other two (the first host
+    sends each joined host the windows of the others)."""
+    sessions = _hosts(monkeypatch, tmp_path, 3)
+    try:
+        stores, threads = {}, []
+
+        def share(session):
+            store, writes = _own_windows(session.host_index, 3)
+            multihost.share_store(session, "download-0", writes, [store], channel="frame")
+            stores[session.host_index] = store
+
+        for session in sessions[1:]:
+            threads.append(threading.Thread(target=share, args=(session,)))
+            threads[-1].start()
+        share(sessions[0])
+        for thread in threads:
+            thread.join(30)
+        assert sorted(stores) == [0, 1, 2]
+        assert all(_whole(store) for store in stores.values())
+    finally:
+        _close(sessions)
+
+
+def test_a_failed_frame_share_stops_its_reader_and_every_later_share(monkeypatch, tmp_path):
+    sessions = _hosts(monkeypatch, tmp_path, 2)
+    try:
+        def broken():
+            raise RuntimeError("copy failed")
+
+        for session in sessions:
+            store, writes = _own_windows(session.host_index, 2)
+            failed = session.frame_shares().submit("download-1", broken, writes, [store])
+            with pytest.raises(multihost.MultiHostError, match="copy failed"):
+                failed.wait()
+            later = session.frame_shares().submit("download-2", lambda: None, writes, [store])
+            with pytest.raises(multihost.MultiHostError, match="earlier frame share failed"):
+                later.wait()
+    finally:
+        _close(sessions)
+
+
+def test_frame_channel_refuses_a_second_thread(monkeypatch, tmp_path):
+    sessions = _hosts(monkeypatch, tmp_path, 2)
+    try:
+        sessions[0]._frame_thread = -1
+        with pytest.raises(multihost.MultiHostError, match="another thread"):
+            sessions[0].exchange_windows("frame", "x", [], [], lambda row: None)
+    finally:
+        _close(sessions)

@@ -1709,6 +1709,10 @@ ROUTE_FORECAST_TOML_FIELDS: Mapping[str, str] = MappingProxyType({
         "gpuwm/core/ruc_tier.py, the RUC snow energy closure"),
     "qv_relaxation_mass": (
         "gpuwm/ingest/lateral_bc.py, the mass at specified vapor capture"),
+    # Theta relaxed on inflow cells only (experimental): read when the
+    # forecast relaxes the zone, from the bound TOML; WRF has no key for it.
+    "relax_theta_inflow_only": (
+        "gpuwm/ingest/lateral_bc.py outflow_free_bit, the theta relaxation rows"),
     # The wind-farm turbine table and its resolution limit: loaded with the
     # forecast's wind-farm scheme from the bound TOML; the pair spells no
     # turbine table.
@@ -1739,6 +1743,30 @@ ROUTE_FORECAST_TOML_FIELDS: Mapping[str, str] = MappingProxyType({
     # HRRR recipes' own MYNN could not be run as the fork wrote it.
     "mynn_column_mass": (
         "gpuwm/core/mynn_pbl_gpu.py, the gsd_41 MYNN column solver"),
+    # The other step-time correct-mode keys (gpuwm/correct_mode.py): WRF has
+    # no key for any of them, so before these entries the round trip compared
+    # each against the importer's default and refused turning it off here
+    # ("d01 mynn_boulac_down_sign: config False vs namelist True").  Each is
+    # read by the forecast's own scheme from the bound TOML and by no
+    # preparation.  hydrometeor_handover_numbers is not among them: the
+    # preparation's handover closure reads it.
+    "mynn_boulac_down_sign": (
+        "gpuwm/core/physics.py, the MYNN mixing-length kernels' ML1 define"),
+    "mynn_fixes_v61": (
+        "gpuwm/core/mynn_pbl_gpu.py, the wrf_461 MYNN column solver"),
+    "pbl_boulac_down_sign": (
+        "gpuwm/core/physics.py, the BouLac and k-epsilon length kernels"),
+    "ntiedtke_dry_mass_coupling": (
+        "gpuwm/core/ntiedtke.py, the New Tiedtke water tendencies"),
+    "wsm3_conservative_surface": "gpuwm/core/wsm3.py, WSM3 sedimentation",
+    "wsm5_conservative_surface": (
+        "gpuwm/core/column_schemes.py, WSM5 sedimentation"),
+    "wsm6_conservative_surface": "gpuwm/core/wsm6.py, WSM6 sedimentation",
+    "wsm7_conservative_surface": (
+        "gpuwm/data/wsm_family/schemes.json, WSM7 sedimentation's row"),
+    "wdm6_conservative_surface": "gpuwm/core/wdm6.py, WDM6 sedimentation",
+    "noahmp_melt_reset_esat": (
+        "gpuwm/core/noahmp_runtime.py, the Noah-MP snowmelt reset leaves"),
     "zadvect_implicit_variant": (
         "gpuwm/core/ieva.py, the final RK stage's implicit vertical "
         "advection"),

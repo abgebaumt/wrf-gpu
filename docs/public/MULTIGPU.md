@@ -661,7 +661,8 @@ seam copies between cards, and moves it with NCCL send and receive: after every
 step, between Runge-Kutta stages, and in the radiation call. When a rank's
 interior lands in the host store (history frames, drains, checkpoints), every
 host sends the windows its ranks wrote, so every host's store is the store one
-machine holds. The WRF CFL fold of the adaptive clock, the stability fold and
+machine holds. A history frame's windows cross on a thread of their own, both
+ways at once, while the model steps on; the frame's writer waits for them. The WRF CFL fold of the adaptive clock, the stability fold and
 the radiation agreement read every rank on every host. Each host admits memory
 for its own ranks on its own cards. The first host writes the run's files; each
 other host writes the same files into `<outdir>.multihost/host<N>/`, which must

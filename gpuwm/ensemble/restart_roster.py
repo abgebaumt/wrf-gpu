@@ -414,6 +414,18 @@ def resume_recipe_request(request, identities):
     return replace(request, provenance=tuple(provenance), family_weights=weights)
 
 
+def _configured_tiles(args, bundle):
+    """The original configuration's ``[tiles]`` for the resumed members, as the
+    first run's members had it (:func:`gpuwm.ensemble.recipe_door.member_tiles`),
+    or None without a configuration file."""
+    from gpuwm.ensemble.recipe_door import member_tiles
+    from gpuwm.experiment import load_experiment
+    config = getattr(args, "config", None)
+    if config is None or not Path(config).is_file():
+        return None
+    return member_tiles(load_experiment(Path(config)), bundle)
+
+
 def resume_prepared_roster(args, request, *, observer=None):
     """Run the fetched member handoffs through the ordinary native front door."""
     from gpuwm import stage_cli
@@ -453,6 +465,7 @@ def resume_prepared_roster(args, request, *, observer=None):
         wps_namelist=(Path(prepared[first]["wps_namelist"]) if prepared[first]["wps_namelist"] else None),
         outdir=root, physics_profile=None, progress_format="jsonl", render_products=None,
         **({"devices": args.devices} if getattr(args, "devices", None) is not None else {}),
+        tiles=_configured_tiles(args, bundle),
         memory_gate=not bool(getattr(args, "no_memory_gate", False)))
     if bundle["layout"] == "tree":
         from gpuwm import prepared_domain_tree_forecast as runner

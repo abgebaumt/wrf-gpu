@@ -662,7 +662,7 @@ gpuwm remote logs --host NODE_ALIAS --python /path/to/venv/bin/python --workspac
 
 Use the log result's cursor with `--cursor` for the next bounded chunk. `--limit` controls the maximum requested bytes; it is not an instruction to download an unbounded log.
 
-To stop the identified job, run `gpuwm remote stop` with the same host, Python, workspace, and `--job` operands. This is an action, not a preview. To review continuation into new output:
+To stop the identified job, run `gpuwm remote stop` with the same host, Python, workspace, and `--job` operands. This is an action, not a preview. The node answers once every process the job owns is gone: interrupted, then terminated, then killed, a few seconds apart. On a busy node that can take up to a minute, and the command waits for it. To review continuation into new output:
 
 ```text
 gpuwm remote resume --host NODE_ALIAS --python /path/to/venv/bin/python --workspace /path/to/workspace --job JOB_ID --outdir /path/to/workspace/runs/continued-case --from latest --dry-run --json

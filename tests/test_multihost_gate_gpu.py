@@ -55,3 +55,19 @@ def test_two_virtual_hosts_equal_one_host_word_for_word(tmp_path, grid):
     hosts = two["devices_report"]["hosts"]
     assert hosts["post_step_seams"]["bytes_sent"] > 0
     assert hosts["global_ranks"] == [0]
+
+
+def test_frame_windows_cross_hosts_off_the_stepping_thread(tmp_path):
+    """Every frame download's windows cross hosts on the frame-share thread's
+    channel, none on the stepping thread's, and the frames still equal one
+    host's.  Until 3.0.16 the stepping thread moved them (38.7 and 42.7 s per
+    hourly frame on 16 cards on two machines)."""
+    _nccl_or_skip()
+    one = _gate(tmp_path / "one.json", "--grid", "1x2", "--ids", "0,0")
+    two = _gate(tmp_path / "two.json", "--grid", "1x2", "--hosts", "local0:0,local1:0")
+    assert [f["digest"] for f in one["frames"]] == [f["digest"] for f in two["frames"]]
+    session = two["devices_report"]["hosts"]["session"]
+    assert session["exchanges"]["frame"] == len(two["frames"]) > 0
+    assert session["frame_shares"]["shares"] == len(two["frames"])
+    assert session["frame_shares"]["bytes_received"] > 0
+    assert session["frame_shares"]["failed"] is None

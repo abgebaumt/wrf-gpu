@@ -38,9 +38,11 @@ def _round_trip(tmp_path, changes):
 
 @pytest.mark.parametrize("changes", [
     {"dfi_opt": 1, "dfi_fwdstop_seconds": 600},
-    {"dfi_opt": 1, "dfi_bckstop_seconds": -1200, "dfi_fwdstop_seconds": 600,
+    {"dfi_opt": 3, "dfi_bckstop_seconds": -1200, "dfi_fwdstop_seconds": 600,
      "dfi_nfilter": 8, "dfi_cutoff_seconds": 1800, "time_step_dfi": 20,
      "dfi_write_filtered_input": False, "dfi_constant_bc": True},
+    {"dfi_opt": 2, "dfi_bckstop_seconds": -600, "dfi_fwdstop_seconds": 600,
+     "dfi_savehydmeteors": 1},
     {"dfi_opt": 1, "dfi_bckstop_seconds": -600, "dfi_fwdstop_seconds": 600,
      "dfi_savehydmeteors": 1, "moist_adv_dfi_opt": 1},
 ])

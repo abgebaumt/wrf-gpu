@@ -132,3 +132,27 @@ def test_a_member_that_runs_short_takes_back_what_the_other_pools_keep():
     assert second(55) == 55 and card[0].kept == 0
     with pytest.raises(memory.OutOfMemoryError):
         second(10)
+
+
+def test_a_full_physics_member_radiates_on_the_workspace_its_price_counts(tmp_path):
+    """The member's price is the engine's itemized price, whose radiation runs
+    in column chunks over one workspace held for the run. A member that ran
+    without it allocated each call's optical depths for the whole domain
+    (653 MiB at 64 x 64 x 60) and held 1,853 MiB against a 1,331 MiB share, and
+    two members in the room their price asks completed one. The workspace the
+    member is built with is the one its price counts, byte for byte.
+    """
+    import numpy as np
+    from gpuwm.core import preflight
+    path = tmp_path / "plan.toml"
+    path.write_text("[les]\nnx = 64\nnz = 60\ndx = 120.0\nztop = 4000.0\ndt = 0.6\nminutes = 0.2\n"
+                    "km_opt = 2\nlateral = 'periodic'\nphysics = 'full'\nradt_minutes = 0.05\n"
+                    "[les_batch]\nmembers = 2\n", encoding="utf-8")
+    plan = lb.load_plan(path)
+    member = plan.members[0]
+    workspace = lb.member_radiation_workspace(plan.shape, member, array_module=np)
+    price = preflight.estimate_experiment(lb._member_experiment(plan.shape, member), profile=RTX_4090)
+    assert workspace is not None and price.workspace_bytes > 0
+    assert workspace.nbytes == price.workspace_bytes
+    dry = lb.LesShape(nx=64, ny=64, nz=60, physics="dry")
+    assert lb.member_radiation_workspace(dry, member, array_module=np) is None

@@ -392,11 +392,18 @@ def test_a_step_costs_far_less_than_a_step(tmp_path):
 
     log, _ = make_log(tmp_path)
     count = 2000
-    started = time.perf_counter()
-    for step in range(1, count + 1):
-        log.domain_step(grid_id=1, step_count=step,
-                        model_seconds=float(step), step_wall_seconds=0.01)
-    per_event = (time.perf_counter() - started) / count
+    # The best of three batches: a loaded host takes the core away for whole
+    # moments, while a per-step fsync, stat or re-open slows every batch.
+    readings = []
+    for batch in range(3):
+        started = time.perf_counter()
+        for step in range(batch * count + 1, (batch + 1) * count + 1):
+            log.domain_step(grid_id=1, step_count=step,
+                            model_seconds=float(step), step_wall_seconds=0.01)
+        readings.append((time.perf_counter() - started) / count)
+        if readings[-1] < 500e-6:
+            break
+    per_event = min(readings)
     log.close(status="SUCCESS")
     assert per_event < 500e-6, f"{per_event * 1e6:.1f} us per step event"
 

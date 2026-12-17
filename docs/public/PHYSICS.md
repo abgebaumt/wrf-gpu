@@ -3870,11 +3870,17 @@ are in the lane report and diagnostic oracle directory.
 
 ## Digital-filter initialization
 
-Only `dfi_opt=1` (WRF's DFL, a forward filter) is supported. `dfi_opt=2`
-(DDFI) and `dfi_opt=3` (TDFI) are refused by name when the configuration or
-namelist is read, before anything is fetched: both begin with a backward
-integration, and that pass went to not-a-number on the two real 3 km cases
-TDFI was tried on. A DFL forecast starts at the midpoint of its window and the
+Stock `dfi_opt=1/2/3` selects WRF DFL, DDFI or TDFI before the forecast.
+DDFI and TDFI begin with a backward integration, set up as WRF's
+`dfi_bck_init` sets it: a negative time step, no physics, diffusion or
+damping, and only water vapour transported. As in WRF, every advection flux
+multiplies its upwind dissipation by the sign of the time step, so that
+dissipation damps in the direction the model integrates; without the sign
+the backward pass went to not-a-number on real 3 km starts.
+`moist_adv_dfi_opt` must be 0, WRF's default, with 2 and 3: its
+positive-definite (1) and monotonic (2) transports do not carry the sign and
+are refused with them by name. A DFL forecast starts at the midpoint of its
+window and the
 history clock starts there too, so a 450 s window with hourly history writes
 frames at +3 min 45 s, +1 h 3 min 45 s and so on, and none at the requested end.
 Filters `dfi_nfilter=0..8`, the native stop dates, cutoff, saved hydrometeors,
@@ -3900,8 +3906,13 @@ cover stock single-domain and two-domain inputs; temperature and reflectivity
 were inspected with Rust maps, and temperature, dewpoint and wind compared
 with hourly ASOS observations. These records establish that case and the
 module contracts, rather than whole-model bitwise parity for every composition.
-The DDFI and TDFI records are of the filter modules and that one suite; they do
-not make those options supported.
+TDFI (backward to -1200 s, forward -600 s to +600 s) and DDFI (-1200 s to
++1200 s) were run on two real 3 km starts with the HRRR suite, 3 h each (an
+RRFS ensemble member over Hawaii, 132 x 106; HRRR over the Ohio Valley,
+292 x 230): each filtered start is finite and valid at the analysis time, and
+the first hour's domain-mean surface-pressure tendency falls from 170 Pa/h
+(unfiltered start) to 78 (TDFI) and 80 (DDFI) over Hawaii, and from 593 to 175
+and 161 over the Ohio Valley.
 
 `dfi_nfilter=8` is opt-in: **native WRF 4.7.1 fails here; this fixes it,
 not bitwise to WRF**. RHOFIL clears and copies beyond `FROW(0:NOSIZE)` and

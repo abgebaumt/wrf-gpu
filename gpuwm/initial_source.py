@@ -261,8 +261,17 @@ def _sha(data):
 # old start silently dropped five species the file carries, and putting the
 # state profile on the adapter row also put the five on every boundary row.
 # RAP's wrfprs carries the same five on its 39 levels (3.0.16, rap13).
+# A REFS member (rrfs-ens, CONUS) publishes no condensate at all: its start
+# takes the same cycle's deterministic RRFS companion's five, level for level
+# (3.0.17).  Breakage it prevents: every ArWen REFS start, own or blended
+# (refs-gfs), began with no cloud or rain, so the first map was empty under
+# the storms and the first one to two hours were lost (17 Dec 2026 winter
+# case: FSS20 27 km at +1 h 0.10 against 0.51 for the RRFS start).  The
+# Alaska, Hawaii and Puerto Rico member rows have no condensate profile and
+# keep their own.
 _INITIAL_STATE_PROFILES = {"rrfs": "rrfs-prslev-2dfld-state-grib2-v1",
-                           "rap13": "rap-wrfprs-state-grib2-v1"}
+                           "rap13": "rap-wrfprs-state-grib2-v1",
+                           "rrfs-ens": "rrfs-ens-member-companion-condensate-grib2-v1"}
 
 
 def initial_state_profile(source):
@@ -291,7 +300,12 @@ def own_start_request(hints):
     lead = request.get("forecast_start_hour", 0)
     return {"source": request["source"], "cycle": request["cycle"], "hours": 0,
             "as_posted": False, **({"forecast_start_hour": lead} if lead else {}),
-            **({"transport": request["transport"]} if request.get("transport") else {})}
+            **({"transport": request["transport"]} if request.get("transport") else {}),
+            # An ensemble member's start is that member's own first lead (REFS
+            # m002 starts from m002).  Breakage it prevents: the start fetch
+            # took the route's default member, so every REFS member but m001
+            # would have started from m001 under its own edges.
+            **({"member": request["member"]} if request.get("member") is not None else {})}
 
 
 def _request_document(doc):

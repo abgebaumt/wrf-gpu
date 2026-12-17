@@ -439,6 +439,11 @@ def launch(state, cfg, theta, ru, rv, ww, *, specified: bool, vsca: int, vmom: i
     """Add the stage's theta, u, v and w advection; False when the ordinary launches must."""
     if not arwen_plus.on(PART):
         return False
+    # These kernels have no backward tier: a negative step (the digital
+    # filter's backward pass) takes the ordinary launchers, which carry WRF's
+    # sign(1,time_step) on the upwind dissipation (gpuwm.core.advection).
+    if float(cfg.dt) < 0:
+        return False
     nz, ny, nx = state.p.shape
     if (weno or theta_offset or not specified or h_sca != 5 or h_mom != 5 or vsca not in (3, 5)
             or vmom not in (3, 5) or nz < 2 or min(nx, ny) < FIFTH_ORDER_STENCIL_AXIS

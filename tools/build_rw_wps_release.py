@@ -1955,7 +1955,7 @@ license-files = ["LICENSE", "NOTICE", "licenses/LICENSE-rust-libm.txt", "license
 # compiler and no CUDA headers, so on a driver-only box every device call
 # dies with "Failed to find CUDA headers", and [ctk] -- a CuPy 14 extra --
 # is what supplies a matching toolkit as wheels.
-gpu = ["cupy-cuda12x[ctk]>=14.0"]
+gpu = ["cupy-cuda12x[ctk]>=14.0,<14.3"]
 geog = ["rasterio>=1.3", "pyproj>=3.6"]
 
 [project.scripts]

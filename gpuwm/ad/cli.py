@@ -169,6 +169,12 @@ def _gfs_v17_door(args, door: str) -> int:
         print(f"gpuwm {door}: --suite {args.suite!r}: only gfs_v17 is a suite this door takes (the regional "
               "adjoint takes a case name)")
         return 2
+    from gpuwm.core import noahmp_gfs
+    try:
+        noahmp_gfs.derivative_options()
+    except ValueError as refusal:     # another Noah-MP option set (or a malformed one) in this process
+        print(f"gpuwm {door}: {refusal}")
+        return 2
     cov = S.coverage()
     print(f"gpuwm {door}: gfs_v17 step: twins for {len(cov['have'])} of {len(cov['have']) + len(cov['missing'])} "
           f"pieces: {', '.join(cov['have']) or 'none'}")

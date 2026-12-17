@@ -1,6 +1,6 @@
 --- a/gpuwm/core/kernels/thompson.cu
 +++ b/gpuwm/core/kernels/thompson.cu
-@@ -516,7 +516,6 @@ __device__ __forceinline__ void thompson_rain_sediment_impl(
+@@ -571,7 +571,6 @@ __device__ __forceinline__ void thompson_rain_sediment_impl(
              const size_t idx = IDX3(k, j, i);
              const float qr_new = qr[idx] + 0.0f * dt;
              if (qr_new <= 1.0e-12f) {
@@ -8,7 +8,7 @@
                  nr[idx] = 0.0f;
                  continue;
              }
-@@ -668,52 +667,39 @@ __device__ __forceinline__ void thompson_rain_sediment_impl(
+@@ -723,52 +722,39 @@ __device__ __forceinline__ void thompson_rain_sediment_impl(
      }
      if (sediment_top == nz - 1) sediment_top = nz - 2;
      nstep = max(nstep, 1);
@@ -88,7 +88,7 @@
              qr[idx] = 0.0f;
              nr[idx] = 0.0f;
              continue;
-@@ -940,45 +926,32 @@ __device__ __forceinline__ void thompson_ice_sediment_impl(
+@@ -995,45 +981,32 @@ __device__ __forceinline__ void thompson_ice_sediment_impl(
      }
      if (sediment_top == nz - 1) sediment_top = nz - 2;
      nstep = max(nstep, 1);
@@ -160,7 +160,7 @@
  
      for (int k = 0; k < nz; ++k) {
          const size_t idx = IDX3(k, j, i);
-@@ -1093,7 +1066,6 @@ __device__ __forceinline__ void thompson_cloud_sediment_impl(
+@@ -1148,7 +1121,6 @@ __device__ __forceinline__ void thompson_cloud_sediment_impl(
              nullptr, dt, column, nz, ny, nx)) {
          for (int k = 0; k < nz; ++k) {
              const size_t idx = IDX3(k, j, i);
@@ -168,7 +168,7 @@
          }
          return;
      }
-@@ -1144,23 +1116,26 @@ __device__ __forceinline__ void thompson_cloud_sediment_impl(
+@@ -1199,23 +1171,26 @@ __device__ __forceinline__ void thompson_cloud_sediment_impl(
                  * inverse_lambda * inverse_lambda);
          }
      }
@@ -211,7 +211,7 @@
  }
  
  #define THOMPSON_CLOUD_SEDIMENT_PARAMETERS                               \
-@@ -1275,26 +1250,26 @@ __device__ __forceinline__ void thompson_cloud_sediment_held_density_impl(
+@@ -1330,26 +1305,26 @@ __device__ __forceinline__ void thompson_cloud_sediment_held_density_impl(
                  * inverse_lambda * inverse_lambda);
          }
      }
@@ -257,7 +257,7 @@
  }
  
  #define THOMPSON_CLOUD_SEDIMENT_DENSITY_PARAMETERS                       \
-@@ -1418,7 +1393,6 @@ __device__ __forceinline__ void thompson_snow_sediment_impl(
+@@ -1473,7 +1448,6 @@ __device__ __forceinline__ void thompson_snow_sediment_impl(
              nullptr, dt, column, nz, ny, nx)) {
          for (int k = 0; k < nz; ++k) {
              const size_t idx = IDX3(k, j, i);
@@ -265,7 +265,7 @@
          }
          if (accumulate_surface) rainncv[column] += 0.0f;
          else rainncv[column] = 0.0f;
-@@ -1571,41 +1545,28 @@ __device__ __forceinline__ void thompson_snow_sediment_impl(
+@@ -1626,41 +1600,28 @@ __device__ __forceinline__ void thompson_snow_sediment_impl(
      }
      if (sediment_top == nz - 1) sediment_top = nz - 2;
      nstep = max(nstep, 1);
@@ -322,7 +322,7 @@
      }
      if (accumulate_surface) {
          rainncv[column] += exported;
-@@ -2128,7 +2089,6 @@ extern "C" __global__ void thompson_classic_graupel_number_finalize(
+@@ -2183,7 +2144,6 @@ extern "C" __global__ void thompson_classic_graupel_number_finalize(
      const int idx = blockIdx.x * blockDim.x + threadIdx.x;
      if (idx >= size) return;
      if (qg[idx] <= 1.0e-12f) {
@@ -330,7 +330,7 @@
          graupel_number_per_kg[idx] = 0.0f;
          return;
      }
-@@ -2182,7 +2142,6 @@ __device__ __forceinline__ void thompson_graupel_sediment_impl(
+@@ -2237,7 +2197,6 @@ __device__ __forceinline__ void thompson_graupel_sediment_impl(
              nullptr, dt, column, nz, ny, nx)) {
          for (int k = 0; k < nz; ++k) {
              const size_t idx = IDX3(k, j, i);
@@ -338,7 +338,7 @@
              if (TRACK_NUMBER) graupel_number_shadow[idx] =
                  graupel_number_shadow[idx] + 0.0f * dt;
          }
-@@ -2287,62 +2246,37 @@ __device__ __forceinline__ void thompson_graupel_sediment_impl(
+@@ -2342,62 +2301,37 @@ __device__ __forceinline__ void thompson_graupel_sediment_impl(
      }
      if (sediment_top == nz - 1) sediment_top = nz - 2;
      nstep = max(nstep, 1);
@@ -428,7 +428,7 @@
          if (TRACK_NUMBER) {
              graupel_number_shadow[idx] =
                  number_initial[k] + number_tendency[k] * dt;
-@@ -4342,16 +4276,13 @@ __device__ __forceinline__ void thompson_final_phase_cleanup_impl(
+@@ -4436,16 +4370,13 @@ __device__ __forceinline__ void thompson_final_phase_cleanup_impl(
          // level (all of them entered at or below R1, :1844-1845,
          // :1870-1871), and its vapour unfloored.
          if (micro_columns[idx % ncol] == 0.0f) {
@@ -445,7 +445,7 @@
      }
  
      const float temp0 = temperature[idx];
-@@ -4378,9 +4309,7 @@ __device__ __forceinline__ void thompson_final_phase_cleanup_impl(
+@@ -4472,9 +4403,7 @@ __device__ __forceinline__ void thompson_final_phase_cleanup_impl(
          temperature[idx] += latent_fusion * inverse_cp * transferred;
      }
  
@@ -455,7 +455,7 @@
          ni[idx] = 0.0f;
      } else if (qi[idx] * rho > 1.0e-12f) {
          thompson_bound_ice_number(qi[idx] * rho, rho, &ni[idx]);
-@@ -8413,7 +8342,7 @@ extern "C" __global__ void thompson_rain_sediment_levels_64_with_presence(
+@@ -8568,7 +8497,7 @@ extern "C" __global__ void thompson_rain_sediment_levels_64_with_presence(
      const int j = column / nx;
      const int i = column - j * nx;
      const int k = threadIdx.y;
@@ -464,7 +464,7 @@
      __shared__ float defined_mass[64][8], defined_number[64][8];
      __shared__ int defined[64][8], steps[64][8], tops[64][8];
      __shared__ int column_nstep[8], column_top[8];
-@@ -8518,46 +8447,30 @@ extern "C" __global__ void thompson_rain_sediment_levels_64_with_presence(
+@@ -8673,46 +8602,30 @@ extern "C" __global__ void thompson_rain_sediment_levels_64_with_presence(
      sediment_top = column_top[c];
      const float onstep = 1.0f / (float)nstep;
      const float dt_substep = dt * onstep;
@@ -530,7 +530,7 @@
      if (column < ny * nx && k == 0) {
      if (accumulate_surface) {
          rainncv[column] += exported;
-@@ -8571,7 +8484,7 @@ extern "C" __global__ void thompson_rain_sediment_levels_64_with_presence(
+@@ -8726,7 +8639,7 @@ extern "C" __global__ void thompson_rain_sediment_levels_64_with_presence(
          float qr_new = qr_initial + qr_tendency * dt;
          float nr_new = fmaxf(1.0e-6f / density,
                               nr_initial + nr_tendency * dt);
@@ -539,7 +539,7 @@
              qr[idx] = 0.0f;
              nr[idx] = 0.0f;
              return;
-@@ -8607,7 +8520,7 @@ extern "C" __global__ void thompson_ice_sediment_levels_64_with_density(
+@@ -8762,7 +8675,7 @@ extern "C" __global__ void thompson_ice_sediment_levels_64_with_density(
      const int j = column / nx;
      const int i = column - j * nx;
      const int k = threadIdx.y;
@@ -548,7 +548,7 @@
      __shared__ float defined_mass[64][8], defined_number[64][8];
      __shared__ int defined[64][8], steps[64][8], tops[64][8];
      __shared__ int column_nstep[8], column_top[8];
-@@ -8725,46 +8638,30 @@ extern "C" __global__ void thompson_ice_sediment_levels_64_with_density(
+@@ -8880,46 +8793,30 @@ extern "C" __global__ void thompson_ice_sediment_levels_64_with_density(
      sediment_top = column_top[c];
      const float onstep = 1.0f / (float)nstep;
      const float dt_substep = dt * onstep;
@@ -614,7 +614,7 @@
      if (column < ny * nx && k == 0) {
      rainncv[column] = exported;
      snowncv[column] = exported;
-@@ -8820,7 +8717,7 @@ extern "C" __global__ void thompson_snow_sediment_levels_64_with_rain_profile_an
+@@ -8975,7 +8872,7 @@ extern "C" __global__ void thompson_snow_sediment_levels_64_with_rain_profile_an
      const int j = column / nx;
      const int i = column - j * nx;
      const int k = threadIdx.y;
@@ -623,7 +623,7 @@
      __shared__ int defined[64][8], rain_defined[64][8], steps[64][8], tops[64][8];
      __shared__ int column_nstep[8], column_top[8];
      float density;
-@@ -8989,35 +8886,25 @@ extern "C" __global__ void thompson_snow_sediment_levels_64_with_rain_profile_an
+@@ -9144,35 +9041,25 @@ extern "C" __global__ void thompson_snow_sediment_levels_64_with_rain_profile_an
      sediment_top = column_top[c];
      const float onstep = 1.0f / (float)nstep;
      const float dt_substep = dt * onstep;
@@ -674,7 +674,7 @@
      if (column < ny * nx && k == 0) {
      if (accumulate_surface) {
          rainncv[column] += exported;
-@@ -9032,7 +8919,7 @@ extern "C" __global__ void thompson_snow_sediment_levels_64_with_rain_profile_an
+@@ -9187,7 +9074,7 @@ extern "C" __global__ void thompson_snow_sediment_levels_64_with_rain_profile_an
      if (column < ny * nx && k < nz) {
          const size_t idx = IDX3(k, j, i);
          const float qs_new = qs_initial + qs_tendency * dt;
@@ -683,7 +683,7 @@
      }
  }
  extern "C" __global__ void thompson_graupel_sediment_levels_64_with_density_and_column_mask_and_shadow(
-@@ -9075,7 +8962,7 @@ extern "C" __global__ void thompson_graupel_sediment_levels_64_with_density_and_
+@@ -9230,7 +9117,7 @@ extern "C" __global__ void thompson_graupel_sediment_levels_64_with_density_and_
      const int i = column - j * nx;
      const bool live = column < ny * nx && active_columns[column] != 0.0f;
      const float* graupel_number_per_kg = nullptr;
@@ -692,7 +692,7 @@
      __shared__ float defined_mass[64][8], defined_number[64][8];
      __shared__ int defined[64][8], steps[64][8], tops[64][8];
      __shared__ int column_nstep[8], column_top[8];
-@@ -9197,56 +9084,30 @@ extern "C" __global__ void thompson_graupel_sediment_levels_64_with_density_and_
+@@ -9352,56 +9239,30 @@ extern "C" __global__ void thompson_graupel_sediment_levels_64_with_density_and_
      sediment_top = column_top[c];
      const float onstep = 1.0f / (float)nstep;
      const float dt_substep = dt * onstep;
@@ -768,7 +768,7 @@
      if (live && k == 0) {
      if (accumulate_surface) {
          rainncv[column] += exported;
-@@ -9261,7 +9122,7 @@ extern "C" __global__ void thompson_graupel_sediment_levels_64_with_density_and_
+@@ -9416,7 +9277,7 @@ extern "C" __global__ void thompson_graupel_sediment_levels_64_with_density_and_
      if (live && k < nz) {
          const size_t idx = IDX3(k, j, i);
          const float qg_new = qg_initial + qg_tendency * dt;
@@ -777,7 +777,7 @@
          if (true) {
              graupel_number_shadow[idx] =
                  number_initial + number_tendency * dt;
-@@ -9291,7 +9152,7 @@ extern "C" __global__ void thompson_cloud_sediment_levels_64_with_density_and_ma
+@@ -9446,7 +9307,7 @@ extern "C" __global__ void thompson_cloud_sediment_levels_64_with_density_and_ma
      const int k = threadIdx.y;
      const bool live = column < ny * nx
          && (cloud_active_columns == nullptr || cloud_active_columns[column] != 0.0f);
@@ -786,7 +786,7 @@
      __shared__ int top[8];
      float density, cloud_mass, mass_velocity, qc_tendency, qc_initial;
      const float am_r = 3.1415926536f * 1000.0f / 6.0f;
-@@ -9342,19 +9203,35 @@ extern "C" __global__ void thompson_cloud_sediment_levels_64_with_density_and_ma
+@@ -9497,19 +9358,35 @@ extern "C" __global__ void thompson_cloud_sediment_levels_64_with_density_and_ma
                  * inverse_lambda * inverse_lambda);
          }
      }

@@ -736,6 +736,10 @@ def restart_identity_payload(exp) -> dict:
             run.pop("relax_w", None)
         if not run.get("rain_mix6_off"):
             run.pop("rain_mix6_off", None)
+        # Theta relaxed on inflow cells only (experimental): off is every
+        # earlier fingerprint; on is another run.
+        if not run.get("relax_theta_inflow_only"):
+            run.pop("relax_theta_inflow_only", None)
         # The boundary hydrometeor envelope: 25 km is the constant every
         # earlier fingerprint served with; another value is another run.
         if run.get("lbc_hydrometeor_envelope_km", 25.0) == 25.0:
@@ -1188,10 +1192,42 @@ def experiment_fingerprint(exp, catalog) -> str:
             })
     if mixed_edges:
         payload["mixed_microphysics_transitions"] = mixed_edges
+    digest = _payload_digest(payload)
+    earlier = getattr(catalog, "install_bound_run_provenance", None)
+    earlier = earlier() if callable(earlier) else None
+    if earlier is not None:
+        payload["input_catalog"] = _jsonable(earlier)
+        _INSTALL_BOUND_FINGERPRINTS[digest] = frozenset(
+            {_payload_digest(payload)})
+    return digest
+
+
+def _payload_digest(payload) -> str:
     encoded = json.dumps(
         payload, sort_keys=True, separators=(",", ":"),
         ensure_ascii=True).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+#: Fingerprint -> the digests a build before 3.0.17 gave the same run in
+#: this install; filled by :func:`experiment_fingerprint`.
+_INSTALL_BOUND_FINGERPRINTS: dict[str, frozenset[str]] = {}
+
+
+def install_bound_fingerprints(fingerprint) -> frozenset[str]:
+    """What a build before 3.0.17 wrote as this run's fingerprint, here.
+
+    Those builds hashed each packaged table's and GEOG index's absolute path
+    into the input catalog, so their checkpoints carry a digest that binds
+    the folders gpuwm and its static data were installed in.  The digest is rebuilt for THIS install by
+    :meth:`gpuwm.ingest.preflight.InputCatalog.install_bound_run_provenance`,
+    so such a checkpoint still resumes after an upgrade in the same folder,
+    with every other part of its identity checked as before.  One written
+    under another install cannot be matched (its folder is not recorded) and
+    is refused with that reason.  Empty when the route built no catalog.
+    """
+
+    return _INSTALL_BOUND_FINGERPRINTS.get(str(fingerprint), frozenset())
 
 
 def uses_modern_rrtmgp_workspace(exp) -> bool:

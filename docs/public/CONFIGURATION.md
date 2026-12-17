@@ -30,7 +30,7 @@ the operational fork's `gsd_diagnostics` and history-cadence
 switch, `prec_acc_dt`, real.exe vertical-interpolation choices)
 is inert while its selector is off. Digital filter initialization is
 implemented on the GPU with Rust coefficient and output paths, for
-`dfi_opt = 1` only; see
+every `dfi_opt`; see
 [DFI startup](PHYSICS.md#digital-filter-initialization). Filter 8 is opt-in:
 "native WRF 4.7.1 fails here; this fixes it, not bitwise to WRF".
 The other machinery is reported under "Physics substitutions", limited to
@@ -675,6 +675,7 @@ wrong answer reported as a success. Put them in `[shared]`.
 | `relax_timescale_s` | -- (ArWen) | 0.0 | >= 0 | Davies relaxation time scale in seconds on the first relaxed row: `fcx = ramp / relax_timescale_s`, `gcx = ramp / (5 relax_timescale_s)`. 0 is WRF's recipe (`0.1/dt`, `1/(50 dt)`, a time scale of 10 of the domain's own steps). A nest reads it in WRF's nested operation order. `gpuwm downscale --point` sets it to the time a 20 m/s flow takes to cross one child cell, never shorter than 10 child steps |
 | `relax_w` | -- (ArWen) | false | bool | a specified domain relaxes `w` toward its boundary table and takes the table's `w` on the specified rows, as a WRF nest does. False is WRF's root rule: `w` is not relaxed and the specified rows copy the first interior row. Needs a `w` table (an offline child's parent history carries `W`); without one the run stops at its first step saying so. `gpuwm downscale --point` sets it |
 | `lbc_hydrometeor_envelope_km` | -- (ArWen; WRF has no such key) | 25.0 | >= 0 | the stretch of edge, in km, whose median caps a lateral-boundary hydrometeor mass (cloud, rain, ice, snow, graupel, with its paired number) on the root's specified ring: each of the two forcing frames bracketing an interval is served at the smaller of its own value and the median, over half this stretch either way along the edge, of the two frames' mean; the ring is linear in time between them. 25 km is a deep convective cell: a cloud deck or snow band that covers most of it comes in as the source has it, and a cell that covers less than half of it is not poured in from a fixed point for the whole interval. 0 feeds the prepared linear table as it is. Through 3.0.15 the ring served the smaller frame's minimum over the stretch, which emptied broken cloud: a 3 km winter domain was fed 10% of its source's cloud water. The run record (`lateral_boundary_hydrometeors`) states the envelope and the fraction of the source's condensate the ring served, the dry run and the run-plan estimate state the envelope, and the stock-WRF export writes into `wrfbdy_d01` the tables served at the value the cache was prepared with (read by WRF only under `have_bcs_moist = .true.`; the key does not bind the cache, so a forecast at another value against the same cache is fed differently, and its own run record says so). Read only by a specified root whose source publishes hydrometeors |
+| `relax_theta_inflow_only` | -- (ArWen; WRF has no such key) | false | bool | experimental, opt-in: a specified root relaxes theta on its relaxed rows (spec_zone to relax_zone - 1) only where the wind at that level enters the domain through the owning side; where it leaves, the model's own air is not pulled toward the forcing frames. WRF relaxes every relaxed cell, and frames that drift from the model then hold a strip along an outflow edge that sinks, spreads and lifts the outgoing flow on the first free row (an HRRR-forced 3 km run: a convection line along an outflow edge). The specified row, u, v, phi, mu, w and the moist fields keep WRF's treatment; a nest is untouched. Fast numerics only (refused under strict numerics and in a strict WRF process); a run on the held two-call relaxation (an attached tape) stops saying so, and batched ensemble members, tiled runs and the RK3 CUDA graph refuse it. It is array work after the ordinary relaxation kernel: no kernel text moves. No comparison against observations yet |
 
 ### Physics cadences and scheme knobs
 
@@ -768,7 +769,10 @@ for the retained proof and the limits of the forecast evidence.
 Correct mode is the default. It fixes water-budget defects that WRF itself
 carries, one key per scheme, each `true` by default and read only by the
 schemes named in its row. Setting a key to `false` in `[shared]` runs that
-scheme's WRF-matched arithmetic. Strict WRF mode (`GPUWM_WRF_EXACT=1`)
+scheme's WRF-matched arithmetic, on every route. The HRRR route takes every
+key but `hydrometeor_handover_numbers` from the TOML it is bound to; that one
+its preparation reads, and the WRF namelists it prepares from have no key for
+it, so `false` there is refused by name. Strict WRF mode (`GPUWM_WRF_EXACT=1`)
 forces the WRF-matched arithmetic for every scheme. The run receipt's `correct_mode` block lists the
 findings each domain's schemes carry: `applied_findings` (corrected in this
 run) and `uncorrected` (carried with no correction). An engine
@@ -906,6 +910,30 @@ advisory when the model resolves more than five cells across one source
 cell. Refusals (never silent): an unknown key in the table, or a
 non-boolean value. Full rationale, the WRF references, and the
 measurements in `docs/soil-texture-downscaling.md`.
+
+### `[hydro]` -- the forecast's own hydrology request
+
+Hydrology is off unless asked for. A forecast configuration asks for it with
+
+```toml
+[hydro]
+enabled = true
+```
+
+which couples NextGen hydro exactly as `gpuwm go --hydro on` does: the door
+finds or builds the fabric that covers the domain, and a domain no fabric
+covers is refused with each gap named. `gpuwm go`, `gpuwm check` and the
+one-domain runner started without `go` all read it; `--hydro on|off` on the
+command line overrides it. `enabled = false` keeps hydro off. The other keys
+are the runtime settings of [HYDRO.md](HYDRO.md#settings-and-runtime-composition):
+`realization`, `numerics` (`"fast"` or `"strict"`), `interval_seconds`,
+`routing_interval_seconds`, `time_origin`, `driver_factory` and
+`output_factory` (each `"gpuwm.<module>:<callable>"`), `fabric_manifest`,
+`[hydro.settings_bindings]`, `[hydro.reference_bindings]` and
+`[[hydro.stages]]`, plus any key a shipped realization row sets by default.
+Refusals (never silent): an unknown key, with the near spelling; a
+non-boolean `enabled`; another numerics mode; a realization the table does
+not hold or admit; a non-positive interval; a factory outside `gpuwm`.
 
 ### `[radar_heating]` -- radar latent heating for the first part of a forecast (WOOF-only)
 
@@ -1334,6 +1362,16 @@ forecast on it is refused with the command that prepares it again. A
 prepared forecast that was checkpointed by an earlier release resumes on that
 release, as for every scheme.
 
+RCON (`mp_physics = 29`), aerosol-aware Thompson with a lognormal cloud, is
+one of the three schemes real.exe itself seeds (`module_initialize_real.F`
+names THOMPSON, THOMPSONAERO and RCON). From 3.0.17 its start and every
+forcing frame give a cloud, rain or ice mass with no number real.exe's
+number, in every mode, exact included, and its boundary carries them; until
+then every such mass started and entered with none. Its first frame's
+reflectivity stays WRF's initial zero: RCON fills it inside its own step. A
+preparation made for it by 3.0.16 or earlier is refused at a start with the
+command that prepares it again.
+
 ## Sub-grid terrain drag
 
 `topo_wind` accepts 0, 1 and 2; `gwd_opt` accepts 0, 1 and 3. Both default
@@ -1582,7 +1620,7 @@ keeps the count of keys consumed with no record at zero.
 | a `&stoch` selector with no consumer | refused, naming the WRF operation that would be lost |
 | `fractional_seaice = 1` with Noah (2) or Noah-MP (4) | WRF 4.7.1 ice/open-water surface calls and post-land blend; named opt-in with measured extra native work. Noah surface plus land: 1.526x; Noah-MP surface layer: 1.958x, shared-card measurements. See [surface options](PHYSICS.md#wrf-471-noah-and-sea-ice-options). |
 | `hailcast_opt = 1` | GPU WRF HAILCAST and PSD hail diameter; automatic at spacing up to 4 km by default. `haildt` is seconds (60 by default, 0 means every step); `hailcast_version` picks operational HRRR v4's stone model (`wrf_39_noaa`, default) or WRF v4.6.1's (`wrf_461`); [hail diameter products](HAIL-DIAMETER.md) |
-| `dfi_opt = 1` | The only supported digital filter (DFL). `2` (DDFI) and `3` (TDFI) are refused by name before the run starts. GPU digital filter initialization with native startup passes and Rust coefficient/output paths; filters 0..7 retain native arithmetic. Filter 8 is opt-in: "native WRF 4.7.1 fails here; this fixes it, not bitwise to WRF". See [DFI startup](PHYSICS.md#digital-filter-initialization) for supported controls and limits. |
+| `dfi_opt = 1..3` | WRF's DFL (1), DDFI (2) and TDFI (3). 2 and 3 begin with a backward integration, which moves water vapour only with `moist_adv_dfi_opt = 0` (WRF's default); 1 and 2 are refused with them by name. GPU digital filter initialization with native startup passes and Rust coefficient/output paths; filters 0..7 retain native arithmetic. Filter 8 is opt-in: "native WRF 4.7.1 fails here; this fixes it, not bitwise to WRF". See [DFI startup](PHYSICS.md#digital-filter-initialization) for supported controls and limits. |
 
 The unmodified operational 3 km namelist (NOAA-EMC/HRRR v4.1.21
 `parm/conus/hrrr_wrf.nl`) is refused with its four uncarried smoke

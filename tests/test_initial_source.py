@@ -555,3 +555,50 @@ def test_rrfs_initial_state_evidence_must_match_the_request(tmp_path):
     receipt["evidence"]["request.json"] = hashlib.sha256(path.read_bytes()).hexdigest()
     with pytest.raises(ValueError, match="profile"):
         validate_initial_evidence(root, receipt, valid_time=valid)
+
+
+REFS_CONDENSATE = "rrfs-ens-member-companion-condensate-grib2-v1"
+
+
+def test_a_refs_member_start_borrows_the_companion_condensate_by_default(tmp_path):
+    """Breakage: every ArWen REFS start (its own, or refs-gfs inside GFS) began with no cloud or rain.  The f00 map
+    was empty under the 14 Dec 2026 storms, and on 17 Dec 00Z FSS20 (27 km) at +1 h was 0.10 against 0.51 for the
+    """
+    from gpuwm.initial_source import initial_state_profile
+    assert initial_state_profile("rrfs-ens") == initial_state_profile("rrfsens") == REFS_CONDENSATE
+    # Alaska, Hawaii and Puerto Rico have no condensate profile: their members keep their own.
+    for source in ("rrfs-ens-ak", "rrfs-ens-hi", "rrfs-ens-pr"):
+        assert initial_state_profile(source) is None
+    assert read_initial_inputs(_request(tmp_path, source="rrfs-ens", blend="refs-gfs"))["profile"] == REFS_CONDENSATE
+    assert read_initial_inputs(_request(tmp_path, source="rrfs-ens"))["profile"] == REFS_CONDENSATE
+    assert read_initial_inputs(_request(tmp_path, source="rrfs-ens",
+                                        initial_profile=REFS_CONDENSATE))["profile"] == REFS_CONDENSATE
+    with pytest.raises(ValueError, match="profile"):
+        read_initial_inputs(_request(tmp_path, source="rrfs-ens",
+                                     initial_profile="rrfs-ens-member-companion-grib2-v1"))
+
+
+def test_a_refs_member_start_fetch_takes_the_companion_condensate_records():
+    """The start fetch asks the companion's file for the five condensates; the member's own files stay the member's."""
+    from datetime import datetime
+    from gpuwm import fetch_routes
+    from gpuwm.fetch import record_profile_plan
+    from gpuwm.initial_source import initial_state_profile
+    plan = fetch_routes.resolve_request("rrfs-ens", cycle=datetime(2026, 12, 14, 12), hours=0, member="m003")
+    state = record_profile_plan(plan, initial_state_profile("rrfs-ens"))
+    roles = {obj.role: obj for obj in state.objects}
+    assert "/m003/" in roles["prslevnomads"].key and "/m003/" in roles["2dfldnomads"].key
+    companion = json.dumps(roles["companion_prslev"].record_index["select"])
+    assert all(name in companion for name in ("CLMR", "ICMR", "RWMR", "SNMR", "GRLE"))
+    member = json.dumps(roles["prslevnomads"].record_index["select"])
+    assert not any(name in member for name in ("CLMR", "ICMR", "RWMR", "SNMR", "GRLE"))
+
+
+def test_a_refs_members_own_start_is_that_member():
+    """Breakage: a run whose boundary source is a REFS member (no initial_source) took its start from the route's
+    default member, so m002-m005 would have started from m001 under their own edges."""
+    from gpuwm.initial_source import own_start_request
+    hints = {"source": "rrfs-ens", "member": "m003", "cycle": "2026-12-14T12", "hours": 6, "cadence": 1}
+    assert own_start_request(hints) == {"source": "rrfs-ens", "cycle": "2026-12-14T12", "hours": 0,
+                                        "as_posted": False, "member": "m003"}
+    assert own_start_request({**hints, "cycle": "latest"}) is None

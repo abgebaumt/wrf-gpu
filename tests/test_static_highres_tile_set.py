@@ -62,7 +62,9 @@ def test_a_failed_tile_stops_the_queue_and_is_raised(monkeypatch):
         started.append(url)
         if url == "u:T01":
             raise OSError("disk full")
-        time.sleep(0.05)
+        # Each fetch outlasts the moment a loaded host takes to stop the
+        # queue; with no stop the other fetches all start, over some 10 s.
+        time.sleep(0.5)
         return _fetched(path)
 
     monkeypatch.setattr(highres_fetch, "fetch_file", fake_fetch)

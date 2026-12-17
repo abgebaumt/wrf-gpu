@@ -146,14 +146,13 @@ def test_operational_namelist_imports_with_its_smoke_mapped(tmp_path):
 def test_requested_digital_filter_is_refused_by_name(tmp_path):
     # A declared divergence until 2026-10-12 ("forecast from the unfiltered
     # analysis"), then refused while DFI was unported.  aafa2776c8b ports
-    # DFI, so dfi_opt = 1 is admitted when its window is given (2 and 3 are
-    # not supported: tests/test_dfi_selector_doors.py); this file gives no
-    # stop dates, so the Registry's 2004
+    # DFI, so the operational file's dfi_opt = 3 is admitted when its window
+    # is given; this file gives no stop dates, so the Registry's 2004
     # defaults fall years before the start and the door refuses by name
     # (it raised a bare ValueError from the run validator before).
     path = _input(tmp_path, lambda t: t.replace(
         "dfi_opt                             = 0,",
-        "dfi_opt                             = 1,"))
+        "dfi_opt                             = 3,"))
     with pytest.raises(NamelistRefusal) as caught:
         import_namelists(_wps(tmp_path), path)
     message = str(caught.value)
@@ -166,7 +165,7 @@ def test_requested_digital_filter_is_refused_by_name(tmp_path):
 def test_requested_digital_filter_reaches_startup(tmp_path, nfilter):
     def enable(text):
         text = text.replace("dfi_opt                             = 0,",
-                            "dfi_opt                             = 1,")
+                            "dfi_opt                             = 3,")
         text = text.replace("dfi_nfilter                         = 7,",
                             f"dfi_nfilter                         = {nfilter},")
         text = text.replace("dfi_cutoff_seconds                  = 3600,",
@@ -180,7 +179,7 @@ def test_requested_digital_filter_reaches_startup(tmp_path, nfilter):
                             " dfi_fwdstop_minute=1, dfi_fwdstop_second=0,")
     text, report = import_namelists(_wps(tmp_path), _input(tmp_path, enable))
     shared = tomllib.loads(text)["shared"]
-    assert shared["dfi_opt"] == 1
+    assert shared["dfi_opt"] == 3
     assert shared["dfi_nfilter"] == nfilter
     assert shared["dfi_bckstop_seconds"] == -120
     assert shared["dfi_fwdstop_seconds"] == 60

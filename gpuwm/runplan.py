@@ -9069,6 +9069,13 @@ def _kernel_compile_relay(observer: "RunObserver"):
     return progress_mod.event_sink(relay)
 
 
+#: The preparation relays the current context belongs to
+#: (:func:`_preparation_relay`), innermost last.  A tuple, so a relay
+#: installed inside another keeps both.
+_PREPARATION_RELAYS: ContextVar[tuple] = ContextVar(
+    "gpuwm_preparation_relays", default=())
+
+
 def _preparation_relay(observer):
     """Put an in-process preparation's step events on this run's stream.
 
@@ -9079,17 +9086,42 @@ def _preparation_relay(observer):
     once, as a ``warning`` with code ``preparation_progress``.  The staged
     route had no listener, so a run page showed only "preparing" from the
     download to the first model step.
+
+    Each relay hears its own preparation's steps: those said in a context
+    that carries it (the thread it was installed on, and every thread that
+    preparation starts with a copy of its context).  The listener list is
+    process-wide, so with several preparations in one process (an
+    ensemble's members, each on its own thread) every member's stream heard
+    every member's steps, and the door's head watch looked for a member's
+    head on another member's "prepared head" step, in the moment between
+    the head's write and its rename (3.0.16).  A step
+    said where no relay is carried (a thread started without a copy of the
+    context) still reaches every relay, as before.
     """
 
     from gpuwm import progress as progress_mod
 
+    owner = object()
+
     def relay(event: str, **fields: Any) -> None:
         if event == "warning" and fields.get("code") == "preparation_progress":
+            active = _PREPARATION_RELAYS.get()
+            if active and owner not in active:
+                return
             events = getattr(observer, "events", None)
             if events is not None:
                 events.emit(event, **fields)
 
-    return progress_mod.event_sink(relay)
+    @contextlib.contextmanager
+    def scope():
+        token = _PREPARATION_RELAYS.set((*_PREPARATION_RELAYS.get(), owner))
+        try:
+            with progress_mod.event_sink(relay):
+                yield relay
+        finally:
+            _PREPARATION_RELAYS.reset(token)
+
+    return scope()
 
 
 def _run_fetch(arguments: Sequence[str], run_dir: Path, *,

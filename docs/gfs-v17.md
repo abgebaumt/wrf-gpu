@@ -63,6 +63,10 @@ From GFS 8 Dec 2026 12Z at 60 km (x1.163842, 55 levels), 4 h in (16Z), against 1
 
 `GPUWM_GFS_V17_LAND_HEAT=0` runs NOAA's code as written, and so does strict numerics. The derivative follows the forecast's choice.
 
+### Other Noah-MP option sets (experimental)
+
+Noah-MP runs GFS v17's option words by default. Another set is opt-in and off by default: `GPUWM_GFS_V17_NOAHMP_OPTIONS` takes `WORD=value` pairs over the GFS v17 set, for example `GPUWM_GFS_V17_NOAHMP_OPTIONS=CRS=1,RUN=3`, and from Python `gpuwm.core.noahmp_gfs.use_options({"CRS": 1, "RUN": 3})` sets the same word for the process and the processes it starts. The words are Noah-MP's: `DVEG` (1-9), `CRS` (1-2), `BTR` (1-3), `RUN` (1-4), `SFC` (1-4), `FRZ` (1-2), `INF` (1-2), `RAD` (1-3), `ALB` (1-2), `SNF` (1-5), `TBOT` (1-2), `STC` (1-3), `TRS` (1-4), `DIAG` (1-3, which GFS's 2 m diagnostic also follows), `RSF` (1-4), `GLA` (1-2) and `Z0M` (1-2). Each value is one the land model has a branch for; any other is refused by name. Four are refused because NOAA's Noah-MP driver cannot run them: `RUN=5` (MMF groundwater has no lateral flow or water-table maps there), `SOIL` other than 1 and `PEDO` other than 1 (no soil composition), and `CROP` other than 0 (the driver sets every column's crop type to 0). The land heat correction keeps its own word, `GPUWM_GFS_V17_LAND_HEAT`. A run with another set says so once on standard error and records the word with its experimental switches. Only the GFS v17 set is compared with NOAA's Fortran on this page, and only it has a derivative: the tangent-linear and adjoint refuse another set by name.
+
 ## Comparison against NOAA's Fortran
 
 The reference ran the pinned CCPP Fortran in binary64 on **2,048 real columns** of the 60 km x1.163842 mesh, 55 levels, a 360 s step, from the 21 May 2024 00 UTC GFS start. The samples include land, ocean, ice, high terrain and deep convection. Engine `a3ab4ac019` replayed the saved calls with strict numerics on one GPU. In an *isolated* replay each scheme starts from the Fortran inputs. In a *chained* replay the next scheme receives the previous scheme's output.
@@ -99,7 +103,7 @@ The measurements below used the 21 May 2024 00 UTC cycle, untraced, on reserved 
 
 ## Derivatives
 
-The engine checks tangent-linear and adjoint rules for the physics slots on saved columns. A passing set of slot checks exits 5 and names radiation, state hand-overs and dynamics as outside that pool. The experimental forecast-window commands live in gpuwm-hex. The independent transpose check for the precipitation hand-over is documented with its mesh, precision and source revisions in the adjoint guide. [Checks and interpretation](adjoint.md#gfs-v17-column-and-forecast-checks)
+The engine checks tangent-linear and adjoint rules for the physics slots on saved columns. The land model's derivative is built for GFS v17's Noah-MP option set only; a process that sets `GPUWM_GFS_V17_NOAHMP_OPTIONS` to another set is refused by name, `gpuwm adjoint-test --suite gfs_v17` included (exit 2). A passing set of slot checks exits 5 and names radiation, state hand-overs and dynamics as outside that pool. The experimental forecast-window commands live in gpuwm-hex. The independent transpose check for the precipitation hand-over is documented with its mesh, precision and source revisions in the adjoint guide. [Checks and interpretation](adjoint.md#gfs-v17-column-and-forecast-checks)
 
 ## Experimental ocean coupling
 

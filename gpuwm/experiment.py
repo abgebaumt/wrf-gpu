@@ -3421,6 +3421,17 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
         from gpuwm.ingest.soil_downscale import parse_ingest_table
         raw = dict(raw)
         parse_ingest_table(raw.pop("ingest"), source=source)
+    # [hydro] is the forecast's own hydrology request, validated-and-dropped
+    # here on the same terms as [ingest]: nothing this builder makes reads
+    # it, and the hydro door reads it from the same file
+    # (gpuwm.hydro.runtime.read_settings, from the launcher's decision and
+    # from a runner started without one), so `enabled = true` couples
+    # hydro as `--hydro on` does on every door that loads this config.  A
+    # misspelled key or value refuses here.
+    if isinstance(raw, dict) and "hydro" in raw:
+        from gpuwm.hydro.runtime import validate_forecast_table
+        raw = dict(raw)
+        validate_forecast_table(raw.pop("hydro"), source=source)
     # Missing random-field/parameter consumers refuse before preparation:
     # otherwise their requested increments would silently stay absent.
     from gpuwm.ensemble_admission import refuse_configured_random
@@ -3478,7 +3489,8 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
             "[run] table names belong to the single-domain legacy config "
             "schema; an experiment config carries [experiment], [shared], "
             "[projection], one [[domain]] per nest, and optionally "
-            "[perturbation] (initial-state theta bubbles)."))
+            "[perturbation] (initial-state theta bubbles), [ingest] and "
+            "[hydro] (the forecast's own hydrology request)."))
     if "experiment" not in raw:
         raise ValueError(
             f"experiment config {source} must carry an [experiment] "

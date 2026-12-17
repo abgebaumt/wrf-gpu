@@ -2526,6 +2526,21 @@ class RunConfig:
     #: retain their configured filters. Off by default.
     rain_mix6_off: bool = _config_field(default=False, kw_only=True)
 
+    #: Experimental, opt-in.  On a specified root domain, the relaxed rows
+    #: (spec_zone .. relax_zone - 1) relax theta toward the forcing frames
+    #: only where the wind at that level enters the domain through the
+    #: owning side; where it leaves, the model's own air passes out
+    #: unrelaxed.  WRF relaxes theta on every relaxed cell, and where the
+    #: frames drift from the model (an HRRR-forced 3 km run held a strip
+    #: 0.5-0.8 K colder at 2 km on an outflow edge) the held strip sinks,
+    #: spreads and lifts the outgoing flow on the first free row into a line
+    #: of convection.  The specified row, u, v, phi, mu, w and the moist
+    #: fields keep WRF's treatment.  Fast numerics, fused relaxation only:
+    #: refused under strict numerics and in a strict WRF process; a nest
+    #: (fed every step by its parent) is untouched.  False is WRF's zone,
+    #: byte for byte.  No comparison against observations yet.
+    relax_theta_inflow_only: bool = _config_field(default=False, kw_only=True)
+
 @dataclass(frozen=True)
 class _DfiBackwardRunConfig(RunConfig):
     """Internal WRF DFI_BCK phase, built from an admitted forecast config.
@@ -3059,6 +3074,28 @@ def scalar_pblmix_mixes(cfg) -> bool:
         return False
     row = scalar_pblmix_exchange(cfg)
     return bool(row and row["writes_exch_h"])
+
+
+def validate_relax_theta_inflow_only(cfg) -> None:
+    """``relax_theta_inflow_only``: a boolean, and a fast-numerics option.
+
+    Named breakage: a strict proof (strict numerics, or a strict WRF process)
+    labelled as WRF's relaxation zone while its theta rows ran another rule.
+    """
+    value = getattr(cfg, "relax_theta_inflow_only", False)
+    if not isinstance(value, bool):
+        raise ConfigurationRefused(
+            "Experimental relax_theta_inflow_only must be a boolean, got "
+            f"{value!r}.")
+    if not value:
+        return
+    from gpuwm.numerics import is_strict
+    from gpuwm.wrf_exact import ENABLED as wrf_exact
+    if is_strict() or wrf_exact:
+        raise ConfigurationRefused(
+            "relax_theta_inflow_only = true is a fast-numerics option: strict "
+            "numerics and a strict WRF process relax theta on every relaxed "
+            "cell, as WRF does.  Set it false, or run with fast numerics.")
 
 
 def validate_scalar_pblmix_consumer(cfg) -> None:
@@ -10235,6 +10272,7 @@ def validate_run_config(cfg: RunConfig, *, native_fire_ideal: bool = False) -> R
     if not isinstance(cfg.rain_mix6_off, bool):
         raise ConfigurationRefused(
             f"Experimental rain_mix6_off must be a boolean, got {cfg.rain_mix6_off!r}.")
+    validate_relax_theta_inflow_only(cfg)
     if not isinstance(cfg.moist_mix6_off, bool):
         raise ConfigurationRefused(
             "moist_mix6_off must be a boolean (WRF v4.6.1 declares it "

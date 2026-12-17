@@ -147,6 +147,12 @@ one beyond binary32 its largest value, the binary64 rounding words and libm call
 scheme's add, subtract, multiply and divide words plain operators, so multiply-adds contract). Its snow and graupel
 fallout runs one thread per column, which since 3.0.13 is also the default form for `mp_physics = 28` in every
 numerics mode (the same words as the level-parallel form it replaced).
+Since 3.0.17 every binary32 unit is rewritten from the source the same run compiles without the switch, so it keeps
+the run's limiter: in a fast run that is Thompson's closed limiter (`GPUWM_THOMPSON_CLOSED`, on by default), and
+WRF's with `GPUWM_THOMPSON_CLOSED=0`. Before, the aerosol-aware units were rewritten from the kernel files as
+written and kept WRF's limiter, which creates water, while the run without the switch did not. On compute
+capability 12.0 the closed limiter's bound picks are integer-pipe code on binary64 words; the binary32 unit takes
+their portable form.
 On steps without a reflectivity diagnostic and without moist potential temperature, the aerosol-aware call is recorded
 once as a CUDA graph and replayed (fixed and adaptive steps, with or without a named profile); its binary32 kernels
 (the classic unit's among them) read the step from a module word the graph sets, so a changed adaptive step needs no

@@ -1058,9 +1058,9 @@ def _thompson_cold_start_moment_closure_reference(state, state_xp, cfg: RunConfi
     it where the mass is present and the number is not (WRF v4.7.1
     ``module_initialize_real.F:4829-4852``): cloud droplets from
     ``make_DropletNumber`` (:func:`_cold_start_droplet_number`, mp=28
-    only, the one package with a droplet number), rain from
+    and RCON's mp=29, the packages with a droplet number), rain from
     ``make_RainNumber`` and ice from ``make_IceNumber``
-    (:func:`_cold_start_rain_ice_number`, mp=8 and mp=28).  The entry
+    (:func:`_cold_start_rain_ice_number`, mp=8, 28 and 29).  The entry
     block below then rediagnoses them.  A number the state already holds
     above zero, an installed analysed NC/NR/NI, is kept as real.exe keeps
     it.  Before the seed the entry block was handed zero numbers and

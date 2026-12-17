@@ -11,38 +11,43 @@ DFI_KEYS = frozenset(('dfi_opt','dfi_savehydmeteors','dfi_nfilter',
     'moist_adv_dfi_opt','dfi_constant_bc','dfi_time_dim'))
 
 
-#: The selectors a run may use.  2 and 3 are WRF's and stay refused until
-#: their backward pass holds on a real case.
-SUPPORTED_SELECTORS = (0,1)
+#: The selectors a run may use: WRF's four.  2 (DDFI) and 3 (TDFI) begin
+#: with a backward integration, which runs with WRF's sign of the time step
+#: on the advection's upwind dissipation (gpuwm.core.advection.time_direction).
+SUPPORTED_SELECTORS = (0,1,2,3)
+
+SELECTOR_NAMES = {1:'DFL',2:'DDFI',3:'TDFI'}
 
 
-def unsupported_selector(selector):
-    """Why ``dfi_opt`` 2 or 3 cannot run, and what can; None for 0 and 1.
+def backward_moisture_refusal(selector, moist_adv_dfi_opt):
+    """Why a backward filter cannot move water vapour with ``moist_adv_dfi_opt``; None when it can.
 
-    Breakage this closes: TDFI and DDFI starts were accepted, fetched and
-    prepared, and stopped about a minute into the run.  The backward pass
-    went to not-a-number on both real 3 km cases TDFI was tried on
-    (rrfs-ens-hi Hawaii, HRRR Ohio); DDFI, which begins with the same pass,
-    failed on the one it was tried on.
+    Breakage this closes: the backward pass of dfi_opt 2 and 3 transports
+    only water vapour, with ``moist_adv_dfi_opt``'s scheme.  The
+    positive-definite (1) and monotonic (2) transports do not carry the sign
+    of the time step that the ordinary transport (0) carries, so going
+    backward their upwind dissipation would amplify grid-scale noise in the
+    vapour instead of damping it.
     """
-    if selector in SUPPORTED_SELECTORS:
+    if selector not in (2,3) or moist_adv_dfi_opt == 0:
         return None
-    name = {2:'DDFI',3:'TDFI'}[selector]
-    return (f'dfi_opt = {selector} ({name}) is not supported: it begins with a '
-            'backward integration that goes to not-a-number on real 3 km '
-            'cases, so no filtered start can be formed. dfi_opt = 1 (DFL) '
-            'works and integrates forward only: set dfi_opt = 1 with '
-            'dfi_fwdstop after the start, or dfi_opt = 0 for no filter')
+    scheme = {1:'positive-definite',2:'monotonic'}.get(moist_adv_dfi_opt,'selected')
+    return (f'moist_adv_dfi_opt = {moist_adv_dfi_opt} with dfi_opt = {selector} '
+            f'({SELECTOR_NAMES[selector]}) is not supported: the backward '
+            f'integration would move water vapour with the {scheme} transport, '
+            'which does not carry the sign of the time step and so amplifies '
+            'grid-scale noise going backward. Set moist_adv_dfi_opt = 0 '
+            "(WRF's default), or dfi_opt = 1 (DFL), which integrates forward only")
 
 
 def validate_dfi(cfg):
     """The check every configuration door shares (config.validate_run_config)."""
-    if type(cfg.dfi_opt) is not int or cfg.dfi_opt not in (0,1,2,3):
-        raise ValueError('dfi_opt must be 0 (off) or 1 (DFL)')
-    refusal = unsupported_selector(cfg.dfi_opt)
+    if type(cfg.dfi_opt) is not int or cfg.dfi_opt not in SUPPORTED_SELECTORS:
+        raise ValueError('dfi_opt must be 0 (off), 1 (DFL), 2 (DDFI) or 3 (TDFI)')
+    validate_dfi_controls(cfg)
+    refusal = backward_moisture_refusal(cfg.dfi_opt, cfg.moist_adv_dfi_opt)
     if refusal is not None:
         raise ValueError(refusal)
-    validate_dfi_controls(cfg)
 
 
 def validate_dfi_controls(cfg):
@@ -123,10 +128,7 @@ def import_dfi(inp, *, error):
     if not selector or (inp.get('time_control',{}).get('restart') or [False])[0]:
         return {}
     if type(selector) is not int or selector not in (1,2,3):
-        raise error('dfi_control','dfi_opt',selector,'must be 0 or 1')
-    refusal = unsupported_selector(selector)
-    if refusal is not None:
-        raise error('dfi_control','dfi_opt',selector,refusal)
+        raise error('dfi_control','dfi_opt',selector,'must be 0, 1, 2 or 3')
     defaults = dict(dfi_savehydmeteors=0,dfi_nfilter=7,dfi_cutoff_seconds=3600,
         dfi_write_filtered_input=True,dfi_write_dfi_history=False,dfi_time_dim=1000)
     dates = {}
@@ -163,6 +165,9 @@ def import_dfi(inp, *, error):
     domains, dynamics, boundary = (inp.get(key,{}) for key in ('domains','dynamics','bdy_control'))
     result['time_step_dfi'] = (domains.get('time_step_dfi') or [-1])[0]
     result['moist_adv_dfi_opt'] = (dynamics.get('moist_adv_dfi_opt') or [0])[0]
+    refusal = backward_moisture_refusal(selector, result['moist_adv_dfi_opt'])
+    if refusal is not None:
+        raise error('dynamics','moist_adv_dfi_opt',result['moist_adv_dfi_opt'],refusal)
     result['dfi_constant_bc'] = (boundary.get('constant_bc') or [False])[0]
     return result
 
@@ -177,13 +182,12 @@ def registry_parameters():
                     default=default,per_domain=key=='moist_adv_dfi_opt',
                     consuming_read='gpuwm/core/dfi_initialization.py')
             for key,default in defaults.items()}
-    # WRF's four stay listed: the list is part of the physics identity every
-    # preparation binds, and a shorter one refused each 3.0.15 preparation,
-    # filter or not.  The doors refuse 2 and 3 (validate_dfi).
-    rows['dfi_opt']['enum'] = [0,1,2,3]
-    rows['dfi_opt']['warnings'] = ['Only 0 (off) and 1 (DFL) run. 2 (DDFI) and 3 (TDFI) are '
-        'refused by name before the run starts: their backward pass goes to '
-        'not-a-number on real 3 km cases.']
+    # WRF's four: the list is part of the physics identity every
+    # preparation binds, and a shorter one refused each 3.0.15 preparation.
+    rows['dfi_opt']['enum'] = list(SUPPORTED_SELECTORS)
+    rows['dfi_opt']['warnings'] = ['2 (DDFI) and 3 (TDFI) begin with a backward '
+        'integration; with them moist_adv_dfi_opt must be 0, and its 1 and 2 are '
+        'refused by name.']
     rows['dfi_savehydmeteors']['enum'] = [0,1]
     rows['dfi_nfilter']['enum'] = list(range(9))
     rows['dfi_nfilter']['warnings'] = ['Opt-in filter 8: '+RHO_LABEL+

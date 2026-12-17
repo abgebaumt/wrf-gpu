@@ -115,3 +115,80 @@ def test_a_blank_hub_map_is_counted_undrawn_never_drawn(tmp_path, monkeypatch):
     assert set(undrawn) == {"hub_ti_100m"}
     assert summary["undrawn_family_count"] == 1
     assert any("NO VALID TI" in text for text in undrawn["hub_ti_100m"]["reasons"])
+
+
+def test_frames_drawn_side_by_side_each_get_their_own_hub_maps(tmp_path, monkeypatch):
+    """Breakage it prevents (3.0.14 to 3.0.16, found by a demo import): `gpuwm render FRAME --products hub_all
+    --out DIR`, run for several frames at once into one DIR, wrote every request to DIR/<domain>-hubwind-request.json.
+    A second process overwrote the first one's request before its renderer read it, so one time was drawn twice and
+    another never, while every command exited 0 (10 of 13 times missing with 16 at once).  The receipt and the
+    statistics file were shared the same way."""
+    import datetime as dt
+    import threading
+
+    monkeypatch.chdir(tmp_path)
+    frames = {}
+    for hour in (13, 14):
+        frame = tmp_path / f"wrfout_d01_2026-12-10_{hour:02d}_00_00"
+        frame.write_bytes(b"x")
+        frames[str(frame.resolve())] = dt.datetime(2026, 12, 10, hour)
+    monkeypatch.setattr(rendering, "_file_variables", lambda path: set(hubwind._HUB_FIELDS))
+    monkeypatch.setattr(rendering, "require_renderer", lambda: Path("/native/renderer"))
+    monkeypatch.setattr(rendering, "_history_series_record",
+                        lambda path: ("one place", (frames[str(Path(path).resolve())],)))
+    monkeypatch.setattr(rendering, "_grid_spacing_m", lambda path: 3000.0)
+    # Both doors have written their requests before either renderer reads one, as they had side by side.
+    both_written = threading.Barrier(len(frames), timeout=60)
+
+    def renderer(command, **_kw):
+        both_written.wait()
+        request = json.loads(Path(command[-1]).read_text(encoding="utf-8"))
+        out = Path(request["out"])
+        lines = []
+        for source in request["inputs"]:
+            valid = frames[source]
+            png = _png(out / request["domain"] / "hub_speed_100m" / f"{valid:%Y%m%d}"
+                       / f"{valid:%Y%m%dT%H%M%SZ}.png")
+            png.write_bytes(png.read_bytes() + b"|" + source.encode())  # the map names the frame it was drawn from
+            lines.append(f"RENDERED\t{png}")
+        receipt = out / f"{request['receipt_prefix']}hubwind-receipt.json"
+        receipt.write_text(json.dumps({"inputs": request["inputs"]}), encoding="utf-8")
+        lines.append(f"RECEIPT\t{receipt}")
+        return SimpleNamespace(returncode=0, stderr="", stdout="\n".join(lines) + "\n")
+
+    monkeypatch.setattr(rustwx.subprocess, "run", renderer)
+    out = tmp_path / "png"
+    codes = {}
+
+    def draw(frame):
+        args = SimpleNamespace(
+            wrfout=[frame], products="hub_speed", list_products=False, pair=None, compare=None, diff=None,
+            engine="rust", hubwind_config=None, size="auto", timeidx="all", out=str(out), run_stamp="off",
+            theme=None)
+        codes[frame] = hubwind.render(args)
+
+    doors = [threading.Thread(target=draw, args=(frame,)) for frame in frames]
+    for door in doors:
+        door.start()
+    for door in doors:
+        door.join(120)
+    assert codes == {frame: 0 for frame in frames}
+    for frame, valid in frames.items():
+        png = out / "d01-3km" / "hub_speed_100m" / f"{valid:%Y%m%d}" / f"{valid:%Y%m%dT%H%M%SZ}.png"
+        assert png.read_bytes().split(b"|")[1:] == [frame.encode()]
+    receipts = {json.loads(path.read_text(encoding="utf-8"))["inputs"][0]: path.name
+                for path in out.glob("*hubwind-receipt.json")}
+    assert receipts == {frame: f"d01-3km-{valid:%Y%m%dT%H%M%SZ}-hubwind-receipt.json"
+                        for frame, valid in frames.items()}
+    assert sorted(path.name for path in out.glob("*hubwind-request.json")) == sorted(
+        f"d01-3km-{valid:%Y%m%dT%H%M%SZ}-hubwind-request.json" for valid in frames.values())
+
+
+def test_the_frames_token_names_a_span_a_digest_or_a_record():
+    import datetime as dt
+    one, two = dt.datetime(2026, 12, 10, 12), dt.datetime(2026, 12, 10, 15, 30)
+    assert hubwind._frames_token([two, one, two], ["a"]) == "20261210T120000Z-20261210T153000Z"
+    assert hubwind._frames_token([one], ["a"], "2") == "20261210T120000Z-t2"
+    digest = hubwind._frames_token([], ["/x/wrfout_d01_a"])
+    assert digest.startswith("frames") and digest != hubwind._frames_token([], ["/x/wrfout_d01_b"])
+    assert hubwind._frames_token([], ["/x/a"], "-1").endswith("-t-1")

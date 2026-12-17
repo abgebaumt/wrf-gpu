@@ -17056,6 +17056,10 @@ def _check_main(args) -> int:
         print(f"Forecast output disk: {output_disk['total_bytes'] / GIB:.2f} GiB "
               "for configured history and checkpoints; "
               "source downloads and preparation excluded.")
+        from gpuwm.hydro.runtime import check_line as _hydro_check_line
+        hydro_line = _hydro_check_line(args.config)
+        if hydro_line:
+            print(hydro_line)
     evaluable = [leg for leg in gates.values() if leg is not None]
     # WHICH CODE THIS COMMAND IS ABOUT TO RETURN.  1, 2 and 3 outrank the
     # host refusal and return before it, so a paragraph printed ahead of

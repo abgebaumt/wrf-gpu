@@ -2266,7 +2266,10 @@ def geog_selection_from_catalog(catalog, domain_id: int) -> GeogSelection:
         raise ValueError(
             "catalog must contain exactly one wps_namelist file for "
             f"per-domain static selection, found {len(wps_paths)}")
-    geog_indices = tuple(Path(item.path) for item in files
+    # ``location``, when a record names its file inside the GEOG tree
+    # (``WPS_GEOG/<dataset>/index``) rather than by where it was read.
+    geog_indices = tuple(Path(getattr(item, "location", None) or item.path)
+                         for item in files
                          if getattr(item, "role", None) == "geog_index")
     if not geog_indices:
         raise ValueError(

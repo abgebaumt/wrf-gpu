@@ -524,3 +524,33 @@ def test_a_shipped_roster_takes_the_configs_area_and_length(tmp_path, monkeypatc
     box = roster.regional_box()
     assert box[0] < 35.5 < box[2] and box[1] < -97.5 < box[3]
     assert Path(args.roster).name == "ok.storm-scale-8-2026091812.json"
+
+
+def _refs_rows(*rows):
+    roster = _roster()
+    return R.validate({**roster.document, "rows": json.loads(json.dumps(roster.rows))[:1] + list(rows)})
+
+
+def test_refs_rows_take_their_own_members_edges(tmp_path, config):
+    """Breakage: rrfs-ens was refused as a regional row's boundary source, so a REFS row could not take its own
+    edges; named, its edge fetch would have taken the route's default member (m001), and two REFS rows of one cycle
+    would have been one trajectory."""
+    rows = [{"id": f"r{n}", "engine": "regional",
+             "start": {"initialSource": "refs-gfs", "member": f"m00{n}", "cycle": "2026-09-18T12"},
+             "boundary": {"source": "rrfs-ens", "cycle": "2026-09-18T12"}, "hours": 54} for n in (1, 2)]
+    rows.append({"id": "own3", "engine": "regional",
+                 "start": {"source": "rrfs-ens", "member": "m003", "cycle": "2026-09-18T12"}, "hours": 54})
+    target, _ = D.plan(_refs_rows(*rows), config, rows="r1,r2,own3", log=lambda *_: None, visible=None)
+    ensemble = tomllib.loads(target.read_text())["ensemble"]
+    fetches = ensemble["member_fetches"]
+    assert [fetch["source"] for fetch in fetches] == ["rrfs-ens"] * 3
+    assert [fetch["member"] for fetch in fetches] == ["m001", "m002", "m003"]
+    assert [fetch.get("initial_member") for fetch in fetches] == ["m001", "m002", None]
+    assert [item.get("member") for item in ensemble["trajectories"]] == ["m001", "m002", "m003"]
+
+
+def test_a_refs_edge_row_names_its_member(config):
+    row = {"id": "r1", "engine": "regional", "start": {"initialSource": "hrrr-gfs", "cycle": "2026-09-18T12"},
+           "boundary": {"source": "rrfs-ens", "cycle": "2026-09-18T12"}, "hours": 54}
+    with pytest.raises(D.RosterRefusal, match="name it in start.member"):
+        D.plan(_refs_rows(row), config, rows="r1", log=lambda *_: None, visible=None)

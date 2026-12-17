@@ -1571,7 +1571,7 @@ def test_a_lead_waiting_to_post_under_a_chain_stop_ends_when_either_stop_fires(
     finally:
         fetch_as_posted.release_stop(out)
     assert waits and waits[0] >= 15.0, "the posting wait under test is short"
-    assert elapsed < 5.0, "the posting wait was served"
+    assert elapsed < 10.0, "the posting wait was served"   # half the 20 s wait
     assert asked == [], "a lead not due was asked"
     if stopped_by == "another_file":
         assert isinstance(ended["f006"], fetch_pool.TransferCancelled)

@@ -142,7 +142,8 @@ from gpuwm.physics_compat import (RRTMG_VARIANT_LEGACY,
                                   RRTMG_VARIANT_RTE_RRTMGP, rrtmg_variant)
 from gpuwm.core.adaptive_clock import ADAPTIVE_DERIVED_RUN_FIELDS
 from gpuwm.core.model import (ADAPTIVE_POLICY_RUN_FIELDS,
-                              ADAPTIVE_TIMESTEP_RUN_FIELDS)
+                              ADAPTIVE_TIMESTEP_RUN_FIELDS,
+                              install_bound_fingerprints)
 from gpuwm.core.uh_diag import (
     UH_FOLLOW_WINDOW_PREFIX as _UH_FOLLOW_WINDOW_PREFIX,
     is_tracker_window_slot as _is_tracker_window_slot)
@@ -7136,6 +7137,30 @@ def _changed_run_settings(gid: int, header, model) -> str:
     return ".  " + detail
 
 
+#: Said when a checkpoint written before 3.0.17, whose settings all match,
+#: is resumed under another install by a run whose identity holds packaged
+#: tables or GEOG indexes: its fingerprint bound the folders gpuwm and its
+#: GEOG tree were installed in (gpuwm.core.model.install_bound_fingerprints),
+#: and those folders are not recorded, so the digest cannot be rebuilt here.
+INSTALL_BOUND_RESTART_NOTICE = (
+    "Written by gpuwm {version}, whose checkpoints are tied to the folders "
+    "gpuwm and its GEOG data were installed in (fixed in 3.0.17): resume it "
+    "with the install that wrote it, or start it again")
+
+
+def _install_bound_writer(header) -> str | None:
+    """The writer's version when it predates 3.0.17, else None."""
+
+    producer = header.get("producer")
+    version = producer.get("version") if isinstance(producer, Mapping) else None
+    match = re.match(r"(\d+)\.(\d+)\.(\d+)", str(version or ""))
+    if match is None:
+        return None
+    return (str(version)
+            if tuple(int(part) for part in match.groups()) < (3, 0, 17)
+            else None)
+
+
 def tree_fingerprint_mismatch_reason(gid: int, header, model) -> str:
     """Name what actually differs, and what a restart is allowed to change.
 
@@ -7181,9 +7206,16 @@ def tree_fingerprint_mismatch_reason(gid: int, header, model) -> str:
                 f"(segment {moved.get('segment_id')!r}).{detail}  "
                 f"{moved.get('posture', '')}")
     if not isinstance(stored, Mapping) or not isinstance(live, Mapping):
+        changed = _changed_run_settings(gid, header, model)
+        writer = _install_bound_writer(header)
+        if writer is not None and not changed and install_bound_fingerprints(
+                getattr(model, "experiment_fingerprint", None)):
+            # First and short: the terminal shows a refusal's first 240
+            # characters.
+            return (f"{prefix} (experiment fingerprint mismatch).  "
+                    + INSTALL_BOUND_RESTART_NOTICE.format(version=writer))
         return (f"{prefix} (experiment fingerprint mismatch); a checkpoint "
-                "resumes only into the run that wrote it"
-                + _changed_run_settings(gid, header, model))
+                "resumes only into the run that wrote it" + changed)
     _absent = object()
     differing = sorted(
         name for name in set(stored) | set(live)
@@ -8459,6 +8491,8 @@ def restore_tree_restart(path, model, *,
                 "forcing extension")
         if (header.get("experiment_fingerprint")
                 != model.experiment_fingerprint
+                and header.get("experiment_fingerprint")
+                not in install_bound_fingerprints(model.experiment_fingerprint)
                 and not _identity_matches_under_current_rules(header, model)):
             raise RestartMismatchError(
                 tree_fingerprint_mismatch_reason(gid, header, model))

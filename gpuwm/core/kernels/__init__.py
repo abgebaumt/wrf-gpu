@@ -1813,6 +1813,7 @@ def module_source_int_defines(
     """
     if prefix is None:
         prefix = "\n".join(f"#define {key} {value}" for key, value in defines)
+    time_reversed_upwind_unit(name, defines)
     if name == "smag2d_wfaces":
         # Composed as in module_source: smag2d's tier source, then the route.
         return (module_source_int_defines("smag2d", defines, prefix=prefix,
@@ -1839,10 +1840,67 @@ def module_source_int_defines(
                 + _unit_text(name, kernel_dir, fast_libm=use_fast_libm))
     source = (_preamble(kernel_dir)
               + _extra_header_text(name, kernel_dir, fast_libm=use_fast_libm)
-              + prefix + "\n" + lift_in_file_limits(
-                  _unit_text(name, kernel_dir, fast_libm=use_fast_libm), defines))
+              + prefix + "\n" + time_reversed_upwind(name, lift_in_file_limits(
+                  _unit_text(name, kernel_dir, fast_libm=use_fast_libm), defines), defines))
     from gpuwm.core.kernel_shape import specialize_source
     return specialize_source(name, source, tuple(defines))
+
+
+#: The integer tier of a backward integration (dt < 0).  WRF module_advect_em.F
+#: multiplies the upwind dissipation of every odd-order flux (flux3, flux5) and
+#: the WENO stencil side by ``sign(1,time_step)``, so the dissipation keeps
+#: damping in the direction the model integrates.  The digital filter's
+#: backward pass (dfi_opt 2 and 3, WRF DFI_BCK) is the only such integration.
+#: Without the sign the dissipation amplifies grid-scale noise at the rate it
+#: damps it forward: both backward passes tried on real 3 km starts went to
+#: not-a-number within 240 s.  The unit's text on disk, and so every forward
+#: compile, is unchanged; this tier edits its upwind expressions in memory.
+TIME_REVERSED_DEFINE = "GPUWM_ADV_TIME_REVERSED"
+
+#: Each unit's in-memory edits for that tier: (text, replacement, count).  The
+#: counts are exact: a unit whose upwind expressions moved stops the compile
+#: instead of building a tier with some dissipation left forward-signed.
+TIME_REVERSED_UPWIND_EDITS = {
+    "advection": (
+        # weno_momentum: WRF advect_weno_* test vel*sign(1,time_step) >= 0
+        # (horizontal faces) and -vel*sign(1,time_step) >= 0 (vertical).
+        ("bool positive = vertical ? -vel >= 0.0f : vel >= 0.0f;",
+         "bool positive = vertical ? vel >= 0.0f : -vel >= 0.0f;", 1),
+        # The exact-C flux5, flux3, flux5v, flux3h and the third-order
+        # tier's flux5: sign(1,time_step)*sign(1.,ua).
+        ("copysignf(1.0f,vel)", "(-copysignf(1.0f,vel))", 1),
+        ("copysignf(1.0f, vel)", "(-copysignf(1.0f, vel))", 4),
+        # The default build's flux5, flux3, flux5v, flux3h and the fast
+        # shuffle kernels' shfl_flux5 and shfl_flux3h: |vel| is
+        # sign(1.,vel)*vel, so the same sign multiplies it.
+        ("fabsf(vel)", "(-fabsf(vel))", 6),
+    ),
+}
+
+
+def time_reversed_upwind_unit(name: str, defines) -> None:
+    """Refuse the backward tier for a unit with no in-memory form of it."""
+    if (TIME_REVERSED_DEFINE in {str(key) for key, _ in defines}
+            and name not in TIME_REVERSED_UPWIND_EDITS):
+        raise ValueError(
+            f"{TIME_REVERSED_DEFINE}: kernel unit {name!r} has no backward "
+            "(negative time step) form of its upwind dissipation")
+
+
+def time_reversed_upwind(name: str, text: str, defines) -> str:
+    """``text`` with WRF's ``sign(1,time_step) = -1`` on its upwind
+    dissipation when ``defines`` asks for the backward tier, else ``text``."""
+    if TIME_REVERSED_DEFINE not in {str(key) for key, _ in defines}:
+        return text
+    time_reversed_upwind_unit(name, defines)
+    for old, new, count in TIME_REVERSED_UPWIND_EDITS[name]:
+        found = text.count(old)
+        if found != count:
+            raise ValueError(
+                f"{TIME_REVERSED_DEFINE}: expected {count} of {old!r} in kernel "
+                f"unit {name!r}, found {found}")
+        text = text.replace(old, new)
+    return text
 
 
 #: Level guards a unit defines without ``#ifndef``.  When the caller passes

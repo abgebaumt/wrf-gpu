@@ -40,8 +40,11 @@ def test_shared_loader_is_pinned_after_qualified_port_merges():
     # 32c0ee8df0 and 885bd9d549 in all three families (source-extension.json).
     # Re-pinned for 3.0.16: the loader composes the wave-30 kernel forms (closed/ and w30/); the legacy word
     # replays read 0 differing words between 5f7936cd94 and 130b7a65cc in all three families (source-extension.json).
+    # Re-pinned for 3.0.17: the loader builds the advection unit's backward (dt < 0) tier in memory (f439a880f2);
+    # the legacy word replays read 0 differing words between 745ad008de and af085969d8 in all three families
+    # (source-extension.json).
     root = Path(__file__).resolve().parents[1]
-    assert hashlib.sha256((root / "gpuwm/core/kernels/__init__.py").read_bytes()).hexdigest() == "1331c304b00b38532f13cf52356f5ba037139bce4569b4a694383511e92ee54b"
+    assert hashlib.sha256((root / "gpuwm/core/kernels/__init__.py").read_bytes()).hexdigest() == "ce577c7b51fb2459f3dff2ca713f30a3a807e343951d9fc75a29dc148013656e"
 
 
 def test_fast_transcendentals_leave_the_strict_replay_image_unchanged(monkeypatch):

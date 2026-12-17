@@ -234,13 +234,17 @@ def test_a_nest_frame_before_the_root_first_never_overlaps_the_early_render(
 
 def test_a_queue_the_wait_cannot_finish_is_left_to_finalize(tmp_path, monkeypatch):
     monkeypatch.setattr(live_products, "_render_concurrency", lambda: 1)
-    renderer = _Renderer(delay=0.3)
+    renderer = _Renderer(delay=1.0)
     recorder = _Recorder()
     live = LiveProducts(_plan(tmp_path), report=recorder.report,
                         warn=recorder.warn, runner=renderer)
     for hour in range(4):
         frame, valid = _frame(tmp_path, 1, hour)
         live.frame_committed(domain=1, valid_time=valid, path=frame)
+    # The first frame is being drawn (and stays so for well past the wait), however late its thread ran.
+    deadline = time.monotonic() + 60
+    while not renderer.calls and time.monotonic() < deadline:
+        time.sleep(0.02)
     summary = live.stop(timeout=0.1)
 
     assert summary["published"] == 1 and summary["dropped"] == 3

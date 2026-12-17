@@ -219,6 +219,26 @@ def test_the_mynn_column_water_correction_can_be_turned_off_on_the_hrrr_route(tm
     assert paths["namelist_input"].is_file()
 
 
+def _step_time_corrections():
+    """Every correct-mode key but the one a preparation reads (gpuwm/correct_mode.py)."""
+    from gpuwm.correct_mode import CORRECTION_KEYS
+    return sorted(set(CORRECTION_KEYS) - {"hydrometeor_handover_numbers"})
+
+
+@pytest.mark.parametrize("key", _step_time_corrections())
+def test_a_step_time_correction_can_be_turned_off_on_the_hrrr_route(tmp_path, key):
+    """Each correct-mode switch the forecast reads from its TOML can be turned off on this route.
+
+    Breakage: ``mynn_boulac_down_sign = false`` (ML1) in an HRRR config was refused at emission as
+    "config False vs namelist True": WRF has no key for it, so the round trip compared it against the
+    importer's default.  The documented switch could not be used on the HRRR recipes' MYNN."""
+
+    exp, paths = _emit(tmp_path, key, **{key: False})
+    assert getattr(exp.root.run, key) is False
+    assert paths["namelist_input"].is_file()
+    assert key in ROUTE_FORECAST_TOML_FIELDS or key == "thompson_cloud_surface_booking"
+
+
 def test_a_chem_switch_the_forecast_reads_from_the_toml_emits(tmp_path):
     """The chem operator's switches are group (b) too.
 

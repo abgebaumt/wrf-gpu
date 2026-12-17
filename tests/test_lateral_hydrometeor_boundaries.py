@@ -83,7 +83,9 @@ def test_a_sealed_inventory_names_the_masses_its_tables_hold():
 def test_the_cold_start_closure_and_the_ring_seed_the_same_numbers():
     assert COLD_START_SEEDED_NUMBERS == {
         8: (("qr", "nr"), ("qi", "ni")),
-        28: (("qc", "nc"), ("qr", "nr"), ("qi", "ni"))}
+        28: (("qc", "nc"), ("qr", "nr"), ("qi", "ni")),
+        # RCON: real.exe's own third row (module_initialize_real.F:4801-4804).
+        29: (("qc", "nc"), ("qr", "nr"), ("qi", "ni"))}
 
 
 @pytest.mark.parametrize("mp, expected", [
@@ -95,6 +97,7 @@ def test_the_cold_start_closure_and_the_ring_seed_the_same_numbers():
     # brought the mass in at N = 0, sized at the slope limit.
     (10, (*FIVE, "nr", "ni", "ns", "ng")),
     (28, (*FIVE, "nc", "nr", "ni")),
+    (29, (*FIVE, "nc", "nr", "ni")),
     # P3 the same way: it held the mass at 48.8 mg ice and 5 mm rain.
     (50, ("qc", "qr", "qi", "nr", "ni")),
     # TEMPO takes the same three under correct-mode HN1, and its graupel

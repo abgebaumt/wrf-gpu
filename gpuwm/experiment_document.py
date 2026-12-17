@@ -59,8 +59,15 @@ _TABLE_ORDER = ("experiment", "projection", "shared")
 #: not carry it refused the root preparation of every HRRR-recipe run
 #: ("unsupported experiment table(s) ['output']",
 #: tests/test_go_prepare_only.py on configs/recipes/hrrr_v4_gsd41.toml).
+#: ``hydro`` rides with it as well: a forecast configuration's own [hydro]
+#: table is its hydrology request, and a runner started without ``gpuwm go``
+#: reads it from the published authority (gpuwm.hydro.runtime.forecast_scope);
+#: a document that could not carry it stopped the root preparation of every
+#: HRRR run that asked for hydro in its file ("unsupported experiment
+#: table(s) ['hydro']").
 _COMPANION_TABLES = ("case_data", "static", "ingest", "perturbation",
-                     "simulated_radar", "devices", "output", "nudging", "spectral_nudging")
+                     "simulated_radar", "devices", "output", "nudging", "spectral_nudging",
+                     "hydro")
 
 #: Long numeric arrays (eta ladders) wrap at this many values per line.
 _ARRAY_WRAP = 5

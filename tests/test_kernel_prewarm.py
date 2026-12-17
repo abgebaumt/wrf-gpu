@@ -248,6 +248,24 @@ def test_the_forecast_column_is_open_so_the_helicity_diagnostic_runs(monkeypatch
     assert (cfg.nx, cfg.ny) == (warm_kernels._NX, warm_kernels._NY)
 
 
+@pytest.mark.parametrize("selector,window", [(1, dict(dfi_fwdstop_seconds=450)),
+                                             (2, dict(dfi_bckstop_seconds=-1200, dfi_fwdstop_seconds=1200)),
+                                             (3, dict(dfi_bckstop_seconds=-1200, dfi_fwdstop_seconds=600))])
+def test_forecast_column_of_a_filtered_run_runs_no_filter(selector, window):
+    """The pre-warm of every dfi_opt run stopped here: the two-step column's
+    end came before the filter's window ("DFI forward window extends beyond
+    the configured model end time")."""
+    from gpuwm.config import RunConfig, validate_run_config
+    from gpuwm.warm_kernels import forecast_column_config
+
+    run = validate_run_config(RunConfig(
+        nx=40, ny=32, nz=49, dx=3000., dy=3000., ztop=20000.,
+        dt=15., run_seconds=10800., dfi_opt=selector, **window))
+    column = forecast_column_config(run)
+    assert column.dfi_opt == 0 and column.run_seconds == 30.
+    assert run.dfi_opt == selector
+
+
 def test_forecast_column_keeps_the_native_nwp_averaging_window():
     from gpuwm.config import RunConfig, validate_run_config
     from gpuwm.warm_kernels import forecast_column_config

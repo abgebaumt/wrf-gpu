@@ -97,14 +97,15 @@ def test_second_scheduler_refuses_immediately_without_another_launch(tmp_path):
                "--state-dir", str(root), "--poll-seconds", ".02"]
     first = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        until = time.monotonic() + 10
+        # Each scheduler is a whole interpreter importing gpuwm.cli, which a loaded host can take seconds over.
+        until = time.monotonic() + 60
         while time.monotonic() < until:
             if any(x.get("phase") == "running" for x in SuiteLedger(root).state()["jobs"].values()):
                 break
             time.sleep(.02)
         else:
             pytest.fail("owned first scheduler did not reach running")
-        second = subprocess.run([*command, "--once"], capture_output=True, text=True, timeout=5)
+        second = subprocess.run([*command, "--once"], capture_output=True, text=True, timeout=60)
         assert second.returncode == 2 and "suite_scheduler_active" in second.stderr
         assert sum(e.get("phase") == "launch_intent" for e in SuiteLedger(root).settle()) == 1
     finally:

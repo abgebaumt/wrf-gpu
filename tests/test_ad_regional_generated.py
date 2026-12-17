@@ -71,6 +71,18 @@ def test_generated_thompson_kernels_pin_their_forward_sources(form):
         "python tools/ad/regional/regen.py")
 
 
+def test_the_closed_twin_is_generated_without_the_sm120_speed_hunks():
+    """Breakage this prevents (3.0.17 cut, 17 Dec 2026): the closed limiter's sm_120 speed hunks (the integer-pipe
+    selections thc_pos, thc_posn, thc_ispos, thc_isposn, thc_isone and the no-bound skip) sat in the closed diff the
+    generator reads, so the regenerated twin put thc_posn on the adjoint's dual and tape types, which no adjoint
+    header defines, and did not compile on any card.  They live in kernels/closed/thompson_sm120.cu.diff, which only
+    the forward applies (gpuwm.core.thompson_closed.SM120_UNITS); their values are the closed form's on every input."""
+    from gpuwm.core import thompson_closed
+    assert "thc_" not in (KERNELS / "closed" / "thompson.cu.diff").read_text(encoding="utf-8")
+    assert "thc_" not in (THOMPSON / THOMPSON_FORMS["closed"][0]).read_text(encoding="utf-8")
+    assert "thc_posn(" in (KERNELS / "closed" / thompson_closed.SM120_UNITS["thompson.cu"]).read_text(encoding="utf-8")
+
+
 def test_the_generated_folders_hold_only_what_the_generators_write():
     assert {p.name for p in PBL.iterdir() if p.name != "__pycache__"} == {
         f"{s}{x}" for s in PBL_SOURCES for x in ("_tl.cu", "_ad.cu", "_ad_meta.json")}

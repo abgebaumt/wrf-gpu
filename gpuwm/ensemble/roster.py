@@ -53,7 +53,8 @@ MEMBER_RECORD_SCHEMA = "gpuwm.roster-member.v1"
 
 ENGINES = ("hex", "regional", "reuse")
 #: Edge or outside sources a regional row may name for its boundary.
-REGIONAL_BOUNDARY_SOURCES = ("gfs-pressure", "rrfs", "ifs", "gfs")
+#: rrfs-ens: a REFS member row's own edges, from the row's start member (3.0.17).
+REGIONAL_BOUNDARY_SOURCES = ("gfs-pressure", "rrfs", "ifs", "gfs", "rrfs-ens")
 #: History diagnostics a roster may switch on for its regional members, and the values it may set.
 REGIONAL_DIAGNOSTICS = {"gsd_diagnostics": (0, 1), "nwp_diagnostics": (0, 1), "prec_acc_dt": (0, 15, 30, 60)}
 DONORS = ("gefs", "ecmwf-ens", "refs")

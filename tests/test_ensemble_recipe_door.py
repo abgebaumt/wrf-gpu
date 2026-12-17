@@ -516,6 +516,67 @@ def test_member_inputs_reapply_the_shared_preflight_to_the_members_bundle(tmp_pa
         "profile", 3600.0, 900.0)
 
 
+def test_member_inputs_carry_the_shared_preflights_tiles_to_every_member(tmp_path, monkeypatch):
+    """The base member's preflight holds the run's [tiles]; every member's preflight takes it."""
+    from gpuwm import prepared_single_domain_forecast, stage_cli
+    from gpuwm.core.streaming import StreamingOptions
+    seen = {}
+    monkeypatch.setattr(stage_cli, "resolve_bundle", lambda root: {"source": "hrrr", "root": root})
+    monkeypatch.setattr(stage_cli, "single_domain_digests", lambda bundle: {
+        "proof": "p" * 64, "source_manifest": "m" * 64, "prepared_content": "c" * 64})
+    monkeypatch.setattr(prepared_single_domain_forecast, "preflight_prepared_forecast",
+                        lambda **arguments: seen.update(arguments) or "member-inputs")
+    tiles = StreamingOptions(mode="on", tile_nx=48, tile_ny=48)
+    shared = SimpleNamespace(preflight_arguments={
+        "source": "hrrr", "prepared_root": tmp_path / "base", "source_manifest_sha256": "0" * 64,
+        "experiment_config": tmp_path / "base.toml", "wps_namelist": tmp_path / "base.wps",
+        "run_seconds": 3600.0, "history_interval_seconds": 900.0, "tiles": tiles})
+    prepared = {"prepared_root": str(tmp_path / "member"), "experiment_config": str(tmp_path / "m.toml"),
+                "wps_namelist": str(tmp_path / "m.wps")}
+    assert recipe_door.member_inputs(shared, prepared) == "member-inputs"
+    assert seen["tiles"] is tiles
+
+
+TILES_TABLE = '\n[tiles]\nmode = "on"\ntile_nx = 60\ntile_ny = 56\nstore = "host"\n'
+
+
+@pytest.mark.parametrize("how", ["table", "flag", "none"])
+def test_the_configs_tiles_reach_the_members_forecast_runner(how, tmp_path, door, stages):
+    """[tiles] in an ensemble config, or go --tiles, is the members' forecast mode.
+
+    Breakage it prevents: the native preparation renders its own experiment
+    without [tiles], and the recipe door launched the members' runner without
+    --tiles, so a config that asked to stream was priced streamed and every
+    member stepped whole on the card; a tile the single run refuses was
+    accepted.  The single-run door hands it over as --tiles.
+    """
+    config = _case(tmp_path, table=TILES_TABLE if how == "table" else "")
+    flags = ("--tiles", "on") if how == "flag" else ()
+    result = door("go", config, *RECIPE_FLAGS, *flags, "--outdir", tmp_path / "out", "--products", "none")
+    assert result.code == 0, result.text
+    (sim,) = stages.sim
+    tiles = sim.get("tiles")
+    if how == "none":
+        assert tiles is None
+        return
+    assert tiles is not None and tiles.mode == "on"
+    if how == "table":
+        assert (tiles.tile_nx, tiles.tile_ny, tiles.store) == (60, 56, "host")
+    # Every member is prepared from a config that carries the same table.
+    for row in stages.prepared:
+        member = tomllib.loads(row["config"].read_text(encoding="utf-8"))
+        assert member["tiles"]["mode"] == "on"
+
+
+def test_member_tiles_leaves_a_tree_and_an_unstreamed_run_to_their_own_documents():
+    from gpuwm.core.streaming import OFF, StreamingOptions
+    on = StreamingOptions(mode="on")
+    assert recipe_door.member_tiles(SimpleNamespace(tiles=on), {"layout": "single"}) is on
+    assert recipe_door.member_tiles(SimpleNamespace(tiles=on), {"layout": "tree"}) is None
+    assert recipe_door.member_tiles(SimpleNamespace(tiles=OFF), {"layout": "single"}) is None
+    assert recipe_door.member_tiles(SimpleNamespace(), {"layout": "single"}) is None
+
+
 def test_nested_member_inputs_bind_its_own_sealed_tree_and_config(tmp_path, monkeypatch):
     from gpuwm import prepared_domain_tree_forecast, stage_cli
 
@@ -2062,7 +2123,9 @@ def _blocking_chain(stages, gates, seen):
         index = int(Path(run_dir).parent.name.rsplit("-", 1)[1])
         gate = gates.get(index)
         if gate is not None:
-            seen[f"member {index} gate opened"] = gate.wait(timeout=10)
+            # Opened by the test once the door has done what it checks: seconds of in-process door on a loaded
+            # host, so a minute before the member gives up on it.
+            seen[f"member {index} gate opened"] = gate.wait(timeout=60)
         root = Path(run_dir) / "bundle"
         root.mkdir(parents=True)
         seen.setdefault("finished", []).append(index)
@@ -2134,7 +2197,7 @@ def test_member_rows_are_written_as_each_preparation_ends_not_in_roster_order(
     def release_member_zero():
         # Member 1 has no gate and ends first; its row must reach the
         # receipt on disk while member 0 is still preparing.
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             runs = list(out.glob("run-*"))
             if runs and (runs[0] / recipe_door.RECEIPT_NAME).is_file():
@@ -2172,12 +2235,23 @@ def test_a_freed_preparation_slot_goes_to_the_lowest_waiting_member():
         order.append(index)
         admission.__exit__(None, None, None)
 
+    def waiting(members):
+        # Each thread inside its wait, not merely started: after a fixed 0.2 s
+        # a loaded host could free the slot before member 1 had asked for it.
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            with admission.condition:
+                if admission._waiting == members:
+                    return True
+            time.sleep(0.01)
+        return False
+
     late = threading.Thread(target=member, args=(15,))
     late.start()
-    time.sleep(0.2)                              # member 15 waits first
+    assert waiting({15})                         # member 15 waits first
     early = threading.Thread(target=member, args=(1,))
     early.start()
-    time.sleep(0.2)
+    assert waiting({1, 15})
     admission.__exit__(None, None, None)         # member 0 ends
     late.join(5)
     early.join(5)
@@ -2255,3 +2329,14 @@ def test_members_step_on_their_chained_heads_before_their_preparations_seal(
     assert [member["prepared_head_sha256"] for member in receipt["members"]] == ["h" * 64] * 2
     assert receipt["preparation_execution"]["streamed_members"] == [0, 1]
     assert receipt["preparation_execution"]["sealed_after_forecast_seconds"] >= 0
+
+
+def test_members_that_compose_a_companion_run_prepare_one_at_a_time():
+    """Breakage it prevents: five REFS members of one wofs order were admitted three at a time at the 16 GiB a
+    member is priced before one is measured; each composed the whole CONUS RRFS beside its member, sized to the
+    host's headroom, and the kernel killed their engines (exit -9; a 24-core, 123 GB host, 17 Dec 2026).  Read from the packaged
+    composition, so a source without a companion (HRRR, GFS) keeps its side-by-side preparations."""
+    assert recipe_door._composes_companion("rrfs-ens")
+    assert recipe_door._composes_companion("rrfsens")
+    for source in ("hrrr", "rrfs", "gfs-pressure", "gefs", "no-such-source"):
+        assert not recipe_door._composes_companion(source), source

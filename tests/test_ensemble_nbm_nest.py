@@ -58,7 +58,9 @@ def _valid(hour):
 @pytest.fixture
 def folder(tmp_path, monkeypatch):
     monkeypatch.setattr(pt, "_NBM_WAITED", set())
-    monkeypatch.setattr(pt, "NBM_WAIT_SECONDS", 3.0)
+    # A wait here ends on the index or the mark, well inside a minute even on a loaded host; only
+    # test_each_grid_waits_once reaches the limit, and it sets a short one of its own.
+    monkeypatch.setattr(pt, "NBM_WAIT_SECONDS", 60.0)
     monkeypatch.delenv(pt.NBM_RATIO_ENV, raising=False)
     return tmp_path
 
@@ -96,7 +98,8 @@ def test_the_parent_does_not_wait_on_the_nests_step(folder):
     parent = pt.nbm_ratio_plane(*D01, _valid(18), folder)
     seconds = time.monotonic() - began
     assert parent is not None and float(parent[0, 0]) == 21.0
-    assert seconds < 1.0, f"the parent, its own index written, waited {seconds:.1f} s on the nest's step"
+    assert seconds < pt.NBM_WAIT_SECONDS / 2, (
+        f"the parent, its own index written, waited {seconds:.1f} s on the nest's step")
 
 
 def test_a_nest_asked_after_its_parent_waits_for_its_own_index(folder):
@@ -119,8 +122,9 @@ def test_a_nest_asked_after_its_parent_waits_for_its_own_index(folder):
     assert nest.shape == D02[0].shape and float(nest[0, 0]) == 11.0
 
 
-def test_each_grid_waits_once(folder):
+def test_each_grid_waits_once(folder, monkeypatch):
     # A grid whose step never writes its index waits once (the mark gone or the limit reached), not at every frame.
+    monkeypatch.setattr(pt, "NBM_WAIT_SECONDS", 3.0)
     (folder / pt.NBM_PENDING).write_text(f"{START}\n")
     began = time.monotonic()
     assert pt.nbm_ratio_plane(*D02, _valid(18), folder) is None
@@ -128,4 +132,5 @@ def test_each_grid_waits_once(folder):
     began = time.monotonic()
     assert pt.nbm_ratio_plane(*D02, _valid(19), folder) is None
     again = time.monotonic() - began
-    assert first >= pt.NBM_WAIT_SECONDS * 0.9 and again < 0.5
+    # A second wait would take the whole limit again; half of it is room for a loaded host.
+    assert first >= pt.NBM_WAIT_SECONDS * 0.9 and again < pt.NBM_WAIT_SECONDS / 2

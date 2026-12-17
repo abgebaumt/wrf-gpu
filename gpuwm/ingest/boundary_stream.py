@@ -1717,6 +1717,34 @@ def fresh_chained_head(root, *, since: float) -> dict | None:
     return head
 
 
+def published_heads(folder, *, skip: Sequence[str] = ()) -> list[Path]:
+    """Every PUBLISHED ``boundary-stream/head.json`` under ``folder``.
+
+    Each route writes its head inside a staging sibling whose name starts
+    with a dot (``.tmp-<hex>``, ``.d-<hex>``) and publishes the tree by
+    renaming that folder to its output root (:meth:`PreparedTreeWriter
+    .write_head`).  A head still under a dot folder is not published: a
+    reader that keeps its path finds nothing there once the rename lands.
+    The breakage this prevents: a 10-member GEFS ensemble (gpuwm 3.0.16,
+    2026-12-17) bound member 3's
+    forecast to ``prepare/chain/.tmp-7bcb45f8``, seen between the head's
+    write and the rename, and the run failed "head.json is not a readable
+    gpuwm-boundary-stream-head-v1".  Dot folders and folders named in
+    ``skip`` are not entered at all, so a scan never walks a staging
+    tree's arrays either.
+    """
+
+    found = []
+    for directory, names, _files in os.walk(Path(folder)):
+        names[:] = sorted(name for name in names
+                          if not name.startswith(".") and name not in skip)
+        if os.path.basename(directory) == STREAM_DIRNAME:
+            head = Path(directory) / HEAD_NAME
+            if head.is_file():
+                found.append(head)
+    return sorted(found)
+
+
 def _mark_failed_if_unsealed(root, error: BaseException, *,
                              since: float) -> None:
     """Write ``failed.json`` for a head this run published and never sealed.
@@ -4651,7 +4679,8 @@ __all__ = [
     "STOP_NAME", "STREAM_DIRNAME", "StreamedIntervals", "bind_head",
     "chained_enabled", "forecast_host_bytes", "forecast_installed",
     "head_sha256", "host_admission", "live_chained_head",
-    "fresh_chained_head", "prepared_tree_complete", "proof_document_name",
+    "fresh_chained_head", "published_heads", "prepared_tree_complete",
+    "proof_document_name",
     "process_memory_bytes", "read_head", "remove_unfinished_tree",
     "SEALED_REASONS", "request_stop", "run_chained", "say_prepared_sealed",
     "segment_marker_path", "stream_dir", "streamed_boundaries",
