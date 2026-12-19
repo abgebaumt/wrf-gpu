@@ -1814,6 +1814,7 @@ def module_source_int_defines(
     if prefix is None:
         prefix = "\n".join(f"#define {key} {value}" for key, value in defines)
     time_reversed_upwind_unit(name, defines)
+    vinterp_ground_floor_unit(name, defines)
     if name == "smag2d_wfaces":
         # Composed as in module_source: smag2d's tier source, then the route.
         return (module_source_int_defines("smag2d", defines, prefix=prefix,
@@ -1831,17 +1832,24 @@ def module_source_int_defines(
     use_fast_libm = _resolve_fast_libm(name, fast_libm)
     if name in ("thompson_column", "rcon", "udm"):
         # This tier sizes the generated header's arrays as well as the unit.
-        return (_preamble(kernel_dir) + prefix + "\n"
-                + _extra_header_text(name, kernel_dir, fast_libm=use_fast_libm)
+        text = (_extra_header_text(name, kernel_dir, fast_libm=use_fast_libm)
                 + _unit_text(name, kernel_dir, fast_libm=use_fast_libm))
+        from gpuwm.core import column_workspace
+        given = dict(defines)
+        if given.get(column_workspace.WORKSPACE_DEFINE):
+            # Above 256 levels (3.0.18): the column arrays move to a device
+            # workspace; with no such define the string is the shipped one.
+            text = column_workspace.to_workspace(
+                text, name, int(given[column_workspace.UNITS[name]]))[0]
+        return _preamble(kernel_dir) + prefix + "\n" + text
     if name in _HEADERS_NEED_INT_DEFINES:
         return (_preamble(kernel_dir) + prefix + "\n"
                 + _extra_header_text(name, kernel_dir, fast_libm=use_fast_libm)
                 + _unit_text(name, kernel_dir, fast_libm=use_fast_libm))
     source = (_preamble(kernel_dir)
               + _extra_header_text(name, kernel_dir, fast_libm=use_fast_libm)
-              + prefix + "\n" + time_reversed_upwind(name, lift_in_file_limits(
-                  _unit_text(name, kernel_dir, fast_libm=use_fast_libm), defines), defines))
+              + prefix + "\n" + vinterp_ground_floor_text(name, time_reversed_upwind(name, lift_in_file_limits(
+                  _unit_text(name, kernel_dir, fast_libm=use_fast_libm), defines), defines), defines))
     from gpuwm.core.kernel_shape import specialize_source
     return specialize_source(name, source, tuple(defines))
 
@@ -1909,7 +1917,11 @@ def time_reversed_upwind(name: str, text: str, defines) -> str:
 #: value stands.  With no such define the source is byte-identical, so every
 #: run admitted before compiles exactly what it compiled (refusal audit,
 #: 3 Dec 2026).
-LIFTABLE_LIMIT_DEFINES = frozenset(("YSU_KMAX", "MSKF_KMAX"))
+LIFTABLE_LIMIT_DEFINES = frozenset(("YSU_KMAX", "MSKF_KMAX",
+                                    # Thompson fallout capacities above 256
+                                    # levels (gpuwm.core.thompson_deep, 3.0.18).
+                                    "THOMPSON_KMAX_GENERIC",
+                                    "THOMPSON_AA_KMAX_GENERIC"))
 
 
 def lift_in_file_limits(text: str, defines) -> str:
@@ -1922,6 +1934,61 @@ def lift_in_file_limits(text: str, defines) -> str:
                               "/* " + key + ": set by the caller */", text)
         if count != 1:
             raise ValueError(f"expected one in-file #define {key}, found {count}")
+    return text
+
+
+#: ``RunConfig.vinterp_ground_floor`` (experimental, opt-in): the integer
+#: define that selects its tier of the WRF-real vertical operator.  The tier
+#: is the unit's text edited in memory, as the backward tier above is:
+#: vert_interp.cu on disk, and so every module a run without the key
+#: compiles, is real.exe's stencil byte for byte.  On an isobaric source a
+#: level the source places below the ground never enters the quadratic
+#: stencil of a target above the ground (the upper parabola alone, as
+#: real.exe does wherever the lower one does not fit);
+#: gpuwm.verify.npref.np_wrf_real_vert_interp is its float64 mirror.
+VINTERP_GROUND_FLOOR_DEFINE = "WRF_VI_GROUND_FLOOR"
+
+#: The tier's edits of vert_interp.cu: (text, replacement, count).  The
+#: counts are exact, so a unit whose column assembly moved stops the compile
+#: instead of building a tier with half the rule.
+VINTERP_GROUND_FLOOR_EDITS = (
+    # The surface pseudo-level's index in the assembled column (0 when the
+    # surface is the column's lowest entry).
+    ("    int count = 0;\n    if (m_above > 0) {\n",
+     "    int count = 0;\n    int isfc = 0;\n    if (m_above > 0) {\n", 1),
+    ("        if (__fsub_rn(ox[count - 1], psfc) < zap_close_levels) --count;\n"
+     "        ox[count] = psfc;\n",
+     "        if (__fsub_rn(ox[count - 1], psfc) < zap_close_levels) --count;\n"
+     "        isfc = count;\n        ox[count] = psfc;\n", 1),
+    # A target above the ground never takes the parabola through a level the
+    # source placed below the ground.
+    ("            bool fits_lower = found - 1 >= 0;\n",
+     "            bool fits_lower = found - 1 >= (found >= isfc ? isfc : 0);\n", 1),
+)
+
+
+def vinterp_ground_floor_unit(name: str, defines) -> None:
+    """Refuse the ground-floor tier for a unit other than vert_interp."""
+    if (VINTERP_GROUND_FLOOR_DEFINE in {str(key) for key, _ in defines}
+            and name != "vert_interp"):
+        raise ValueError(
+            f"{VINTERP_GROUND_FLOOR_DEFINE}: kernel unit {name!r} has no "
+            "ground-floor form; only vert_interp places isobaric levels")
+
+
+def vinterp_ground_floor_text(name: str, text: str, defines) -> str:
+    """``text`` with the ground-floor stencil rule when ``defines`` asks for
+    its tier, else ``text`` unchanged."""
+    if VINTERP_GROUND_FLOOR_DEFINE not in {str(key) for key, _ in defines}:
+        return text
+    vinterp_ground_floor_unit(name, defines)
+    for old, new, count in VINTERP_GROUND_FLOOR_EDITS:
+        found = text.count(old)
+        if found != count:
+            raise ValueError(
+                f"{VINTERP_GROUND_FLOOR_DEFINE}: expected {count} of {old!r} in "
+                f"kernel unit {name!r}, found {found}")
+        text = text.replace(old, new)
     return text
 
 

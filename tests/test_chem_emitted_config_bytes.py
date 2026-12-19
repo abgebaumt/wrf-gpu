@@ -90,11 +90,13 @@ def test_public_emitted_config_bytes_match_independent_staging(
     exp = replace(exp, domains=tuple(replace(
         domain, run=replace(domain.run, mynn_fixes_v61=False,
                             mynn_boulac_down_sign=False,
-                            mynn_column_mass=False))
+                            mynn_column_mass=False,
+                            mynn_fill_heat_once=False))
         for domain in exp.domains))
     assert all(key not in domain["run"]
                for domain in experiment_config_document(exp)["domains"]
-               for key in ("mynn_fixes_v61", "mynn_boulac_down_sign", "mynn_column_mass"))
+               for key in ("mynn_fixes_v61", "mynn_boulac_down_sign", "mynn_column_mass",
+                           "mynn_fill_heat_once"))
     if inactive_nondefaults:
         exp = replace(exp, domains=tuple(replace(
             domain, run=replace(domain.run, chem_adv_opt=2, kemit=17,

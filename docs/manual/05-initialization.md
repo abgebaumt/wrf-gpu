@@ -8,9 +8,8 @@ per-model adapter file fails the test (section 1.6).
 
 ## 5.1 The source registry: ids, coverage, horizons
 
-The registry (`gpuwm/source_adapters.py`) holds 97 rows. 70 are runnable;
-68 of them launch through `gpuwm go` (67 on the prepared route, `era5` on the
-experiment chain; section 5.8), and 78 ids have a `gpuwm fetch --source` door. The other
+The registry (`gpuwm/source_adapters.py`) holds 102 rows. 75 are runnable; 73 of them launch through `gpuwm go` (72 on the prepared route, `era5` on the
+experiment chain; section 5.8), and 83 ids have a `gpuwm fetch --source` door. The other
 29 rows are registered and refused at the door with their own reason. Every
 count here is a live read of the registry through the functions the doors use
 (`gpuwm.source_drivability.intent_drivability`, `gpuwm.fetch_routes.all_fetchable_sources`),
@@ -79,8 +78,13 @@ held to the text by [tests/test_manual_registry_counts.py].
 | `earth2-aurora15-ensemble` |  | 1 h | f8784 | `prepared:staged` | yes | Aurora1p5Ensemble |
 | `earth2-aurora15-ensemble-6h` |  | 6 h | f8784 | `prepared:staged` | yes | Aurora1p5Ensemble_6h |
 | `earth2-gencast-mini` |  | 12 h | f8784 | `prepared:staged` | yes | GenCastMini |
-| `earth2-weathernext2` |  | 6 h | f8784 | `prepared:staged` | yes | WeatherNext2Cyclones |
-| `earth2-weathernext2-mini` |  | 6 h | f8784 | `prepared:staged` | yes | WeatherNext2CyclonesMini |
+| `earth2-weathernext2` |  | 6 h | f8784 | `prepared:staged` | yes | WeatherNext 2 (transformers) |
+| `earth2-weathernext2-mini` |  | 6 h | f8784 | `prepared:staged` | yes | WeatherNext 2 Mini (transformers) |
+| `earth2-weathernext2-model2` |  | 6 h | f8784 | `prepared:staged` | yes | WeatherNext 2 training run 2 (transformers) |
+| `earth2-weathernext2-model3` |  | 6 h | f8784 | `prepared:staged` | yes | WeatherNext 2 training run 3 (transformers) |
+| `earth2-weathernext2-model4` |  | 6 h | f8784 | `prepared:staged` | yes | WeatherNext 2 training run 4 (transformers) |
+| `earth2-weathernext-cyclones` |  | 6 h | f8784 | `prepared:staged` | yes | WeatherNext2Cyclones |
+| `earth2-weathernext-cyclones-mini` |  | 6 h | f8784 | `prepared:staged` | yes | WeatherNext2CyclonesMini |
 | `earth2-ucast` |  | 12 h | f8784 | `prepared:staged` | yes | UCast |
 | `earth2-graphcast-operational` | `earth2-graphcast` | 6 h | f8784 | `prepared:staged` | yes | GraphCastOperational |
 | `earth2-graphcast-small` |  | 6 h | f8784 | `prepared:staged` | yes | GraphCastSmall |
@@ -97,7 +101,7 @@ directions [tests/test_documented_source_spellings.py].
 
 ## 5.2 Fetch: which sources download, which refuse by name
 
-`gpuwm fetch --source` accepts 78 ids (`gpuwm.fetch_routes.all_fetchable_sources`, read live; the table in 5.1 marks which). `era5` downloads keyless from the ARCO
+`gpuwm fetch --source` accepts 83 ids (`gpuwm.fetch_routes.all_fetchable_sources`, read live; the table in 5.1 marks which). `era5` downloads keyless from the ARCO
 store with `--era5-provider arco`. With the CDS provider, it emits the exact
 two-part `cdsapi` request (pressure-level z/t/u/v/r at all 37 levels plus 16
 single-level fields), or retrieves it with `--retrieve` and configured
@@ -423,12 +427,11 @@ in section 6.6.
 The single-command chain (`gpuwm go`, fetch through render) launches a source
 through the chain its registry row declares, not through a list of model names
 [gpuwm/runplan.py `prepared_chain_for_source`; gpuwm/source_drivability.py
-`intent_drivability`]. Read from the registry, of its 97 source rows:
+`intent_drivability`]. Read from the registry, of its 102 source rows:
 
-- **67 sources launch on the prepared route**: `gfs` on its own preparation
-  chain (`prepared:go`), `hrrr` on its own (`prepared:hrrr`), and 65 on the
-  mapped preparation chain (`prepared:staged`) from their packaged profiles.
-  2 of the 67 (`20crv3`, `era5-l137`) take local bytes only: `data_dir` in the
+- **72 sources launch on the prepared route**: `gfs` on its own preparation
+  chain (`prepared:go`), `hrrr` on its own (`prepared:hrrr`), and 70 on the mapped preparation chain (`prepared:staged`) from their packaged profiles.
+  2 of the 72 (`20crv3`, `era5-l137`) take local bytes only: `data_dir` in the
   plan, `gpuwm go --data-dir DIR`, or `[fetch].source_root`.
 - **1 source (`era5`) launches on the experiment chain** (`[case_data]`
   inputs).

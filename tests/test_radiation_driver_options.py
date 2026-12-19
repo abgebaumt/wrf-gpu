@@ -193,6 +193,8 @@ def test_the_checkpoint_echo_drops_both_at_their_default():
         "pbl_boulac_down_sign",
         # 3.0.16: MY2, the MYNN column water key.
         "mynn_column_mass",
+        # 3.0.18: MY3, the MYNN repair fill-heat key.
+        "mynn_fill_heat_once",
         # 2.9.1: WRF's ocean mixed layer, appended after the correct-mode keys.
         "sf_ocean_physics",
         # development branch: the keyword-only 3-D PWP controls.

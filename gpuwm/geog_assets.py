@@ -37,7 +37,8 @@ pair WPS offers beside them are pins with a
 printed whenever they are.
 
 The dust door ``chem-dust`` adds three upstream-only archives. They are
-not in the mirror or mandatory bundle and are fetched only when selected.
+not in the mirror or mandatory bundle and are fetched only when selected:
+their ``mirror_hold`` says why the mirror does not republish them.
 The default fetch set stays the WRF and mesh set.
 
 The soil archive is a REQUIRED download for the mesh door and no part
@@ -63,9 +64,12 @@ Two download sources serve byte-identical archives:
   refuses ``--allow-upstream-drift`` because another dataset version
   would change the prepared fields.
 
-The optional lake-depth and BNU soil archives are available from NCAR only. Source
-availability is declared per archive; a request through the mirror uses
-the declared upstream source for a dataset the mirror does not carry.
+The mirror carries every pinned archive except the licence-held ones
+(FAO-UNESCO and BNU soil tiles, ISLSCP-I soiltemp_1deg) and the three
+dust archives (``mirror_hold``). Source availability is declared per
+archive; a request through the mirror uses the declared upstream source
+for a dataset the mirror does not carry, and asks NCAR for the same pin
+when the mirror refuses or stops.
 
 ``--bundle`` fetches NCAR's single ``geog_high_res_mandatory.tar.gz``
 (2.6 GB compressed, ~29 GB unpacked) instead of the per-dataset
@@ -107,7 +111,7 @@ GEOG_FETCH_MANIFEST_SCHEMA = "gpuwm-geog-fetch-manifest-v1"
 GEOG_FETCH_MANIFEST_NAME = "geog-fetch-manifest.json"
 
 #: The ArWen WPS_GEOG mirror: a Hugging Face dataset repo holding the
-#: nine NCAR per-dataset tarballs byte-for-byte (plus a MANIFEST.sha256
+#: NCAR per-dataset tarballs byte-for-byte (plus a MANIFEST.sha256
 #: and provenance README).  Resolve URLs are plain HTTPS behind a CDN;
 #: no account or hub library is needed to download.
 HF_MIRROR_REPO = "deepguess/wps-geog-arwen"
@@ -220,6 +224,16 @@ class GeogArchive:
     then never in the default fetch and never required by a door, only
     fetched or selected by name, and the text -- the source's own terms --
     is printed whenever it is staged or selected.
+
+    ``mirror_hold`` is non-empty for an archive the mirror does not
+    republish although no door holds it back: the source's terms do not
+    allow redistribution, or no source or terms could be found (the licence
+    check of each mirrored file, 2026-12-18).  Such a row lists NCAR as its
+    only source.  Every other downloaded row lists ``hf``, and the publish
+    preflight refuses a release while any of those is missing from the
+    mirror (THE BREAKAGE THIS PREVENTS: on 18 Dec 2026 NCAR refused
+    connections, and every fresh ``gpuwm fetch-geog`` stopped on the six
+    default archives the mirror had never carried).
     """
 
     dataset: str
@@ -241,6 +255,7 @@ class GeogArchive:
     pin_host: str = "www2.mmm.ucar.edu"
     producer: str | None = None
     licence_hold: str = ""
+    mirror_hold: str = ""
 
 
 #: The terms of the WPS_GEOG sources held out of the default set, quoted
@@ -274,6 +289,20 @@ BNU_SOIL_HOLD = (
     "World: licence UNCLEAR, so not cleared and held out of the default "
     "geography; the default soil categories are SoilGrids250m "
     "(soilgrids/texture_top, texture_bot, CC BY 4.0)")
+#: Why the mirror does not republish the dust archives (checked 2026-12-18).
+#: The clay and sand fractions are the 5-minute FAO-SMW particle-size data
+#: (LeGrand et al. 2019, GMD 12, 131, Sect. 3.2: "originally derived from
+#: the global Food and Agriculture Organization digital Soil Map of the
+#: World"), whose terms forbid reproducing the data for third parties.
+FAO_DUST_MIRROR_HOLD = (
+    "5-arc-minute soil particle-size fraction derived from the FAO-UNESCO "
+    "Digital Soil Map of the World (LeGrand et al. 2019, GMD 12, 131), "
+    "\"(C) FAO/UNESCO, 1995 All rights reserved worldwide\": not "
+    "republished on the mirror; fetched from NCAR")
+EROD_MIRROR_HOLD = (
+    "GOCART dust source function (Ginoux et al. 2001) listed by NCAR with "
+    "no producer, inputs or terms: licence UNCLEAR, not republished on the "
+    "mirror; fetched from NCAR")
 
 
 @dataclass(frozen=True)
@@ -438,29 +467,29 @@ GEOG_ARCHIVES: tuple[GeogArchive, ...] = (
     # as MPAS-A v8.4.2 init_atmosphere does: MODIFIED_IGBP_MODIS_NOAH from
     # the 20-class archive WITHOUT lakes (a lake is water, category 17;
     # mpas_init_atm_static.F:403), and the gravity-wave-drag statistics over
-    # the USGS 30 s water mask (mpas_init_atm_gwd.F). Neither is on the
-    # mirror or verified in the mandatory bundle. Pinned from official TLS
-    # downloads on 2026-10-14 (sizes equal the server's Content-Length).
+    # the USGS 30 s water mask (mpas_init_atm_gwd.F). Neither is verified in
+    # the mandatory bundle; both are on the mirror since 2026-12-18. Pinned
+    # from official TLS downloads on 2026-10-14 (sizes equal the server's
+    # Content-Length).
     GeogArchive(
         "modis_landuse_20class_30s", "modis_landuse_20class_30s.tar.bz2",
         32334661,
         "b21ca154d1038ec271abaa1be2fd38a0cd055b8a4ddfaab520719478ac48d326",
         933120348, in_mandatory_bundle=False, required_by=_MESH_ONLY,
-        available_sources=("ncar",), pin_date="2026-10-14"),
+        pin_date="2026-10-14"),
     GeogArchive(
         "landuse_30s", "landuse_30s.tar.bz2", 20988479,
         "143cd195ae91f64011a43eae52ca00228709672c6a2ba614cb437eeb4cd41160",
         933120263, in_mandatory_bundle=False, required_by=_MESH_ONLY,
-        available_sources=("ncar",), pin_date="2026-10-14"),
+        pin_date="2026-10-14"),
     # CLM lake physics reads depth only when sf_lake_physics=1. This NCAR
-    # archive is outside the mandatory bundle and is not on the mirror:
-    # gpuwm fetch-geog --datasets lake_depth --source ncar
+    # archive is outside the mandatory bundle; the mirror carries it.
     # Pinned from the official TLS download on 2026-10-03.
     GeogArchive(
         "lake_depth", "lake_depth.tar.bz2", 2425674,
         "7f016173f4999e67d9757bddb9e80f1b1f3794bfe820fd78b215eb599d59fd76",
         1884949370, in_mandatory_bundle=False,
-        required_by=(), optional_for=_WRF_ONLY, available_sources=("ncar",)),
+        required_by=(), optional_for=_WRF_ONLY),
     # GSL terrain drag reads all twenty children together. Verified from
     # the official TLS archive on 2026-10-12; optional to the baseline.
     # In the default fetch because the packaged CONUS HRRR recipe
@@ -476,25 +505,29 @@ GEOG_ARCHIVES: tuple[GeogArchive, ...] = (
               for stat in ("con", "var", "oa1", "oa2", "oa3", "oa4",
                            "ol1", "ol2", "ol3", "ol4")),
         in_mandatory_bundle=False, required_by=(), optional_for=_WRF_ONLY,
-        available_sources=("ncar",), fetch_by_default=True,
-        download_source="ncar", pin_date="2026-10-12"),
+        fetch_by_default=True, pin_date="2026-10-12"),
     # TLS pins measured 2026-09-30 on www2.mmm.ucar.edu. These products
-    # are absent from the Hugging Face mirror and the mandatory bundle.
+    # are absent from the mandatory bundle, and the mirror does not
+    # republish them (mirror_hold: FAO-derived soil fractions; a source
+    # function with no stated producer or terms).
     GeogArchive("erod", "erod.tar.bz2", 131569,
         "a508b15bc7bc85ba3c34bdf01f0e8c0c582666bd739331333d289a5772edccd7",
         6221082, in_mandatory_bundle=False,
         required_by=(GEOG_CONSUMER_CHEM_DUST,), fetch_by_default=False,
-        download_source="ncar", available_sources=("ncar",), pin_date="2026-09-30"),
+        download_source="ncar", available_sources=("ncar",), pin_date="2026-09-30",
+        mirror_hold=EROD_MIRROR_HOLD),
     GeogArchive("clayfrac_5m", "clayfrac_5m.tar.bz2", 443388,
         "9475bcc76119474ff4fe36215b7101c478d381097904d7c9b5e56a121470c2da",
         20250288, in_mandatory_bundle=False,
         required_by=(GEOG_CONSUMER_CHEM_DUST,), fetch_by_default=False,
-        download_source="ncar", available_sources=("ncar",), pin_date="2026-09-30"),
+        download_source="ncar", available_sources=("ncar",), pin_date="2026-09-30",
+        mirror_hold=FAO_DUST_MIRROR_HOLD),
     GeogArchive("sandfrac_5m", "sandfrac_5m.tar.bz2", 462249,
         "53e169f64237d1ade90bd40813e40181e0da640413cc27c32ce093d2c3444815",
         20250288, in_mandatory_bundle=False,
         required_by=(GEOG_CONSUMER_CHEM_DUST,), fetch_by_default=False,
-        download_source="ncar", available_sources=("ncar",), pin_date="2026-09-30"),
+        download_source="ncar", available_sources=("ncar",), pin_date="2026-09-30",
+        mirror_hold=FAO_DUST_MIRROR_HOLD),
     # Held out of the default geography (licence, not physics): the FAO-
     # based soil categories and the ISLSCP-I deep-soil temperature WPS
     # ships as its defaults.  Selectable by name only -- geog_data_res
@@ -541,16 +574,16 @@ GEOG_ARCHIVES: tuple[GeogArchive, ...] = (
     # 30 arc-second MODIS LAI selected by geog_data_res = 'modis_lai' (WPS
     # GEOGRID.TBL.ARW's rel_path for that token; the operational HRRR
     # namelist names it).  The token was admitted with no pin, so a namelist
-    # naming it imported and then stopped at the missing dataset.  Not on
-    # the mirror or in the mandatory bundle; pinned from the official TLS
-    # download on 2026-10-15 (sha256 of the bytes, extracted size the sum of
-    # member sizes).
+    # naming it imported and then stopped at the missing dataset.  Not in
+    # the mandatory bundle (on the mirror since 2026-12-18); pinned from the
+    # official TLS download on 2026-10-15 (sha256 of the bytes, extracted
+    # size the sum of member sizes).
     GeogArchive(
         "lai_modis_30s", "lai_modis_30s.tar.bz2", 749633975,
         "b8188f06717767d5ed8898e5afb3a9b8b5ad46b888a530177f161ef3623acf75",
         11197440254, in_mandatory_bundle=False,
-        required_by=(), optional_for=_WRF_ONLY, available_sources=("ncar",),
-        fetch_by_default=False, download_source="ncar", pin_date="2026-10-15"),
+        required_by=(), optional_for=_WRF_ONLY,
+        fetch_by_default=False, pin_date="2026-10-15"),
     # The native MPAS static path's other selectors (rw_mpas_static,
     # MPAS-A v8.4.2 mpas_init_atm_static.F): --topo-data GTOPO30,
     # --landuse-data MODIFIED_IGBP_MODIS_NOAH_15s, and the NCEP vegetation,
@@ -559,15 +592,16 @@ GEOG_ARCHIVES: tuple[GeogArchive, ...] = (
     # above; these are read only when a namelist or flag selects them, so
     # they are optional for the mesh door and not in the default fetch.
     # None was fetchable before 2.9.0, so selecting one stopped at "WPS_GEOG
-    # index ... is unreadable". Not on the mirror or in the mandatory bundle;
-    # downloaded from NCAR. Pinned from the official TLS downloads on
-    # 2026-10-14 (sha256 of the bytes, extracted size the sum of member sizes).
+    # index ... is unreadable". Not in the mandatory bundle; on the mirror
+    # since 2026-12-18, NCAR the fallback. Pinned from the official TLS
+    # downloads on 2026-10-14 (sha256 of the bytes, extracted size the sum
+    # of member sizes).
     GeogArchive(
         "topo_30s", "topo_30s.tar.bz2", 167515986,
         "c4ce6bac221767e7946fe3e544a97c1fa5b10cc0c5ee02d9fee5319ddc12a51b",
         1884949330, in_mandatory_bundle=False,
-        required_by=(), optional_for=_MESH_ONLY, available_sources=("ncar",),
-        fetch_by_default=False, download_source="ncar", pin_date="2026-10-14"),
+        required_by=(), optional_for=_MESH_ONLY,
+        fetch_by_default=False, pin_date="2026-10-14"),
     # Also the WRF static builder's land use where a namelist.wps names
     # geog_data_res = 'modis_15s' (WPS GEOGRID.TBL.ARW's rel_path for that
     # token; the operational HRRR namelist names it).
@@ -575,26 +609,26 @@ GEOG_ARCHIVES: tuple[GeogArchive, ...] = (
         "modis_landuse_20class_15s", "modis_landuse_20class_15s.tar.bz2", 65224208,
         "9dd85b97221062c9a69ece3fe1dfd964702d516c35ff25cdc06c16aea6411028",
         3732480347, in_mandatory_bundle=False,
-        required_by=(), optional_for=_WRF_AND_MESH, available_sources=("ncar",),
-        fetch_by_default=False, download_source="ncar", pin_date="2026-10-14"),
+        required_by=(), optional_for=_WRF_AND_MESH,
+        fetch_by_default=False, pin_date="2026-10-14"),
     GeogArchive(
         "greenfrac", "greenfrac.tar.bz2", 2377411,
         "38f4d78f386094d73bb384d7bdce99cf5dffb4231b245b6dad8d847fd2a38079",
         37861126, in_mandatory_bundle=False,
-        required_by=(), optional_for=_MESH_ONLY, available_sources=("ncar",),
-        fetch_by_default=False, download_source="ncar", pin_date="2026-10-14"),
+        required_by=(), optional_for=_MESH_ONLY,
+        fetch_by_default=False, pin_date="2026-10-14"),
     GeogArchive(
         "albedo_ncep", "albedo_ncep.tar.bz2", 2074979,
         "d13ad7b44ffaadaf9fab8a731eb0cc9f1db0a2a03e4254a4a3dbe6c7a4d54461",
         37861126, in_mandatory_bundle=False,
-        required_by=(), optional_for=_MESH_ONLY, available_sources=("ncar",),
-        fetch_by_default=False, download_source="ncar", pin_date="2026-10-14"),
+        required_by=(), optional_for=_MESH_ONLY,
+        fetch_by_default=False, pin_date="2026-10-14"),
     GeogArchive(
         "maxsnowalb", "maxsnowalb.tar.bz2", 8886,
         "62267cec1ea4b2b6868d646a27911bf097527e602abfc06c4ce006f1c86d6d1c",
         69404, in_mandatory_bundle=False,
-        required_by=(), optional_for=_MESH_ONLY, available_sources=("ncar",),
-        fetch_by_default=False, download_source="ncar", pin_date="2026-10-14"),
+        required_by=(), optional_for=_MESH_ONLY,
+        fetch_by_default=False, pin_date="2026-10-14"),
     # The other two orographic drag statistics, GEOGRID.TBL.ARW's
     # ``default`` rows (gpuwm/static/orographic.py): orogwd_10m carries
     # VAR/CON/OA1-4/OL1-4 for gwd_opt 1 and 3, varsso_10m the small-scale
@@ -602,7 +636,7 @@ GEOG_ARCHIVES: tuple[GeogArchive, ...] = (
     # HRRR recipe's gwd_opt = 3 and WOOF Global's default suite read
     # orogwd_10m beside orogwd3_10m), so the default fetch stages them or
     # a fresh machine's default run refuses for want of the statistics.
-    # NCAR-only (the mirror does not carry them); pinned from TLS
+    # On the mirror since 2026-12-18 (NCAR the fallback); pinned from TLS
     # downloads from UCAR on 2026-10-06 (development branch).
     GeogArchive(
         "orogwd_10m", "orogwd_10m.tar.bz2", 3332672,
@@ -610,14 +644,13 @@ GEOG_ARCHIVES: tuple[GeogArchive, ...] = (
         46658851,
         ("con", "oa1", "oa2", "oa3", "oa4", "ol1", "ol2", "ol3", "ol4", "var"),
         in_mandatory_bundle=False, required_by=(), optional_for=_WRF_ONLY,
-        available_sources=("ncar",), fetch_by_default=True,
-        download_source="ncar", pin_date="2026-10-06"),
+        fetch_by_default=True, pin_date="2026-10-06"),
     GeogArchive(
         "varsso_10m", "varsso_10m.tar.bz2", 783440,
         "a2420ea9698a30afdb46a82a0c13961ca17603fb11a4e657c973cf2dff95c727",
         6221332, in_mandatory_bundle=False, required_by=(),
-        optional_for=_WRF_ONLY, available_sources=("ncar",),
-        fetch_by_default=True, download_source="ncar", pin_date="2026-10-06"),
+        optional_for=_WRF_ONLY,
+        fetch_by_default=True, pin_date="2026-10-06"),
 )
 
 #: NCAR's "highest resolution mandatory fields" bundle: the fallback
@@ -803,6 +836,76 @@ def resolve_source(source: str | None, bundle: bool) -> str:
                 "--source ncar")
         return "ncar"
     return source if source is not None else "hf"
+
+
+@dataclass(frozen=True)
+class MirrorPin:
+    """One pinned file gpuwm reads from the mirror: its path in the mirror
+    repository, the pin, and the table row that names it."""
+
+    path: str
+    archive_bytes: int
+    archive_sha256: str
+    table: str
+    name: str
+
+
+#: The data tables whose rows may name the mirror, beside GEOG_ARCHIVES.
+MIRROR_URL_TABLES = (
+    "data/table_sources.v1.toml",
+    "data/static_sources/pinned-files.v1.toml",
+    "data/static_sources/static-sources.v1.toml",
+)
+
+
+def _mirror_path(url: str) -> str | None:
+    prefix = HF_MIRROR_BASE_URL + "/"
+    return url[len(prefix):] if isinstance(url, str) and url.startswith(prefix) else None
+
+
+def mirror_pins() -> tuple[MirrorPin, ...]:
+    """Every pinned file a gpuwm row reads from the mirror, one per path.
+
+    The GEOG_ARCHIVES rows that list ``hf``, and every row of the table,
+    pinned-file and static-source tables with a URL on the mirror.  The
+    publisher (tools/publish_geog_mirror.py) republishes exactly these and
+    the publish preflight refuses a release while one is missing.  THE
+    BREAKAGE THIS PREVENTS (2026-12-18): twelve such URLs (the WRF aerosol
+    climatology, the Thompson tables, the 100 m land cover) answered 404 for
+    months, so `gpuwm fetch-tables --wif` had NCAR as its only source and
+    stopped when NCAR refused connections.
+    """
+
+    import tomllib
+
+    pins: list[MirrorPin] = [
+        MirrorPin(a.filename, a.archive_bytes, a.archive_sha256,
+                  "geog_assets.GEOG_ARCHIVES", a.dataset)
+        for a in GEOG_ARCHIVES
+        if a.producer is None and a.filename and "hf" in a.available_sources]
+    here = Path(__file__).resolve().parent
+    for table in MIRROR_URL_TABLES:
+        doc = tomllib.loads((here / table).read_text(encoding="utf-8"))
+        for row in doc.get("source", []):
+            for url in [row.get("url")] + list(row.get("mirrors", [])):
+                path = _mirror_path(url)
+                if path:
+                    pins.append(MirrorPin(path, int(row["bytes"]), row["sha256"],
+                                          table, row.get("filename", "")))
+        for row in doc.get("file", []):
+            for source in row.get("source", []):
+                path = _mirror_path(source.get("url"))
+                if path:
+                    pins.append(MirrorPin(path, int(row["bytes"]), row["sha256"],
+                                          table, row.get("file_name", "")))
+    unique: dict[str, MirrorPin] = {}
+    for pin in pins:
+        first = unique.setdefault(pin.path, pin)
+        if (first.archive_bytes, first.archive_sha256) != (
+                pin.archive_bytes, pin.archive_sha256):
+            raise ValueError(f"{pin.path}: two rows pin it differently "
+                             f"({first.table}, {pin.table})")
+    return tuple(unique.values())
 
 
 def archive_url(filename: str, source: str) -> str:
@@ -2574,6 +2677,7 @@ __all__ = [
     "GEOG_FETCH_MANIFEST_NAME", "GEOG_FETCH_MANIFEST_SCHEMA",
     "GEOG_SOURCES", "GEOG_URL_BASE_ENV", "GeogArchive", "GeogFetchError",
     "HF_MIRROR_BASE_URL", "HF_MIRROR_REPO", "MANDATORY_BUNDLE_BYTES",
+    "MIRROR_URL_TABLES", "MirrorPin", "mirror_pins",
     "MANDATORY_BUNDLE_DATASETS", "MANDATORY_BUNDLE_FILENAME",
     "MANDATORY_BUNDLE_SHA256", "NCAR_BASE_URL", "archive_for",
     "archive_url", "datasets_required_by", "datasets_staged_for", "default_geog_root", "default_geog_consumers",

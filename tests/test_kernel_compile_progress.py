@@ -362,6 +362,7 @@ def _side_by_side(monkeypatch, tmp_path, worker):
     import concurrent.futures
     from types import SimpleNamespace
 
+    from gpuwm import compile_memory
     from gpuwm import kernel_compile_notice as notice
     from gpuwm import warm_kernels
 
@@ -375,8 +376,10 @@ def _side_by_side(monkeypatch, tmp_path, worker):
     monkeypatch.setattr(warm_kernels, "_profile_worker", worker)
 
     class Threads(concurrent.futures.ThreadPoolExecutor):
-        def __init__(self, workers, mp_context=None):
+        def __init__(self, workers, mp_context=None, initializer=None, initargs=()):
             assert mp_context.get_start_method() == "spawn"  # CUDA cannot fork
+            # the profiles' compile pools share one host-memory budget
+            assert initializer is compile_memory.share_between and initargs == (workers,)
             super().__init__(workers)
 
     monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", Threads)

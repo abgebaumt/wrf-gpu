@@ -74,6 +74,16 @@ def _cache_directory(compiler):
     raise ValueError("CuPy has no resolved disk cache directory")
 
 
+def _cupy_cache_key(compiler) -> str:
+    """CuPy's key over its bundled headers: the private function CuPy up to 14.2 offered, else where 14.3 keeps it
+    (gpuwm.kernel_aot.cupy_cache_key; 14.3.0 removed ``_get_cupy_cache_key``)."""
+    legacy = getattr(compiler, "_get_cupy_cache_key", None)
+    if legacy is not None:
+        return str(legacy())
+    from gpuwm.kernel_aot import cupy_cache_key
+    return cupy_cache_key()
+
+
 @lru_cache(maxsize=None)
 def _compile_environment(compiler, arch: str, options: tuple[str, ...]):
     """CuPy's own full-build discriminator and effective target selector."""
@@ -89,7 +99,7 @@ def _compile_environment(compiler, arch: str, options: tuple[str, ...]):
         "nvrtc_version": list(version),
         "nvrtc_banner": banner,
         "target": list(target),
-        "cupy_cache_key": str(compiler._get_cupy_cache_key()),
+        "cupy_cache_key": _cupy_cache_key(compiler),
         "compiler_sha256": hashlib.sha256(compiler_source).hexdigest(),
     }
 

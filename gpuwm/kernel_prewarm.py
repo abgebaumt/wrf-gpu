@@ -411,6 +411,28 @@ def _variant_jobs(experiment, modules):
                             + MYNN_COLUMN_MASS_DEFINE)
                     tiers.extend([mass, *(mass + shape_defines(name, FUNCTIONS[name][0], shape)
                                           for shape in shapes)])
+                if (name == "mynn_pbl"
+                        and int(getattr(run, "bl_pbl_physics", 0) or 0) == 5
+                        and getattr(run, "mynn_fill_heat_once", False) is True
+                        and (getattr(run, "bl_mynn_version", "wrf_461") == "gsd_41"
+                             or (getattr(run, "bl_mynn_version", "wrf_461") == "wrf_461"
+                                 and getattr(run, "mynn_fixes_v61", False) is not True))):
+                    # Correct-mode MY3 compiles the tendency kernel (a shaped
+                    # function) with its define, after the launcher's own
+                    # (gpuwm/core/mynn_pbl_gpu.py mynn_pbl_kernel).  A wrf_461
+                    # run with the v6.1 fixes loads it from mynn_pbl_v61,
+                    # which is not pre-warmed.
+                    from gpuwm.core import regional_speed
+                    from gpuwm.core.mynn_pbl_gpu import (MYNN_COLUMN_MASS_DEFINE,
+                                                         MYNN_FILL_HEAT_ONCE_DEFINE)
+                    gsd41 = getattr(run, "bl_mynn_version", "wrf_461") == "gsd_41"
+                    fill = (defines
+                            + ((("MYNN_FAST_MATH", 1),) if regional_speed.fast_libm_enabled() else ())
+                            + (MYNN_COLUMN_MASS_DEFINE
+                               if gsd41 and getattr(run, "mynn_column_mass", False) is True else ())
+                            + MYNN_FILL_HEAT_ONCE_DEFINE)
+                    tiers.extend(fill + shape_defines(name, FUNCTIONS[name][0], shape)
+                                 for shape in shapes)
             for tier in tiers:
                 if (name, tier) in seen:
                     continue

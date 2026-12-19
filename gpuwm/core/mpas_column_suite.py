@@ -2398,8 +2398,9 @@ def _seed_gfs_surface_from_start(path, fields, ncol, *, cells=None, nmesh=None) 
     the init's soil, and from 1 h on the host's own; land-mean snow on the maps jumped 36.0 -> 73.3 kg m-2 between
     0 h and 1 h while the model's snow never jumped."""
     from netCDF4 import Dataset
+    from gpuwm.io.netcdf_serialization import netcdf4_session
     idx = None if cells is None else np.asarray(cells, dtype=np.int64).reshape(-1)
-    with Dataset(path) as d:
+    with netcdf4_session(), Dataset(path) as d:
         d.set_auto_mask(False)
         names = d.variables
 

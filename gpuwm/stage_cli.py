@@ -911,8 +911,12 @@ def devices_flags(layout: str, *, options=None):
     The tree runner reads ``domains`` (which grids run split) from the same
     table; the single-domain runner refuses a ``domains`` list that leaves its
     one grid out.
+
+    ``None`` means no table was given.  A one-card table is passed on like any
+    other: dropped here, ``--devices-table '{"count": 1}'`` on a case file that
+    names a split ran the split without a word (through 3.0.17).
     """
-    if options is None or not options.enabled:
+    if options is None:
         return []
     return ["--devices-table", json.dumps(options.to_mapping(), sort_keys=True)]
 
@@ -957,7 +961,8 @@ def sim_command(bundle: dict, *, experiment_config: Path,
                 render_dir: Path | None = None,
                 tiles=None, stream_init: str | None = None, devices: int | None = None, devices_options=None,
                 simulated_radar=None, edge_hold=None,
-                memory_gate: bool = True) -> list[str]:
+                memory_gate: bool = True,
+                keep_checkpoints: int | None = None) -> list[str]:
     """The exact runner command this prepared tree needs.
 
     This is the seam's published boundary.  ``gpuwm sim
@@ -1005,6 +1010,8 @@ def sim_command(bundle: dict, *, experiment_config: Path,
         render_flags += ["--render-dir", str(render_dir)]
     # Only when asked, so an ordinary command is the one it always was.
     gate_flags = [] if memory_gate else ["--no-memory-gate"]
+    if keep_checkpoints is not None:
+        gate_flags += ["--keep-checkpoints", str(int(keep_checkpoints))]
     config = Path(experiment_config)
     if layout == "tree":
         digests = tree_digests(bundle, config)
@@ -1286,7 +1293,8 @@ def sim_main(args) -> int:
                 getattr(args, "devices_table", None)),
             simulated_radar=getattr(args, "simulated_radar_table", None),
             stream_init=getattr(args, "stream_init", None),
-            memory_gate=not getattr(args, "no_memory_gate", False))
+            memory_gate=not getattr(args, "no_memory_gate", False),
+            keep_checkpoints=getattr(args, "keep_checkpoints", None))
         if not getattr(args, "print_command", False):
             outdir = claim_run_dir(args, bundle, claim=True)
             command[command.index("--outdir") + 1] = str(outdir)
@@ -1509,6 +1517,8 @@ def register_cli(subparsers) -> None:
                           "an upper bound and the card's own allocation then "
                           "decides; a model state too big to build at all is "
                           "still refused")
+    from gpuwm.checkpoint_retention import add_retention_argument
+    add_retention_argument(sim)
     sim.add_argument("--io-mode", default="history", choices=("history",),
                      dest="io_mode",
                      help="history output (the only mode this seam "

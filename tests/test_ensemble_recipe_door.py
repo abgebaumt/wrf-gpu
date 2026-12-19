@@ -2301,7 +2301,8 @@ def test_members_step_on_their_chained_heads_before_their_preparations_seal(
                                  "schema": "gpuwm.prep-stage.v1", "stage": "prepared_head",
                                  "event": "finished", "label": "Publish prepared head"})
         # The rest of the boundary: sealed only once the forecast is stepping.
-        order.append(("sealed", forecast_started.wait(timeout=10)))
+        # The wait is long because a loaded machine took over 10 s to import the forecast.
+        order.append(("sealed", forecast_started.wait(timeout=120)))
         return {"prepared_root": str(root), "experiment_config": str(config_path),
                 "wps_namelist": str(Path(config_path).with_name("experiment.namelist.wps"))}
 

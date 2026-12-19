@@ -65,6 +65,8 @@ CAMPAIGN_IMPLICIT_RUN_KEYS = {
     "rain_mix6_off": False,
     # Theta relaxed on inflow cells only (experimental): off in every earlier run.
     "relax_theta_inflow_only": False,
+    # The isobaric ground floor (experimental): off in every earlier run.
+    "vinterp_ground_floor": False,
     # The lateral-boundary hydrometeor envelope (fix/door-10): 25 km is the
     # constant every earlier run served with, so it is absent there; any
     # other value (0 serves the linear table) binds.

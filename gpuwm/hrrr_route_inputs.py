@@ -38,7 +38,6 @@ from gpuwm.config import (GRELL_FREITAS_CU_PHYSICS, effective_radt_minutes,
                           radiation_scheme_ids)
 from gpuwm.core.microphysics_transition import PORTED_MP_PHYSICS
 from gpuwm.ingest.hrrr_target import TARGET_DOMAIN_SCHEMA
-from gpuwm.wrf_physics_inventory import EXPORT_USE_THETA_M
 
 #: The route's forcing cadence.  HRRR publishes hourly and the
 #: raw-WPS/raw-runtime contract gates pin the integer 3600 in both
@@ -90,11 +89,12 @@ ROUTE_DEFAULT_PHYSICS_PROFILE = "thompson-mp28-mynn-gsd41-mynn-ruc-rrtmg-legacy-
 #: gpuwm integrates and the stock-WRF namelist beside it.  The route
 #: compares the two parsed files key for key and refuses any other
 #: difference, so they are generated from one renderer with one switch.
-#: ``use_theta_m`` used to be a fourth (0 -> 1).  It is 0 on both halves
-#: now: the engine integrates dry theta, the export the stock arm runs
-#: from holds dry theta (gpuwm.wrf_physics_inventory.EXPORT_USE_THETA_M),
-#: and a stock arm told 1 either stops at WRF's input gate or, on the
-#: older mixed export, reads dry boundary rows as moist theta.
+#: ``use_theta_m`` used to be a fourth (0 -> 1).  Both halves state the
+#: configuration's own value now, 0 unless the TOML selects moist theta:
+#: the export the stock arm runs from is written in the prognostic the run
+#: integrates (gpuwm.wrf_direct, ``USE_THETA_M``), and a stock arm told
+#: anything else either stops at WRF's input gate or, on the older mixed
+#: export, reads boundary rows of one theta as the other.
 #: Under the (4, 4) RRTMG pair the longwave delta collapses -- both
 #: arms run 4 -- and the two stock-only keys stay stock-only for the
 #: same reason: each names a setting the native arm answers in CODE, so
@@ -953,11 +953,13 @@ def render_namelist_input(exp, *, stock: bool = False,
     shortwave = [int(shortwave) for _, shortwave in pairs]
     longwave = ([1 if value == 0 else value for value in native_lw]
                 if stock else native_lw)
-    # Dry theta on both halves: the native one because the engine
-    # integrates it, the stock one because the export it runs from is
-    # written that way and WRF's input gate stops a namelist that
-    # disagrees with its files (EXPORT_USE_THETA_M).
-    theta_m = EXPORT_USE_THETA_M if stock else 0
+    # One theta on both halves, the one the configuration integrates: the
+    # export the stock arm runs from is written in it, and WRF's input gate
+    # stops a namelist that disagrees with its files.  A literal 0 here
+    # refused every ``use_theta_m = 1`` run on this route at the round trip
+    # (WOOF issue 2).  One scalar for the tree, as in WRF
+    # (gpuwm/experiment.py refuses a nest that differs from its parent).
+    theta_m = int(root.run.use_theta_m)
     ghg = " ghg_input                           = 0,\n" if stock else ""
     # STOCK-ONLY, and mandatory there: the mirrored arm has to PRODUCE
     # what the registration scores.  gpuwm evaluates REFL_10CM at output
@@ -1191,6 +1193,13 @@ def render_namelist_input(exp, *, stock: bool = False,
               and int(root.run.bl_mynn_mixlength) != 1) else []),
         *([f" scalar_pblmix                       = {root.run.scalar_pblmix},"]
           if root.run.bl_mynn_version != "gsd_41" and int(root.run.scalar_pblmix) != 0 else []),
+        # WRF &physics bl_mynn_tkeadvect (Registry per-domain logical,
+        # default .false.): MYNN's TKE advection.  Written when the config
+        # turns it on, omitted otherwise so every default emission keeps
+        # its bytes.  Unwritten, a configured true (the rrfs-v1 suites)
+        # was read back as false and the round trip refused the run.
+        *([f" bl_mynn_tkeadvect                   = {_repeated(_logical(True), count)}"]
+          if root.run.bl_mynn_tkeadvect else []),
         f" bldt                                = "
         f"{_column(_f(r.bldt) for r in runs)}",
         f" cu_physics                          = {_column(r.cu_physics for r in runs)}",
@@ -1300,6 +1309,12 @@ def render_namelist_input(exp, *, stock: bool = False,
         "",
         "&dynamics",
         f" use_theta_m                         = {theta_m},",
+        # WRF &dynamics do_avgflx_em (Registry max_domains integer, default
+        # 0): the history-interval mean mass fluxes.  Written when a domain
+        # turns it on, omitted otherwise so every default emission keeps its
+        # bytes.  Unwritten, a configured 1 read back as 0 and was refused.
+        *([f" do_avgflx_em                        = {_column(int(r.do_avgflx_em) for r in runs)}"]
+          if any(int(r.do_avgflx_em) for r in runs) else []),
         f" hybrid_opt                          = "
         f"{exp.vertical.hybrid_opt},",
         f" etac                                = "
@@ -1752,6 +1767,8 @@ ROUTE_FORECAST_TOML_FIELDS: Mapping[str, str] = MappingProxyType({
     # preparation's handover closure reads it.
     "mynn_boulac_down_sign": (
         "gpuwm/core/physics.py, the MYNN mixing-length kernels' ML1 define"),
+    "mynn_fill_heat_once": (
+        "gpuwm/core/physics.py, the MYNN tendency kernel's MY3 define"),
     "mynn_fixes_v61": (
         "gpuwm/core/mynn_pbl_gpu.py, the wrf_461 MYNN column solver"),
     "pbl_boulac_down_sign": (
@@ -2005,8 +2022,14 @@ def verify_round_trip(exp, wps_namelist: Path, namelist_input: Path) -> None:
         **({} if variant is None else {"rrtmg_variant": variant}),
         **({} if compatibility is None
            else {"rrtmg_compatibility": compatibility}))
+    # The [physics_params] set is a fourth fact a WRF namelist cannot
+    # spell, and missing it refused every set on this route: the re-read
+    # declared no set in the process the configuration had bound to one
+    # (gpuwm.physics_params.declare), so `gpuwm go` stopped before the
+    # fetch.  The set acts at forecast time only; the re-read inherits it.
+    from gpuwm.physics_params import with_bound_set
     imported = build_experiment(
-        tomllib.loads(text),
+        with_bound_set(tomllib.loads(text)),
         source=f"round trip of {namelist_input.name}")
     exempt = round_trip_exempt_run_fields()
 

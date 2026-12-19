@@ -967,16 +967,26 @@ fn complete_donor_fields(mapping: &Mapping, mut collection: crate::assemble::Dec
                          names: &[String]) -> Result<crate::assemble::DecodedCollection> {
     use crate::derive::{CanonicalField, evaluate_derivation};
     use rayon::prelude::*;
-    let keys: Vec<_> = collection.source_cycles.keys().cloned().collect();
-    let values: Vec<Result<Vec<crate::assemble::DirectValue>>> = crate::threads::install(|| keys.par_iter().map(|key| {
+    // Each valid time's decoded values are MOVED into its completion, not
+    // copied: a companion holds the whole CONUS grid of every level it
+    // carries, and the copy cost seconds of every REFS member valid time.
+    let mut by_key: BTreeMap<crate::assemble::TimeKey, Vec<crate::assemble::DirectValue>> =
+        collection.source_cycles.keys().map(|key| (key.clone(), Vec::new())).collect();
+    for ((time, member, _name), value) in std::mem::take(&mut collection.direct) {
+        if let Some(group) = by_key.get_mut(&(time, member)) {
+            group.push(value);
+        }
+    }
+    let groups: Vec<(crate::assemble::TimeKey, Vec<crate::assemble::DirectValue>)> = by_key.into_iter().collect();
+    let values: Vec<Result<Vec<crate::assemble::DirectValue>>> = crate::threads::install(|| groups.into_par_iter().map(|(key, group)| {
+        let key = &key;
         let mut available: BTreeMap<String, CanonicalField> = BTreeMap::new();
-        for ((time, member, name), value) in &collection.direct {
-            if *time != key.0 || *member != key.1 { continue; }
-            let spec = mapping.field(name)?;
-            available.insert(name.clone(), CanonicalField {
-                name: name.clone(), units: spec.units_target()?.into(), axes: value.axes.clone(),
-                location: spec.location()?.into(), staggering: spec.staggering().into(), values: value.values.clone(),
-                missing_count: value.missing_count, source_references: value.references.clone() });
+        for value in group {
+            let spec = mapping.field(&value.name)?;
+            available.insert(value.name.clone(), CanonicalField {
+                name: value.name, units: spec.units_target()?.into(), axes: value.axes,
+                location: spec.location()?.into(), staggering: spec.staggering().into(), values: value.values,
+                missing_count: value.missing_count, source_references: value.references });
         }
         let mut pending: BTreeSet<_> = mapping.fields()?.into_iter()
             .filter(|field| field.derivation().is_some() && !available.contains_key(&field.name))
@@ -1967,6 +1977,47 @@ mod tests {
                                "fields": [{extended}]}}}}}}"#,
             zeros = "0".repeat(64)
         )
+    }
+
+    #[test]
+    fn a_donor_completion_moves_each_decoded_array_and_keeps_its_values() {
+        // Breakage it prevents: the completion copied every decoded donor
+        // array, so a REFS member composed with its companion's condensate
+        // copied the companion's whole 3 km CONUS grid at every level (seven
+        // gigabytes) on each valid time before keeping a few levels of it.
+        let mapping = Mapping::load(&write("mv1.json", &companion_mapping("pressure", ""))).unwrap();
+        let time = chrono::NaiveDate::from_ymd_opt(2026, 12, 17).unwrap().and_hms_opt(18, 0, 0).unwrap();
+        let values = ndarray::ArrayD::from_shape_vec(
+            ndarray::IxDyn(&[2, 3, 4]), (0..24).map(|v| f64::from(v) * 0.25 + 200.0).collect()).unwrap();
+        let expected = values.clone();
+        let pointer = values.as_ptr();
+        let mut collection = crate::assemble::DecodedCollection {
+            latitude: vec![30.0, 31.0, 32.0],
+            longitude: vec![-80.0, -79.0, -78.0, -77.0],
+            vertical_values: vec![50000.0, 85000.0],
+            direct: BTreeMap::new(),
+            source_cycles: BTreeMap::new(),
+            grid_fingerprint: String::new(),
+            hybrid_a: Vec::new(),
+            hybrid_b: Vec::new(),
+            original_pressure_hpa: None,
+        };
+        collection.source_cycles.insert((time, None), time);
+        collection.direct.insert((time, None, "air_temperature".to_owned()), crate::assemble::DirectValue {
+            name: "air_temperature".to_owned(),
+            valid_time: time,
+            member: None,
+            source_cycle: time,
+            axes: vec!["vertical".to_owned(), "y".to_owned(), "x".to_owned()],
+            values,
+            missing_count: 0,
+            references: vec!["companion.grib2:3".to_owned()],
+        });
+        let completed = complete_donor_fields(&mapping, collection, &["air_temperature".to_owned()]).unwrap();
+        let value = &completed.direct[&(time, None, "air_temperature".to_owned())];
+        assert_eq!(value.values, expected);
+        assert_eq!(value.references, vec!["companion.grib2:3".to_owned()]);
+        assert_eq!(value.values.as_ptr(), pointer, "the completion copied the decoded array");
     }
 
     #[test]

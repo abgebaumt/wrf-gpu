@@ -40,7 +40,9 @@ use their logical positions in `ids`.
 A prepared bundle binds its experiment TOML byte for byte, so a split for an
 existing bundle travels beside it: `gpuwm sim PREPARED --devices-table JSON`
 takes the table as JSON (for example `{"count": 2, "ids": [0, 1]}`), for a
-single domain or a tree. Neither relay changes the restart identity.
+single domain or a tree. It replaces the case file's whole table, so
+`'{"count": 1}'` runs a case that names a split on one card. Neither relay
+changes the restart identity.
 
 ## Nested trees
 
@@ -88,13 +90,39 @@ split through `gpuwm sim PREPARED --devices-table JSON`, as a single domain does
 List the grids active at initialization in `domains` to leave delayed grids
 resident on the lead card.
 
-### Uneven cut (experimental)
+### How a split nest is cut beside its parents
+
+With no `shares`, the axis is cut so that every slab computes the same width
+(see "Halo and seam"), and that cut is kept whenever it fits every card. The
+resident parents of a tree live on the first card in `ids`, so an even slab
+beside them can be too much for that card while another has room. Then the
+split grids are cut by the memory left on each card instead. `gpuwm check`,
+the `gpuwm go` gate and the run's own admission use the same rule; each prints
+what the even cut needs, what each card has left and the shares it chose:
+
+```text
+[devices] d04: the even cut needs 80.24 GiB on card 0 (72.50 GiB left after the resident grids), 80.21 GiB on card 1 (94.49 GiB left after the resident grids); cut by the memory left on each card: shares = [43.0, 57.0]
+```
+
+The run uses the cut it was admitted at. A nest born during the run reads the
+free memory of each card again just before its birth, keeps the admitted cut
+if it fits, and is cut again by the same rule if it does not. The receipt
+names the shares in `devices.admission.fitted_shares`, and a cut fitted at the
+birth in `devices.admission.birth_cuts`. The forecast is refused, before it
+starts, when no cut of this kind fits. `shares` you name, a `grid` that splits
+both axes and a split over several hosts keep the cut you gave.
+
+`gpuwm check` reads the configuration, not the terrain. Over steep ground the
+run can take six acoustic substeps where the configuration says four, which
+widens the halo and raised the price of the 1505 × 1135 × 118 nest above by
+0.3 GiB a card; leave that much room before relying on a check that only just
+fits.
+
+### Uneven cut by hand (experimental)
 
 `shares` lists the relative width of each slab along the one split axis, in
-rank order. It is opt-in, and without it the axis is cut so that every slab
-computes the same width (see "Halo and seam"). When the resident parents of a
-tree live on the first card, a smaller first share moves nest columns off
-that card:
+rank order. A smaller first share moves nest columns off the card that also
+holds the parents:
 
 ```toml
 [devices]
@@ -191,10 +219,10 @@ the supervisor does not mistake a birth of several minutes for a stalled
 worker. Once the tree integrates, every domain step in `progress.jsonl` counts
 as a sign of life. One outer step of a deep tree can take minutes: one 45 s
 step of a 9 km parent is 45 steps of a 200 m nest. A worker that writes
-nothing is still stopped. `gpuwm go` on an ERA5 case file refuses a
-time-triggered nest during preparation, because the ERA5-direct
-prepared-cache route does not implement spawn-triggered nests. Use
-`gpuwm run` for such a file.
+nothing is still stopped. `gpuwm go` prepares a time-triggered nest from HRRR.
+With ERA5 or GFS as the source it refuses one before the forecast, because
+those prepared-cache routes do not implement spawn-triggered nests. Use
+`gpuwm run` with `[case_data]` for such a case.
 
 ## Halo and seam
 
@@ -381,9 +409,9 @@ template on the first card. Host pricing includes the pinned store, geography,
 retained forcing tables, and explicit host staging buffers. Before preparation,
 the host carrier census is a conservative bound; at the forecast stage the
 prepared store supplies its actual array inventory. On a tree, each split grid
-is priced that way, each resident grid as a resident domain on the first card,
+is priced that way, the resident grids together as one tree on the first card,
 and each card shares one device context and kernel-local backing allocation
-across grids. The resulting totals are compared with each card's free memory.
+across grids. Each card is priced on its own shader count. The resulting totals are compared with each card's free memory.
 
 `gpuwm check CONFIG --devices N` prices the run split into `N` slabs and prints
 every card's envelope and the host store before a run. `gpuwm check` on a config
@@ -551,13 +579,20 @@ with a 200 m nest born at 16Z.
 | --- | --- | --- |
 | Same answer through `gpuwm run` | 303 × 273 × 118 at 3 km, 720 steps of 15 s, full physics, strict numerics, one card against `[devices] count = 2` | All 80 history fields identical, and the four hourly files equal as whole files |
 | A nest born split, one hour | 200 m nest 1505 × 1135 × 118 (201.6 M cells) born at 16Z under the resident tree on card 0, split `shares = [0.42, 0.58]` over two cards, default numerics, 3600 steps of 1 s | Median 1.465 s per nest step, mean 1.561 s; the whole tree ran at 1.62 s wall per model second. Pool high water 85.2 and 87.6 GiB. `transport = "auto"` chose peer copies |
-| Even cut, two cards | the same nest, even cut, 135 steps | Median 1.324 s per nest step, 10% faster than the 0.42 / 0.58 cut. Peaks 86,196 and 69,981 MiB, so the even cut fits these cards although `gpuwm check` refuses it (113.36 GiB on card 0) |
+| Even cut, two cards | the same nest, even cut, 135 steps | Median 1.324 s per nest step, 10% faster than the 0.42 / 0.58 cut. Peaks 86,196 and 69,981 MiB, so the even cut fits these cards although that version's `gpuwm check` refused it (113.36 GiB on card 0) |
 | Four cards | the same nest, `grid = "1x4"`, `shares = [0.16, 0.28, 0.28, 0.28]`, 135 steps | Median 0.864 s per nest step, 1.53 times the even two-card cut. Another job shared two of the cards |
 | Same answer across cuts | the same nest, default numerics, two cards even against four cards 1x4 | Every nest field in the frames at birth and 90 s later is identical, and the files are equal as whole files. The 0.42 / 0.58 cut writes the same birth frame. `transport = "staged"` gives the same bytes as peer copies, at the same speed (1.321 s) |
-| Memory estimate against use | the same run | `gpuwm check` prices the two cards at 102.05 and 91.71 GiB and refuses card 0 on a 94.4 GiB budget. The run's pools held 85.2 and 87.6 GiB, of which 61.8 and 64.1 GiB were in use. One card would need 181.22 GiB |
+| Memory estimate against use | the same run | That version's `gpuwm check` priced the two cards at 102.05 and 91.71 GiB and refused card 0 on a 94.4 GiB budget. The run's pools held 85.2 and 87.6 GiB, of which 61.8 and 64.1 GiB were in use. One card would need 181.22 GiB |
 
-At the nest's birth each card's free memory is checked against its estimate,
-and the birth is refused if another process holds the difference.
+A later run of the same nest named no `shares`, on two of the same cards, with
+a development build of 3.0.18 and default numerics through `gpuwm run`. The
+memory gate admitted it at shares 43 / 57 (92.17 and 90.26 GiB priced, 94.48
+and 94.49 GiB free), and the nest was born at that cut and ran its 180 steps of
+1 s at a median 1.402 s. Peaks were 80,753 and 78,085 MiB.
+
+At the nest's birth each card's free memory is checked against its estimate.
+If another process has taken the difference, a nest with no `shares` is cut
+again to what is free, and the birth is refused when that does not fit either.
 
 ## Radiation
 

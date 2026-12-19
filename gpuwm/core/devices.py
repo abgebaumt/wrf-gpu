@@ -120,9 +120,10 @@ class DeviceOptions:
     domains: tuple[int, ...] | None = None
     #: EXPERIMENTAL, opt-in: relative widths of the slabs along the one split
     #: axis, in rank order (``[2, 3]`` gives the first card two fifths of the
-    #: columns).  Absent, the axis is cut as evenly as the division allows.
-    #: For a tree whose resident grids live on the first card, a smaller first
-    #: share moves split columns off the card that also carries the parents.
+    #: columns).  Absent, the axis is cut as evenly as the division allows,
+    #: except in a tree whose even cut does not fit beside the resident grids
+    #: on the first card: that split is cut by the memory left on each card
+    #: (:func:`fit_split_cut`).
     shares: tuple[float, ...] | None = None
     #: EXPERIMENTAL, opt-in: ``((host, (card, ...)), ...)``, the ranks on
     #: several machines (gpuwm.core.multihost).  Absent: one machine.
@@ -367,6 +368,97 @@ class DeviceOptions:
 #: The one-card contract, as one shared object.  An experiment that never
 #: mentions ``[devices]`` carries THIS.
 DEVICES_OFF = DeviceOptions()
+
+
+def fit_split_cut(options: "DeviceOptions", *, need_bytes, free_bytes, grid,
+                  start=None, price=None) -> "DeviceOptions":
+    """The cut a split nest takes when ``[devices]`` names no ``shares``.
+
+    The one cut function: ``gpuwm check``, the ``gpuwm go`` gate and a tree
+    run's own admission reach it through
+    :func:`gpuwm.core.devices_memory.fit_tree_cut`, and the birth through
+    :func:`gpuwm.ingest.ranked_spawn.fit_birth_cut`.
+
+    ``need_bytes`` and ``free_bytes`` are ``{card: bytes}``: what the split
+    needs on each card at the cut ``start`` (shares an earlier call returned;
+    ``None``, the even cut) and what each card has left for it after the
+    resident parent domains.  ``grid`` is the ``(gy, gx)`` the split resolves
+    to.  ``price(options)`` gives ``need_bytes`` at another cut and raises
+    :class:`DevicesRefused` for a slab narrower than its halo.
+
+    The cut in hand is kept, byte for byte, whenever it fits every card, when
+    ``options`` carries ``shares`` (the user's), for a two-dimensional split
+    (``shares`` cut one axis) and for a multi-host split.  Otherwise each
+    rank's share of the one split axis is weighted by the memory left on its
+    card (a card carrying several ranks divides it among them), in hundredths.
+    A slab also has a cost that does not shrink with its width (halo, context,
+    kernel backing), so beside parents that fill most of a card the weighted
+    cut can still be over there while another card has room: the two prices in
+    hand then give each card's fixed and per-column cost, and the cut that
+    leaves every card the same fraction over is taken if its own price fits.
+
+    BREAKAGE PREVENTED: the resident parents of a split nest live on the first
+    card, so the even cut asked that card for the parents plus an equal slab.
+    ``gpuwm run`` of the 200 m Kentucky tree (d01-d03 resident, d04 1505 x
+    1135 x 118 split on two 96 GB cards, 3.0.17, 18 Dec 2026) ran 12Z-16Z and
+    was refused at the d04 birth: "d04 spawn on card 0 needs 80.24 GiB and
+    only 76.55 GiB is free" (fast numerics; strict 79.09 / 78.48) while card 1
+    had about 94 GiB free.
+    """
+    if options.shares is not None or options.count < 2 or options.hosts is not None:
+        return options
+    if min(int(grid[0]), int(grid[1])) > 1:
+        return options
+
+    def fits(need):
+        return all(int(free_bytes[card]) >= int(size) for card, size in need.items())
+
+    from dataclasses import replace as _replace
+    ids = tuple(options.device_ids())
+
+    def cut(left):
+        """Shares in hundredths from what each card can take, split among its ranks."""
+        each = [max(0.0, float(left[card])) / ids.count(card) for card in ids]
+        total = sum(each)
+        if total <= 0:
+            return None
+        return tuple(float(max(1, int(round(100.0 * value / total)))) for value in each)
+
+    held = options if start is None else _replace(options, shares=tuple(start))
+    if fits(need_bytes):
+        return held
+    weighted = cut(free_bytes)
+    if weighted is None or (len(set(weighted)) == 1 and start is None):
+        return held
+    fitted = _replace(options, shares=weighted)
+    if price is None:
+        return fitted
+    try:
+        need = price(fitted)
+        if fits(need):
+            return fitted
+        before = start or (1.0,) * len(ids)
+        share = {card: [sum(w for w, at in zip(shares, ids) if at == card) / sum(shares)
+                        for shares in (before, weighted)] for card in need}
+        room = {}
+        for card, (was, now) in share.items():
+            if was == now:
+                return fitted
+            each = (int(need_bytes[card]) - int(need[card])) / (was - now)
+            if each <= 0:
+                return fitted
+            room[card] = (int(free_bytes[card]) - (int(need[card]) - each * now)) / each
+        solved = cut(room)
+        if solved is not None and solved != weighted:
+            solved = _replace(options, shares=solved)
+            if fits(price(solved)):
+                return solved
+    except DevicesRefused:
+        # A card with next to nothing left asks for a slab narrower than its
+        # halo: no cut helps, and the caller refuses the one in hand by its
+        # own figures.
+        return held
+    return fitted
 
 
 def identity_payload_entry(options: "DeviceOptions | None") -> dict:
@@ -661,6 +753,7 @@ def probe_devices():
             + completed.stderr.strip())
     return json.loads(completed.stdout)
 
+__all__ += ["fit_split_cut"]
 __all__ += ["DevicesRefused", "validate_device_road", "refuse_unrouted_devices",
             "validate_device_count", "override_device_count", "override_hosts", "probe_devices",
             "validate_tree_devices"]

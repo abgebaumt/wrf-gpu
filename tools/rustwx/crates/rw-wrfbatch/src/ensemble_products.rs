@@ -147,7 +147,10 @@ fn threshold_display(field: &str, threshold: f64, units: &str) -> (String, Strin
     if field == "temperature2_cold" {
         return (format!("{:.1}", threshold - 273.15), "C".into());
     }
-    (format!("{}", threshold as f32), units.into())
+    // In the spelling the header prints units in (data/units.json): "15 m/s", "75 m²/s²", "1 mm/h".
+    // THE BREAKAGE THIS CLOSES (3.0.18 header lane, 17 Dec 2026): a probability title printed the lane's spelling,
+    // "Probability of wind gust >= 15 m s-1", "... freezing rain rate >= 1 mm h-1", beside maps that print m/s.
+    (format!("{}", threshold as f32), rustwx_render::chrome_plan::display_units(units))
 }
 
 /// The word a map title uses for an ensemble statistic. "pmm" is a code, not a word a reader knows (an
@@ -1115,6 +1118,7 @@ pub fn render(path: &Path, out: &Path, fields: &[String], domain: &str,
                         if is_rain_amount(&field) { legend.mode = style.legend_mode; }
                         (shared_scale.clone().unwrap_or_else(|| style.scale.clone()), style.display_units.clone())
                     } else { (if units == "1" { scales::probability_scale() } else { scales::spread_scale(100.0) }, units.clone()) };
+                    let display_units = stamp_units(&display_units);
                     let part_slug = format!("{slug}_member_{}", member + 1);
                     let (label, family) = member_titles.get(member).cloned().unwrap_or((None, None));
                     let title = stamp_title_words(member, &short_words, label.as_deref());
@@ -1174,7 +1178,7 @@ pub fn render(path: &Path, out: &Path, fields: &[String], domain: &str,
                     data: (0..ny * nx).map(|cell| if counts[cell] != members as f32 { f32::NAN }
                         else { ((masks[(index * words + member / 64) * ny * nx + cell] >> (member % 64)) & 1) as f32 }).collect(),
                     levels: vec![0.5], color: crate::annotate::parse_color(&paintball_line_color(member)),
-                    width: 2, labels: false, show_extrema: false, pattern: Default::default(), major_every: None, major_width: None,
+                    width: 2, labels: false, show_extrema: false, pattern: Default::default(), major_every: None, major_width: None, rules: None,
                 }).collect();
                 let slug = format!("ens_{contour_product}_{}_{}_{}", safe_component(&field, "field"), comparison, safe_component(&threshold_label, "threshold"));
                 let key_labels: Vec<String> = member_stamp_identities(&file, &format!("{field}_members"), members)
@@ -1626,6 +1630,13 @@ fn stamp_title_words(member: usize, words: &str, member_label: Option<&str>) -> 
     }
 }
 
+/// The units a postage stamp's colour bar names, in the spelling every map header prints them in ("°F", "m²/s²",
+/// "mm/h"). THE BREAKAGE THIS CLOSES (3.0.18 header lane, 17 Dec 2026): the stamps drew the lane's spelling over their
+/// bars, "degF", "m2 s-2", "mm h-1", beside full-size maps of the same field titled in °F, m²/s² and mm/h.
+fn stamp_units(display_units: &str) -> String {
+    rustwx_render::chrome_plan::fixed_display_units(display_units)
+}
+
 /// The title of one postage stamp. The units stand on the stamp's own colour bar; in the title they pushed
 /// "Member 10 composite reflectivity (dBZ)" past the 480 px stamp and the title was cut.
 #[cfg(test)]
@@ -1781,6 +1792,44 @@ mod title_tests {
         }
         assert_eq!(threshold_display("temperature2_cold", 277.59000396728516, "K"), ("4.4".to_string(), "C".to_string()));
         assert_eq!(threshold_display("temperature2", 308.15, "K"), ("308.15".to_string(), "K".to_string()));
+    }
+
+    #[test]
+    fn an_ensemble_title_never_prints_a_lanes_unit_spelling() {
+        // Every field the ensemble threshold table carries (gpuwm/ensemble/batch_products.py PRODUCT_THRESHOLDS), in
+        // the units it stores: each statistic title, as the header composes it, and each threshold, name their units
+        // in the display spelling. 3.0.17 printed "Ensemble max freezing rain rate (mm h-1)", "Probability of wind
+        // gust >= 15 m s-1", "... updraft helicity >= 75 m2 s-2".
+        use rustwx_render::chrome_plan::{PlanHeaderText, display_units};
+        let lane_only = [" s-1", " h-1", " s-2", "m2 ", "kg-1", "m-2"];
+        let valid = "2026-12-14_18:00:00";
+        for (field, units, threshold) in [
+            ("wind10", "m s-1", 10.0), ("gust", "m s-1", 15.0), ("refl", "dBZ", 35.0), ("temperature2", "K", 273.15),
+            ("dewpoint2", "K", 293.15), ("uh", "m2 s-2", 75.0), ("uh01", "m2 s-2", 10.0), ("uh02", "m2 s-2", 25.0),
+            ("uh03", "m2 s-2", 25.0), ("humidity2", "%", 15.0), ("visibility", "m", 1000.0),
+            ("temperature2_below_freezing", "K", 273.15), ("freezing_rain_rate", "mm h-1", 1.0),
+            ("freezing_rain_total", "mm", 1.0), ("ice_accretion", "mm", 6.35), ("qpf_1h", "mm", 12.7),
+            ("rain_total", "mm", 25.4), ("snow_nbm_total", "mm", 101.6), ("ice_pellets_total", "mm", 6.35),
+        ] {
+            let (number, spelled) = threshold_display(field, threshold, units);
+            let probability = point_probability_plane(field, ">=", &number, &spelled, &[]).0;
+            assert!(lane_only.iter().all(|raw| !probability.contains(raw)), "{field}: {probability:?}");
+            if let Some(style) = field_style(field, units) {
+                let stamp = stamp_units(&style.display_units);
+                assert!(lane_only.iter().all(|raw| !format!("{stamp} ").contains(raw)) && stamp != "degF",
+                        "{field}: a postage stamp's bar names {stamp:?}");
+                let (words, _) = field_words(field, valid, None);
+                for kind in ["mean", "spread", "max", "min", "pmm"] {
+                    let title = statistic_title(kind, &words, &style.display_units);
+                    let drawn = PlanHeaderText::compose(Some(&title), Some(style.display_units.as_str()), Some("Valid Mon 14 Dec 18Z"),
+                                                     None, None).title;
+                    assert!(lane_only.iter().all(|raw| !drawn.contains(raw)), "{field}: {drawn:?}");
+                }
+            }
+        }
+        assert_eq!(threshold_display("gust", 15.0, "m s-1"), ("15".to_string(), "m/s".to_string()));
+        assert_eq!(threshold_display("freezing_rain_rate", 1.0, "mm h-1"), ("1".to_string(), "mm/h".to_string()));
+        assert_eq!(threshold_display("uh", 75.0, "m2 s-2"), ("75".to_string(), display_units("m2 s-2")));
     }
 
     #[test]

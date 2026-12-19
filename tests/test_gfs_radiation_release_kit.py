@@ -12,7 +12,8 @@ from gpuwm.core import gfs_radiation_fix as grf
 
 # Re-pinned at the GFS v17 fold (1 Dec 2026): record_module beside the compile (kernel manifest) moved the
 # file; the radiation twin is re-pinned to the same bytes (gpuwm/ad/gfs_v17/radiation/twin.py).
-PINNED_GFS_RADIATION_PY_SHA256 = "925ace742ceb944a5458b3708cc31dfad5565df6916883f3764faedac7d315d7"
+# 3.0.18: the two table readers take the process-wide netCDF4 lock; the arithmetic is unchanged.
+PINNED_GFS_RADIATION_PY_SHA256 = "64419b451962121dde345e9e251eb0f15e8d94ac478f7e36fe570fdfdd29a2b5"
 
 
 def _sha256(path: Path) -> str:

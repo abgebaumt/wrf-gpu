@@ -53,10 +53,13 @@ def prepare(state,cfg,atmosphere):
     zero=s('solar_input_qv')
     n=cfg.nx*cfg.ny
     fqi,fqs=legacy_cloud_fraction_flags(cfg.mp_physics)
-    qv=state.qv if state.qv is not None else zero[:cfg.nz]
-    qc=state.qc if state.qc is not None else zero[:cfg.nz]
-    qi=state.qi if state.qi is not None else zero[:cfg.nz]
-    qs=state.qs if state.qs is not None else zero[:cfg.nz]
+    # A state allocates only its scheme's species (Kessler: qv, qc and qr), so
+    # an absent carrier is zero here, as update() reads it; WRF's solar_diag
+    # takes ice and snow only under f_qi/f_qs (phys/module_diag_solar.F).
+    def mass(k):
+        value=getattr(state,k,None)
+        return zero[:cfg.nz] if value is None else value
+    qv,qc,qi,qs=(mass(k) for k in ('qv','qc','qi','qs'))
     # phy_prep precedes radiation, surface and transport, so hold its EOS
     # density and layer depth until the diagnostics driver at solve end.
     cl=s('solar_input_cldfrac3d')[:cfg.nz]

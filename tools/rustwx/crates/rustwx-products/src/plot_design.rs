@@ -532,6 +532,12 @@ pub fn row_contour_layer(
     let (lat, lon) = (&grid.lat_deg, &grid.lon_deg);
     layer.levels = range_step(row.levels.0, row.levels.1, row.levels.2);
     layer.major_every = row.major_every;
+    // The row is a whole-globe chart's own: which levels it draws and labels does not depend on the map's scale.
+    if let Some(rules) = layer.rules.as_mut() {
+        rules.label_all_up_to = 0;
+        rules.halve_below_km = [0, 0];
+        rules.wide_every = 1;
+    }
     if layer.data.len() != nx * ny || lat.len() != nx * ny || lon.len() != nx * ny {
         return Some(layer);
     }
@@ -1093,6 +1099,90 @@ pub fn operational_contour_units(selector: FieldSelector) -> (f32, String) {
     }
 }
 
+/// One pressure level's height contours, in dam.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeightContours {
+    pub level_hpa: u16,
+    /// First level, last level and interval; both ends drawn.
+    pub levels: (f64, f64, f64),
+    /// Every n-th level from the first is a heavier line, and the one labelled where the map shows many lines.
+    pub major_every: usize,
+    /// Half the interval on a map whose shorter side shows less ground than the first, in kilometres, a quarter below the
+    /// second.
+    pub halve_below_km: [u32; 2],
+    /// On a wide map, the whole globe above all, every n-th level is drawn; 1 keeps the interval there.
+    pub wide_every: usize,
+    /// The width of the lines and of the heavier lines on a wide map, in pixels.
+    pub wide_widths: (u32, u32),
+}
+
+/// The height contours of every pressure level a map draws them on: one row a level.
+///
+/// 700, 850 and 925 hPa every 3 dam, as on US analyses, 1.5 dam on a map under 800 km across (3 dam draws one line
+/// there on a flat day, and 1.5 clutters a wider storm map) and 0.75 dam on a small area; 600 hPa and above every
+/// 6 dam, which draws several on a region. The level and the view decide the interval and the hour's heights never do,
+/// so a loop has one interval whichever worker draws which hour. On a wide map every row is 6 dam: at 3 dam the deep
+/// lows of a global map are solid black, and lines heavier than 1 and 2 pixels blacken the jets at 500 hPa and above.
+/// Each first level puts a 3 dam row's heavier lines on multiples of 6 dam, 12 when wide.
+pub const HEIGHT_CONTOURS: &[HeightContours] = &[
+    HeightContours { level_hpa: 200, levels: (1020.0, 1320.0, 6.0), major_every: 2, halve_below_km: [400, 150], wide_every: 1, wide_widths: (1, 2) },
+    HeightContours { level_hpa: 250, levels: (900.0, 1200.0, 6.0), major_every: 2, halve_below_km: [400, 150], wide_every: 1, wide_widths: (1, 2) },
+    HeightContours { level_hpa: 300, levels: (700.0, 1096.0, 6.0), major_every: 2, halve_below_km: [400, 150], wide_every: 1, wide_widths: (1, 2) },
+    HeightContours { level_hpa: 500, levels: (450.0, 648.0, 6.0), major_every: 2, halve_below_km: [400, 150], wide_every: 1, wide_widths: (1, 2) },
+    // 600 hPa stands near 4,200 m: 330-510 dam covers the polar winter to the tropics.
+    HeightContours { level_hpa: 600, levels: (330.0, 510.0, 6.0), major_every: 2, halve_below_km: [400, 150], wide_every: 1, wide_widths: (1, 2) },
+    HeightContours { level_hpa: 700, levels: (96.0, 402.0, 3.0), major_every: 2, halve_below_km: [800, 350], wide_every: 2, wide_widths: (2, 2) },
+    HeightContours { level_hpa: 850, levels: (0.0, 201.0, 3.0), major_every: 2, halve_below_km: [800, 350], wide_every: 2, wide_widths: (2, 2) },
+    // 925 hPa stands near 750 m, and below sea level in the deepest lows: from -36 dam.
+    HeightContours { level_hpa: 925, levels: (-36.0, 120.0, 3.0), major_every: 2, halve_below_km: [800, 350], wide_every: 2, wide_widths: (2, 2) },
+];
+
+/// How every pressure level's height lines are drawn: heavier than the 1 px coast and border lines, cased (but on a
+/// wide map, where casings hide a jet's colours), and never without a label.
+const HEIGHT_LINE_WIDTH: u32 = 2;
+const HEIGHT_MAJOR_LINE_WIDTH: u32 = 3;
+const HEIGHT_LINE_RULES: rustwx_render::ContourRules = rustwx_render::ContourRules {
+    casing_px: 1,
+    halve_below_km: [0, 0],
+    // A heavier line, its casings and a pixel of clear map.
+    min_gap_px: 6,
+    label_all_up_to: 8,
+    always_label: true,
+    min_ring_px: 12,
+    // A 3 km map of the contiguous US is 3,200 km on its shorter side, the globe 20,000.
+    wide_from_km: 4500,
+    wide_every: 1,
+    wide_widths: (1, 2),
+};
+
+/// The speed of the key wind arrow, in knots, by the wind's level: the first row whose pressure is at or under the
+/// wind's. A fixed speed a level, so that one length of arrow is one speed on every hour of a loop, whichever worker
+/// draws it, and on every run of the level.
+pub const WIND_ARROW_KEYS_KT: &[(u16, f64)] = &[(800, 30.0), (550, 50.0), (400, 75.0), (0, 100.0)];
+/// The key for the wind at 10 m and every other height over the ground.
+pub const SURFACE_WIND_ARROW_KEY_KT: f64 = 20.0;
+
+/// The key wind arrow's speed for a wind at `vertical`, in knots.
+pub fn wind_arrow_key_kt(vertical: rustwx_core::VerticalSelector) -> f64 {
+    match vertical {
+        rustwx_core::VerticalSelector::IsobaricHpa(level) => WIND_ARROW_KEYS_KT
+            .iter()
+            .find(|(from, _)| level >= *from)
+            .map_or(SURFACE_WIND_ARROW_KEY_KT, |(_, kt)| *kt),
+        _ => SURFACE_WIND_ARROW_KEY_KT,
+    }
+}
+
+/// A pressure level's height contours, if maps draw them on it.
+pub fn height_contours(selector: FieldSelector) -> Option<&'static HeightContours> {
+    let FieldSelector { field: CanonicalField::GeopotentialHeight, vertical: rustwx_core::VerticalSelector::IsobaricHpa(level), .. } =
+        selector
+    else {
+        return None;
+    };
+    HEIGHT_CONTOURS.iter().find(|row| row.level_hpa == level)
+}
+
 pub fn operational_contour_layer_for_values(
     selector: FieldSelector,
     values: &[f32],
@@ -1103,44 +1193,27 @@ pub fn operational_contour_layer_for_values(
     } else {
         values.iter().map(|value| value * scale).collect()
     };
+    if let Some(row) = height_contours(selector) {
+        return Some(ContourLayer {
+            data,
+            levels: range_step(row.levels.0, row.levels.1, row.levels.2),
+            color: Color::rgba(0, 0, 0, 220),
+            width: HEIGHT_LINE_WIDTH,
+            labels: true,
+            show_extrema: false,
+            pattern: ContourLinePattern::Solid,
+            major_every: Some(row.major_every),
+            major_width: Some(HEIGHT_MAJOR_LINE_WIDTH),
+            rules: Some(rustwx_render::ContourRules {
+                halve_below_km: row.halve_below_km,
+                wide_every: row.wide_every,
+                wide_widths: row.wide_widths,
+                ..HEIGHT_LINE_RULES
+            }),
+        });
+    }
     let (levels, color, width, labels, major_every, major_width, show_extrema) = match selector {
         FieldSelector { field: CanonicalField::IvtMagnitude, .. } => (vec![250.0], Color::BLACK, 2, true, None, None, false),
-        FieldSelector {
-            field: CanonicalField::GeopotentialHeight,
-            vertical: rustwx_core::VerticalSelector::IsobaricHpa(200),
-            ..
-        } => operational_height_contour_policy(range_step(1020.0, 1321.0, 6.0)),
-        FieldSelector {
-            field: CanonicalField::GeopotentialHeight,
-            vertical: rustwx_core::VerticalSelector::IsobaricHpa(300),
-            ..
-        } => operational_height_contour_policy(range_step(700.0, 1101.0, 6.0)),
-        FieldSelector {
-            field: CanonicalField::GeopotentialHeight,
-            vertical: rustwx_core::VerticalSelector::IsobaricHpa(250),
-            ..
-        } => operational_height_contour_policy(range_step(900.0, 1201.0, 6.0)),
-        FieldSelector {
-            field: CanonicalField::GeopotentialHeight,
-            vertical: rustwx_core::VerticalSelector::IsobaricHpa(500),
-            ..
-        } => operational_height_contour_policy(range_step(450.0, 651.0, 6.0)),
-        FieldSelector {
-            field: CanonicalField::GeopotentialHeight,
-            vertical: rustwx_core::VerticalSelector::IsobaricHpa(700),
-            ..
-        } => operational_height_contour_policy(range_step(100.0, 401.0, 6.0)),
-        // 600 hPa stands near 4,200 m: 330-510 dam covers the polar winter to the tropics.
-        FieldSelector {
-            field: CanonicalField::GeopotentialHeight,
-            vertical: rustwx_core::VerticalSelector::IsobaricHpa(600),
-            ..
-        } => operational_height_contour_policy(range_step(330.0, 511.0, 6.0)),
-        FieldSelector {
-            field: CanonicalField::GeopotentialHeight,
-            vertical: rustwx_core::VerticalSelector::IsobaricHpa(850),
-            ..
-        } => operational_height_contour_policy(range_step(0.0, 201.0, 6.0)),
         FieldSelector {
             field: CanonicalField::PressureReducedToMeanSeaLevel,
             ..
@@ -1217,6 +1290,7 @@ pub fn operational_contour_layer_for_values(
         pattern: ContourLinePattern::Solid,
         major_every,
         major_width,
+        rules: None,
     })
 }
 
@@ -1230,20 +1304,6 @@ pub fn operational_wind_streamline_style(stride_x: usize, stride_y: usize) -> Wi
         step_cells: 0.80,
         min_speed: 2.5,
     }
-}
-
-fn operational_height_contour_policy(
-    levels: Vec<f64>,
-) -> (Vec<f64>, Color, u32, bool, Option<usize>, Option<u32>, bool) {
-    (
-        levels,
-        Color::rgba(0, 0, 0, 220),
-        1,
-        true,
-        Some(2),
-        Some(2),
-        false,
-    )
 }
 
 fn operational_pressure_contour_policy(
@@ -3193,9 +3253,58 @@ mod tests {
         assert_eq!(layer.levels.get(1).copied(), Some(456.0));
         assert_eq!(layer.color, Color::rgba(0, 0, 0, 220));
         assert_eq!(layer.major_every, Some(2));
-        assert_eq!(layer.major_width, Some(2));
+        assert_eq!((layer.width, layer.major_width), (2, Some(3)));
         assert!(layer.labels);
         assert!(!layer.show_extrema);
+    }
+
+    /// The key arrow of a level is one speed, whatever the hour's winds. Fails before: each map took a round speed near
+    /// its own 90th percentile, so one length was two speeds in one loop.
+    #[test]
+    fn every_wind_level_has_one_arrow_key() {
+        use rustwx_core::VerticalSelector::{HeightAboveGroundMeters, IsobaricHpa};
+        let keys = [1000, 925, 850, 700, 600, 500, 300, 250, 200].map(|hpa| wind_arrow_key_kt(IsobaricHpa(hpa)));
+        assert_eq!(keys, [30.0, 30.0, 30.0, 50.0, 50.0, 75.0, 100.0, 100.0, 100.0]);
+        assert_eq!(wind_arrow_key_kt(HeightAboveGroundMeters(10)), 20.0);
+    }
+
+    /// 700, 850 and 925 hPa heights every 3 dam with the heavier lines on multiples of 6 dam; 600 hPa and above at the
+    /// 6 dam levels they had. Every level a map contours heights on has its row. Fails before: 850 and 700 hPa at 6
+    /// dam, and 925 hPa, with no arm of its own, at the 10 dam levels of a field the table does not know.
+    #[test]
+    fn every_contoured_pressure_level_has_its_height_row() {
+        let layer = |hpa| operational_contour_layer_for_values(FieldSelector::isobaric(CanonicalField::GeopotentialHeight, hpa), &[1500.0]).unwrap();
+        for hpa in [700, 850, 925] {
+            let l = layer(hpa);
+            assert!(l.levels.windows(2).all(|w| w[1] - w[0] == 3.0), "{hpa} hPa");
+            assert!(l.levels.iter().step_by(2).all(|v| v % 6.0 == 0.0), "{hpa} hPa heavier lines");
+        }
+        for (hpa, first, last) in [(200, 1020.0, 1320.0), (250, 900.0, 1200.0), (300, 700.0, 1096.0), (500, 450.0, 648.0), (600, 330.0, 510.0)] {
+            let l = layer(hpa);
+            assert!(l.levels.windows(2).all(|w| w[1] - w[0] == 6.0), "{hpa} hPa");
+            assert_eq!((l.levels[0], *l.levels.last().unwrap()), (first, last), "{hpa} hPa keeps its levels");
+        }
+        for row in HEIGHT_CONTOURS {
+            let l = layer(row.level_hpa);
+            let rules = rustwx_render::ContourRules {
+                halve_below_km: row.halve_below_km,
+                wide_every: row.wide_every,
+                wide_widths: row.wide_widths,
+                ..HEIGHT_LINE_RULES
+            };
+            assert_eq!((l.width, l.major_width, l.rules), (2, Some(3), Some(rules)), "{}", row.level_hpa);
+            assert_eq!(row.levels.2 * row.wide_every as f64, 6.0, "{} hPa on a wide map", row.level_hpa);
+            assert!(row.halve_below_km[1] < row.halve_below_km[0] && row.halve_below_km[0] < HEIGHT_LINE_RULES.wide_from_km);
+        }
+        let mut seen = 0;
+        for recipe in rustwx_models::built_in_plot_recipes() {
+            let Some(selector) = recipe.contours.as_ref().and_then(|c| c.selector) else { continue };
+            if selector.field == CanonicalField::GeopotentialHeight && matches!(selector.vertical, rustwx_core::VerticalSelector::IsobaricHpa(_)) {
+                assert!(height_contours(selector).is_some(), "{}: no height row", recipe.slug);
+                seen += 1;
+            }
+        }
+        assert!(seen > 20, "{seen} height maps");
     }
 
     #[test]

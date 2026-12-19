@@ -6091,6 +6091,12 @@ class PhysicsDriver:
             **({"mynn_column_mass": True}
                if (cfg.mynn_column_mass
                    and cfg.bl_mynn_version in ("gsd_41", "wrf_471", "wrf_480")) else {}),
+            # Correct-mode MY3 (gpuwm/correct_mode.py), passed only when on
+            # and read: the wrf_461/gsd_41 tendency kernel (wrf_471 and
+            # wrf_480 are correct_mode.KEY_UNREAD).
+            **({"mynn_fill_heat_once": True}
+               if (cfg.mynn_fill_heat_once
+                   and cfg.bl_mynn_version in ("wrf_461", "gsd_41")) else {}),
             # Passed only off their defaults, so a wrf_461 run hands the
             # driver exactly the options it was handed before the selector.
             **({"bl_mynn_version": cfg.bl_mynn_version,

@@ -44,6 +44,8 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from gpuwm.core import streaming  # noqa: E402
+from gpuwm.resume import (  # noqa: E402
+    add_retention_argument, apply_retention_argument, newest_set_by_default)
 from gpuwm import __version__  # noqa: E402
 from gpuwm.config import EPSSM_AUTO, radiation_scheme_ids  # noqa: E402
 from gpuwm.core.nssl2_contract import (  # noqa: E402
@@ -2952,7 +2954,8 @@ def _stability_diagnosis(sample: Mapping[str, object], state, run) -> str:
     )
 
 
-def _atomic_json(path: Path, payload, *, heartbeat: bool = False) -> None:
+def _atomic_json(path: Path, payload, *, heartbeat: bool = False,
+                 durable: bool = True) -> None:
     """Publish one JSON document atomically, via the supervisor's replace.
 
     ``heartbeat=True`` marks the progress publications a watcher is TOLD
@@ -2966,7 +2969,8 @@ def _atomic_json(path: Path, payload, *, heartbeat: bool = False) -> None:
     worker stays up.
     """
     atomic_write_json(Path(path), _strict_json(payload),
-                      _quarantine_on_permission_error=heartbeat)
+                      _quarantine_on_permission_error=heartbeat,
+                      durable=durable)
 
 
 def _duplicate_checked_object(pairs):
@@ -10430,7 +10434,7 @@ def run_prepared_forecast(
             }
             if block is not None:
                 payload["waiting"] = block
-            _atomic_json(progress_path, payload, heartbeat=True)
+            _atomic_json(progress_path, payload, heartbeat=True, durable=False)
 
         def say(line):
             print(line, file=sys.stderr, flush=True)
@@ -10881,7 +10885,7 @@ def run_prepared_forecast(
                 "last_durable_wrfout": (
                     None if not durable_paths
                     else str(durable_paths[-1].resolve())),
-            }, heartbeat=True)
+            }, heartbeat=True, durable=False)
         if seam_waits is not None and elapsed < float(exp.run_seconds):
             if clock_guard is not None:
                 from gpuwm.ingest.boundary_stream import keep_interval_check
@@ -12217,6 +12221,7 @@ def build_parser() -> argparse.ArgumentParser:
               "does: the envelope is an upper bound and the card's own "
               "allocation then decides; a model state too big to build at "
               "all is still refused"))
+    add_retention_argument(parser)
     # The per-step progress surface, registered from one place so this
     # door and the tree runner's cannot drift in spelling or in help.
     add_progress_arguments(parser)
@@ -12616,6 +12621,7 @@ def _route_owned_first_products(args, *, outdir: Path, observer,
                           warn=warn)
 
 
+@newest_set_by_default
 def main(argv=None, *, observer=None, prestaged_boundaries=None,
          runtime_run_overrides=None) -> int:
     """The runner's command line.
@@ -12728,6 +12734,7 @@ def main(argv=None, *, observer=None, prestaged_boundaries=None,
                   "options", file=sys.stderr)
             return 2
     args = _parse_args(argv)
+    apply_retention_argument(args)
     from gpuwm.core import multihost as _multihost
     if os.environ.get(_multihost.ENV_JOIN) and getattr(args, "restart", None) is not None:
         # [devices] hosts: a joined host resumes from its own copy of the

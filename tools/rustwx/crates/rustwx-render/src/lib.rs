@@ -79,7 +79,7 @@ pub use render::{
     render_to_png_profile as profile_render_to_png,
 };
 pub use request::{
-    ChromeScale, Color, ColorScale, ContourFillLayer, ContourLayer, ContourLinePattern,
+    ChromeScale, Color, ColorScale, ContourFillLayer, ContourLayer, ContourLinePattern, ContourRules,
     ContourStyle,
     DiscreteColorScale, DomainFrame, DomainFrameSource, ExtendMode, Field2D, GeographicClipBounds,
     GridShape, InverseRasterProjection, LatLonGrid, LineKeyEntry, MapRenderRequest, ProductKey,
@@ -87,8 +87,8 @@ pub use request::{
     ProductSemanticFlag, ProductSemantics, ProjectedDomain, ProjectedExtent,
     ProjectedLabelPlacement, ProjectedLineOverlay, ProjectedMarkerShape, ProjectedPlaceLabel,
     ProjectedPlaceLabelPriority, ProjectedPlaceLabelStyle, ProjectedPointOverlay,
-    ProjectedPolygonFill, RasterSampleMode, RgbaGridField, WindBarbLayer, WindBarbStyle,
-    WindStreamlineLayer, WindStreamlineStyle,
+    ProjectedPolygonFill, QuiverStyle, RasterSampleMode, RgbaGridField, WindBarbLayer,
+    WindBarbStyle, WindStreamlineLayer, WindStreamlineStyle,
 };
 pub use rustwx_core::{
     Field2D as CoreField2D, GridProjection as CoreGridProjection, GridShape as CoreGridShape,
@@ -155,7 +155,7 @@ pub use crate::text::{draw_text, draw_text_bold, text_width, text_width_bold};
 // draws with, so its lines and wind barbs are the maps' own.
 pub use crate::draw::{
     draw_circle_fill_aa, draw_circle_stroke_aa, draw_line_aa_width, draw_polyline_aa,
-    draw_wind_barb, fill_polygon,
+    draw_wind_barb, draw_wind_barb_sided, fill_polygon,
 };
 pub use crate::theme::{
     FooterTheme, MeshTheme, PresentationTheme, RenderTheme, RenderThemeFile, THEME_ENV,
@@ -1408,6 +1408,12 @@ fn with_render_state_profile_with_style<T>(
                 pattern: layer.pattern,
                 major_every: layer.major_every,
                 major_width: layer.major_width,
+                rules: layer.rules,
+                spans_km: if layer.rules.is_some() {
+                    grid_spans_km(&request.field.grid, request.resolved_projection.is_some_and(|p| p.is_cartesian()))
+                } else {
+                    Vec::new()
+                },
             });
         }
         let contour_fills = request
@@ -1419,7 +1425,7 @@ fn with_render_state_profile_with_style<T>(
 
         let barb_start = Instant::now();
         let direction_projection = request.resolved_projection.zip(projected_domain)
-            .filter(|_| request.wind_barbs.iter().any(|layer| layer.direction_arrows))
+            .filter(|_| request.wind_barbs.iter().any(|layer| layer.direction_arrows || layer.quiver.is_some()))
             .map(|(projection, domain)| {
             std::sync::Arc::new(crate::overlay::DirectionProjection {
                 projection,
@@ -1429,10 +1435,21 @@ fn with_render_state_profile_with_style<T>(
             })
         });
         let mut barbs = Vec::with_capacity(request.wind_barbs.len());
+        let barb_latitude = if request.wind_barbs.is_empty() {
+            None
+        } else {
+            southern_latitudes(&request.field.grid, request.resolved_projection.is_some_and(|p| p.is_cartesian()))
+        };
         for layer in &request.wind_barbs {
             barbs.push(BarbOverlay {
-                direction_projection: if layer.direction_arrows { direction_projection.clone() } else { None },
+                direction_projection: if layer.direction_arrows || layer.quiver.is_some() {
+                    direction_projection.clone()
+                } else {
+                    None
+                },
+                latitude_deg: barb_latitude.clone(),
                 direction_arrows: layer.direction_arrows,
+                quiver: layer.quiver.clone(),
                 u: layer.u.clone(),
                 v: layer.v.clone(),
                 ny: shape.ny,
@@ -1814,6 +1831,39 @@ pub fn draw_right_text_line_with_factor(
         scale,
         size_factor,
     );
+}
+
+/// The grid's latitudes when it reaches south of the equator, for the side its barbs' feathers are on; `None` for a grid
+/// wholly north of it and for a flat model plane (`cartesian`), whose coordinates are kilometres.
+fn southern_latitudes(grid: &crate::request::LatLonGrid, cartesian: bool) -> Option<std::sync::Arc<Vec<f32>>> {
+    (!cartesian && grid.lat_deg.iter().any(|lat| *lat < 0.0)).then(|| std::sync::Arc::new(grid.lat_deg.clone()))
+}
+
+/// Neighbouring grid points and the kilometres between them, about forty each way across the grid. The coordinates
+/// of a model plane (`cartesian`) are kilometres already.
+fn grid_spans_km(grid: &crate::request::LatLonGrid, cartesian: bool) -> Vec<(usize, usize, f64)> {
+    let (nx, ny) = (grid.shape.nx, grid.shape.ny);
+    if nx < 2 || ny < 2 || grid.lat_deg.len() != nx * ny || grid.lon_deg.len() != nx * ny {
+        return Vec::new();
+    }
+    let point = |k: usize| (f64::from(grid.lat_deg[k]).to_radians(), f64::from(grid.lon_deg[k]).to_radians());
+    let mut spans = Vec::new();
+    for j in (0..ny - 1).step_by((ny / 40).max(1)) {
+        for i in (0..nx).step_by((nx / 40).max(1)) {
+            let (a, b) = (j * nx + i, (j + 1) * nx + i);
+            let ((lat0, lon0), (lat1, lon1)) = (point(a), point(b));
+            let h = ((lat1 - lat0) * 0.5).sin().powi(2) + lat0.cos() * lat1.cos() * ((lon1 - lon0) * 0.5).sin().powi(2);
+            let km = if cartesian {
+                f64::from(grid.lat_deg[b] - grid.lat_deg[a]).hypot(f64::from(grid.lon_deg[b] - grid.lon_deg[a]))
+            } else {
+                2.0 * 6371.0 * h.sqrt().min(1.0).asin()
+            };
+            if km.is_finite() && km > 0.0 {
+                spans.push((a, b, km));
+            }
+        }
+    }
+    spans
 }
 
 #[cfg(test)]

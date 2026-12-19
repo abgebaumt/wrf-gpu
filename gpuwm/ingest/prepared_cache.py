@@ -723,6 +723,12 @@ DEFAULT_TOLERANT_IDENTITY_FIELDS = frozenset({
     # header and is compared strictly: its prepared state carries chem_<row>
     # fields and chem boundary tables a chem-off cache does not.
     "run.chem_sets", "run.chem_sources",
+    # The isobaric ground floor (experimental, opt-in), on argument (b):
+    # false (the default) is real.exe's stencil, exactly what every prepared
+    # state before the field was built with.  A tree prepared with it on
+    # holds true in its header and is compared strictly: its start and every
+    # boundary table on an isobaric source differ above the lowest levels.
+    "run.vinterp_ground_floor",
     # The downscaled child's relaxation time scale and w treatment, on
     # argument (c): both choose how the FORECAST applies the boundary
     # tables, and neither is read while the tables or the initial state
@@ -1118,6 +1124,9 @@ PREPARATION_INERT_RUN_FIELDS = SFIRE_PREPARATION_INERT_RUN_FIELDS | frozenset({
     "run.bl_mynn_cloud_tendency_form",
     # Correct-mode MY2 (3.0.16), the column water of the same solver.
     "run.mynn_column_mass",
+    # MY3 (3.0.18), the MYNN repair's fill heat: a step-time key;
+    # preparation never reads it.
+    "run.mynn_fill_heat_once",
     # The other step-time correct-mode keys (gpuwm/correct_mode.py): each is
     # compiled into, or read by, one forecast scheme (MYNN's length kernels
     # and v6.1 fixes, the BouLac and k-epsilon PBL, New Tiedtke, the WSM/WDM

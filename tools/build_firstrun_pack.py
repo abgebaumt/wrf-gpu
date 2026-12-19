@@ -75,6 +75,28 @@ def unbindable(row, snapshots):
     return False
 
 
+def share_shipped_images(rows, packs):
+    """Rows whose image a shipped pack of this compiler already holds name it by digest alone
+    (gpuwm.kernel_pack.SHARED_IMAGE); the loader reads those bytes from that pack, loaded beside this one.
+
+    THE ROOM THIS SAVES (3.0.18): CuPy 14.3 asks for gpuwm's own kernels with its header folders in another order,
+    so its requests are rows of their own, but NVRTC makes the same image for most of them as for CuPy 14.2's; held
+    again they would not fit the companion wheels beside 14.2's.  Only the shipped packs a run always loads with the
+    first-run pack (the compiler or family pack and the other unit packs) are named: the first-run pack itself may be
+    the wheel's share or the whole release asset."""
+    from gpuwm.kernel_pack import SHARED_IMAGE, holds_image
+    held = {row.get("cubin_sha256") for pack in packs for row in pack.rows if holds_image(row)}
+    out, shared = [], 0
+    for row in rows:
+        if holds_image(row) and row.get("cubin_sha256") in held:
+            row = {key: value for key, value in row.items()
+                   if key not in ("cubin_group", "cubin_xz_base64", "cubin_base64")}
+            row[SHARED_IMAGE] = True
+            shared += 1
+        out.append(row)
+    return out, shared
+
+
 def request_key(row):
     return (row["module_key"], tuple(row["options"]), json.dumps(row.get("compile_request"), sort_keys=True))
 
@@ -104,7 +126,7 @@ def scored_groups(rows, first):
     scored = []
     for members in groups.values():
         images = {row["cubin_sha256"]: row for row in members}
-        size = sum(len(row["cubin_xz_base64"]) * 3 // 4 for row in images.values())
+        size = sum(len(row.get("cubin_xz_base64", "")) * 3 // 4 for row in images.values())
         seconds = sum(float(row.get("compile_seconds") or 0.0) for row in images.values())
         door = any(request_key(row) in first for row in members)
         scored.append((door, seconds / max(size, 1), size, members))
@@ -212,12 +234,32 @@ def door_requests(recordings, identity):
     return [requests[key] for key in sorted(requests)]
 
 
-def write_door_manifest(path, identity, requests, doors):
-    """Put this compiler's default-door requests into the manifest (tests/test_kernel_images.py reads it)."""
-    from gpuwm.kernel_pack import digest
+def all_door_requests(first, identity, listed=()):
+    """The default doors' requests: read from ``first`` in this environment, and those another environment listed
+    (``--write-door-requests``).  A CuPy 14.2 and a 14.3 install of one NVRTC share a pack but not their requests or
+    header trees, so each release's requests are read where its headers are, then listed together."""
+    requests = {request_key(request): request for request in door_requests(first, identity)}
+    for path in listed:
+        for request in json.loads(Path(path).read_text(encoding="utf-8")):
+            requests.setdefault(request_key(request), request)
+    return [requests[key] for key in sorted(requests)]
+
+
+def write_door_manifest(path, identity, requests, doors, *, merge=False):
+    """Put this compiler's default-door requests into the manifest (tests/test_kernel_images.py reads it), under its
+    binding (gpuwm.kernel_pack.binding).  ``merge`` adds them to the entry already there: the requests a CuPy 14.2
+    and a CuPy 14.3 install of one NVRTC make are recorded and built in their own environments, then listed together."""
+    from gpuwm.kernel_pack import binding, binding_digest
     document = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {
         "schema": DOOR_MANIFEST_SCHEMA, "compilers": {}}
-    document["compilers"][digest(identity)] = {"compiler": identity, "doors": list(doors), "requests": requests}
+    key = binding_digest(identity)
+    before = document["compilers"].get(key) if merge else None
+    if before is not None:
+        listed = {request_key(request): request for request in before["requests"]}
+        listed.update({request_key(request): request for request in requests})
+        requests = [listed[name] for name in sorted(listed)]
+        doors = [*before["doors"], *(door for door in doors if door not in before["doors"])]
+    document["compilers"][key] = {"compiler": binding(identity), "doors": list(doors), "requests": requests}
     document["compilers"] = dict(sorted(document["compilers"].items()))
     path.write_text(json.dumps(document, indent=1, sort_keys=True) + chr(10), encoding="utf-8")
 
@@ -244,6 +286,15 @@ def main():
                              "kept before the rest within --max-bytes")
     parser.add_argument("--door-manifest", type=Path, nargs="?", const=DOOR_MANIFEST,
                         help="write the --first requests into the door manifest (default tools/firstrun_doors.json)")
+    parser.add_argument("--merge-doors", action="store_true",
+                        help="add the --first requests to this compiler's entry in the door manifest instead of replacing "
+                             "it (the other CuPy release's requests of the same NVRTC)")
+    parser.add_argument("--door-requests", type=Path, nargs="*", default=[],
+                        help="door requests another environment listed (--write-door-requests): kept and listed "
+                             "with the --first ones")
+    parser.add_argument("--write-door-requests", type=Path,
+                        help="write the --first recordings' door requests as this environment reads them, and build "
+                             "nothing")
     parser.add_argument("--doors", nargs="*", default=[],
                         help="the commands the --first recordings ran, as the manifest names them")
     parser.add_argument("--grouped", action="store_true",
@@ -253,7 +304,7 @@ def main():
     parser.add_argument("--regroup", type=Path,
                         help="write every row of this finished pack to --output in groups, and build nothing")
     args = parser.parse_args()
-    if not args.recordings and not args.regroup:
+    if not args.recordings and not args.regroup and not args.write_door_requests:
         parser.error("--recordings is required")
     if args.max_file_bytes and not args.grouped:
         parser.error("--max-file-bytes needs --grouped")
@@ -262,11 +313,18 @@ def main():
     args.recordings = [*args.recordings, *(path for path in args.first if path not in args.recordings)]
     from gpuwm import kernel_aot as aot
     from gpuwm.kernel_aot_build import build
-    from gpuwm.kernel_pack import alone, read, write
-    identity = aot.compiler_identity()
+    from gpuwm.kernel_pack import alone, binding, read, write
+    # Packs are bound to the NVRTC build, not the CuPy release (gpuwm.kernel_pack.binding).
+    identity = binding(aot.compiler_identity())
+    if args.write_door_requests:
+        listed = door_requests(args.first, identity)
+        args.write_door_requests.write_text(json.dumps(listed, sort_keys=True) + "\n", encoding="utf-8")
+        print(json.dumps({"door_requests": len(listed), "output": str(args.write_door_requests)}))
+        return
+    every_door = all_door_requests(args.first, identity, args.door_requests)
     if args.regroup:
         rows = read(args.regroup, identity)
-        doors = {request_key(request) for request in door_requests(args.first, identity)}
+        doors = {request_key(request) for request in every_door}
         write(args.output, identity, rows, grouped=True, first=lambda row: request_key(row) in doors)
         print(json.dumps({"entries": len(rows), "output": str(args.output), "bytes": args.output.stat().st_size,
                           "from_bytes": args.regroup.stat().st_size, "compiler": identity}, sort_keys=True))
@@ -292,6 +350,7 @@ def main():
     output = args.output or aot.unit_pack_path("firstrun", identity)
     if args.from_pack:
         wanted = {request_key(aot.recipe(entry)) for entry in entries.values()}
+        wanted |= {request_key(request) for request in every_door}
         rows = [alone(row) for row in read(args.from_pack, identity) if request_key(row) in wanted]
         result = {"modules": len(wanted), "reused_from": str(args.from_pack), "entries": len(rows)}
     else:
@@ -300,18 +359,21 @@ def main():
             write(catalog, identity, list(entries.values()))
             result = build(output, [catalog], workers=args.workers, base_pack=args.base_pack)
         rows = read(output, identity)
-    first = {request_key(request) for request in door_requests(args.first, identity)}
+    rows, shared = share_shipped_images(rows, packs)
+    result["shared_images"] = shared
+    first = {request_key(request) for request in every_door}
     if args.max_bytes:
         built = len(rows)
         rows = trimmed(rows, args.max_bytes, first)
         result.update(trimmed_from=built, entries=len(rows),
                       door_rows=sum(request_key(row) in first for row in rows))
     if args.door_manifest:
-        write_door_manifest(args.door_manifest, identity, door_requests(args.first, identity), args.doors)
+        write_door_manifest(args.door_manifest, identity, every_door, args.doors, merge=args.merge_doors)
     # Image inputs already carry portable options; the diagnostic copy must not
     # carry the build host's install path either.
     for row in rows:
-        row["effective_compile"]["options"] = aot.portable_options(row["effective_compile"]["options"])
+        if "effective_compile" in row:
+            row["effective_compile"]["options"] = aot.portable_options(row["effective_compile"]["options"])
     if args.max_file_bytes:
         built = len(rows)
         rows = fitted(rows, args.max_file_bytes, first, output, identity)

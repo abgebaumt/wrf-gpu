@@ -129,7 +129,7 @@
         "bl_mynn_edmf": 1,
         "bl_mynn_edmf_mom": 1,
         "bl_mynn_mixlength": 1,
-        "bl_mynn_tkeadvect": false,
+        "bl_mynn_tkeadvect": true,
         "icloud_bl": 1,
         "scalar_pblmix": 1,
         "sf_sfclay_physics": 5,
@@ -201,14 +201,6 @@
         }
       ],
       "declared_refused": [
-        {
-          "setting": "bl_mynn_tkeadvect",
-          "source_value": true,
-          "engine_value": false,
-          "source_ref": "det/input.nml:162",
-          "refusal_site": "gpuwm/core/mynn_pbl.py:3742-3743; gpuwm/core/mynn_pbl_gpu.py:1686-1687; gpuwm/ingest/wrfinput.py:898-900",
-          "package": "C2"
-        },
         {
           "setting": "mix_chem",
           "source_value": true,
@@ -922,14 +914,6 @@
       ],
       "declared_refused": [
         {
-          "setting": "bl_mynn_tkeadvect",
-          "source_value": true,
-          "engine_value": false,
-          "source_ref": "input.nml_restart_stoch_ensphy3:158",
-          "refusal_site": "gpuwm/core/mynn_pbl.py:3742-3743; gpuwm/core/mynn_pbl_gpu.py:1686-1687; gpuwm/ingest/wrfinput.py:898-900",
-          "package": "C2"
-        },
-        {
           "setting": "isncovr_opt",
           "source_value": 3,
           "engine_value": 2,
@@ -1339,14 +1323,6 @@
       ],
       "declared_refused": [
         {
-          "setting": "bl_mynn_tkeadvect",
-          "source_value": true,
-          "engine_value": false,
-          "source_ref": "input.nml_restart_stoch_ensphy5:159",
-          "refusal_site": "gpuwm/core/mynn_pbl.py:3742-3743; gpuwm/core/mynn_pbl_gpu.py:1686-1687; gpuwm/ingest/wrfinput.py:898-900",
-          "package": "C2"
-        },
-        {
           "setting": "isncovr_opt",
           "source_value": 3,
           "engine_value": 2,
@@ -1599,7 +1575,8 @@
       {
         "when_setting": "bl_mynn_tkeadvect",
         "engine_honours": [
-          false
+          false,
+          true
         ],
         "declares_refused": "bl_mynn_tkeadvect"
       },

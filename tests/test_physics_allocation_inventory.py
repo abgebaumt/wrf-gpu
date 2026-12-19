@@ -2207,3 +2207,7 @@ _PHYSICS_ALLOCATION_INVENTORY["gpuwm/core/physics.py"]["_prepare_atmosphere_fuse
 _PHYSICS_ALLOCATION_INVENTORY["gpuwm/core/cloud_shadow3d.py"] = {"redistribute": 2}
 _PHYSICS_ALLOCATION_INVENTORY["gpuwm/core/pbl3d.py"] = {}
 _PHYSICS_ALLOCATION_INVENTORY["gpuwm/core/p3_wet_ice.py"] = {}
+
+# 3.0.18, refusal audit row 26: the deeper Thompson fallout capacities are compiled (cp.RawModule) by their own
+# module, which allocates nothing on the card; its fallout arrays are per-thread locals sized by the capacity.
+_PHYSICS_ALLOCATION_INVENTORY["gpuwm/core/thompson_deep.py"] = {}

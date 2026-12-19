@@ -20,11 +20,16 @@ expects.
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import os
 import re
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+
+from gpuwm.checkpoint_retention import (  # noqa: F401 -- re-exported: the doors import them from here too
+    DEFAULT_KEEP_CHECKPOINTS, KEEP_CHECKPOINTS_ENV, add_retention_argument, checkpoint_sets_argument)
 
 #: ``restart_filename``'s instant, made discoverable: the strftime pattern
 #: is ``%Y-%m-%d_%H_%M_%S`` and tree members append ``__<set id>``.
@@ -111,44 +116,6 @@ def discover_checkpoint_sets(outdir) -> list[CheckpointSet]:
         reverse=True)
 
 
-#: How many complete checkpoint sets a run keeps in its output directory.
-#: Read by every checkpoint writer after it publishes a new set.  Unset
-#: keeps every set, which is what the engine's own consumers of an older
-#: set rely on (a branch or a downscale from an explicit earlier
-#: checkpoint).  ``gpuwm run-plan`` -- the door the page and the recipes
-#: start runs through -- sets it from ``run_options.keep_checkpoints``, and
-#: ``gpuwm go`` from ``--keep-checkpoints`` on every route, the GFS chain
-#: that builds no run plan included; both default to
-#: :data:`DEFAULT_KEEP_CHECKPOINTS`.  0 keeps every set; on ``go`` that is
-#: ``--keep-checkpoints 0``.  A downscaled child reads it too, and keeps
-#: :data:`DEFAULT_KEEP_CHECKPOINTS` when it is unset
-#: (:func:`gpuwm.offline_child_run.child_checkpoint_retention`): ``gpuwm
-#: downscale --restart latest`` and the next downscale both read its newest
-#: set.
-KEEP_CHECKPOINTS_ENV = "GPUWM_KEEP_CHECKPOINTS"
-
-#: The sets a run-plan, go or downscale run keeps unless told otherwise.  One is
-#: enough to resume: a new set is published whole before an older one is
-#: removed, so there is always one complete set on disk.  Keeping every
-#: hourly set was the breakage: about 187 bytes per grid cell per hour,
-#: which filled a 58 GB disk nine hours into a 12 hour 1 km run.
-DEFAULT_KEEP_CHECKPOINTS = 1
-
-
-def checkpoint_sets_argument(text: str) -> int:
-    """``--keep-checkpoints`` on the child doors: a whole number of sets, 0 keeping every one."""
-    import argparse
-
-    try:
-        value = int(text)
-    except ValueError:
-        value = -1
-    if value < 0:
-        raise argparse.ArgumentTypeError(
-            f"{text!r} is not a whole number of checkpoint sets; 0 keeps every set")
-    return value
-
-
 def checkpoint_retention() -> int | None:
     """Complete sets to keep, from :data:`KEEP_CHECKPOINTS_ENV`; None keeps all."""
     raw = os.environ.get(KEEP_CHECKPOINTS_ENV, "").strip()
@@ -164,6 +131,57 @@ def checkpoint_retention() -> int | None:
         raise ValueError(
             f"{KEEP_CHECKPOINTS_ENV}={raw!r} is negative; 0 keeps every set")
     return keep or None
+
+
+@contextlib.contextmanager
+def retention_scope(keep: int | None, *, named=None):
+    """Hand a forecast ``keep`` as its checkpoint retention, then put back what was there.
+
+    The forecast's checkpoint writer reads the number of sets to keep from
+    :data:`KEEP_CHECKPOINTS_ENV` (0 keeps every set), in this process when it
+    is hosted here and in the stage subprocess, which inherits this
+    environment, when it is not.  ``None`` inherits a hosting caller's
+    policy, or selects the ordinary one-set default when unset.
+
+    ``named`` is a ``--checkpoint-at`` value: such a run writes only the
+    instants a later leg restarts from, so with no number asked for each of
+    them stays.  Keeping the newest alone removed the earlier named set the
+    moment the later one was whole.
+    """
+    previous = os.environ.get(KEEP_CHECKPOINTS_ENV)
+    if keep is None and not (previous or "").strip():
+        keep = 0 if named else DEFAULT_KEEP_CHECKPOINTS
+    if keep is not None:
+        os.environ[KEEP_CHECKPOINTS_ENV] = str(int(keep))
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(KEEP_CHECKPOINTS_ENV, None)
+        else:
+            os.environ[KEEP_CHECKPOINTS_ENV] = previous
+
+
+def newest_set_by_default(main):
+    """A prepared runner's ``main`` keeps the newest set, as ``gpuwm go`` does.
+
+    ``gpuwm go`` and ``gpuwm run-plan`` hand the runner their own retention;
+    started by ``gpuwm sim`` or by itself it kept every hourly set: 12 sets,
+    11.8 GB of the 30.8 GB a 12 h 12 km and 3 km run wrote, of which a resume
+    reads the last.  ``main`` applies its own ``--keep-checkpoints`` inside
+    this scope (:func:`apply_retention_argument`).
+    """
+    @functools.wraps(main)
+    def run(*args, **kwargs):
+        with retention_scope(None):
+            return main(*args, **kwargs)
+    return run
+
+
+def apply_retention_argument(args) -> None:
+    """A typed ``--keep-checkpoints`` outranks what the runner inherited."""
+    if getattr(args, "keep_checkpoints", None) is not None:
+        os.environ[KEEP_CHECKPOINTS_ENV] = str(int(args.keep_checkpoints))
 
 
 def retire_superseded_checkpoints(outdir, keep: int | None = None) -> list[Path]:

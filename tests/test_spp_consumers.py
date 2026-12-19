@@ -252,7 +252,9 @@ def test_spp_specializations_leave_default_compiler_sources_frozen():
             # cf667898.
             # RE-PINNED for 3.0.16: correct-mode MY2 is under MYNN_COLUMN_MASS only, off in the
             # default string (the PTX receipt is named in test_mp8_frozen).  Was 1c66fd27.
-            "mynn_pbl": 'fcd2342fb3534231ee14ccda734a4817a69039f9de5b7bb3c7c31429759e76d9',
+            # RE-PINNED for 3.0.18: correct-mode MY3 is under MYNN_FILL_HEAT_ONCE only, off in the
+            # default string (the PTX receipt is named in test_mp8_frozen).  Was fcd2342f.
+            "mynn_pbl": 'be6497c7a130b11789f9e13edcf089cc13d40eff485dd52241598011ab3f8337',
             # Match test_mp8_frozen's accepted staging source: selectable
             # GSL WRF 3.9 stability solver plus explicitly rounded ordinary
             # mynn_table interpolation. The SPP construction remains inert

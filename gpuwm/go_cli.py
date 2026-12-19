@@ -56,6 +56,7 @@ from gpuwm import capabilities
 from gpuwm.docs_links import tree_url as _docs_tree_url
 from gpuwm import run_stamp as run_stamp_module
 from gpuwm.explain import explain_enabled, layered, render
+from gpuwm.resume import retention_scope
 # The default product spec, declared where the early render declares it
 # and re-exported below rather than written twice.  Safe at module
 # scope: first_products reaches back into this module only from inside
@@ -1661,33 +1662,9 @@ def _hierarchy_document(prepared_root: Path) -> Path:
         "the tree forecast has no preparation receipt to bind")
 
 
-@contextlib.contextmanager
-def _checkpoint_retention(keep: int | None):
-    """Hand the forecast ``keep`` as its checkpoint retention, then put back what was there.
-
-    The forecast's checkpoint writer reads the number of sets to keep from
-    :data:`gpuwm.resume.KEEP_CHECKPOINTS_ENV` (0 keeps every set), in this
-    process when it is hosted here and in the stage subprocess, which
-    inherits this environment, when it is not. ``None`` inherits a hosting
-    caller's policy, or selects the ordinary one-set default when unset.
-    Recipe and resumed ensembles bypass the run plan that sets that default.
-    """
-    from gpuwm.resume import KEEP_CHECKPOINTS_ENV, DEFAULT_KEEP_CHECKPOINTS
-
-    if keep is None:
-        if os.environ.get(KEEP_CHECKPOINTS_ENV, "").strip():
-            yield
-            return
-        keep = DEFAULT_KEEP_CHECKPOINTS
-    previous = os.environ.get(KEEP_CHECKPOINTS_ENV)
-    os.environ[KEEP_CHECKPOINTS_ENV] = str(int(keep))
-    try:
-        yield
-    finally:
-        if previous is None:
-            os.environ.pop(KEEP_CHECKPOINTS_ENV, None)
-        else:
-            os.environ[KEEP_CHECKPOINTS_ENV] = previous
+#: The forecast's checkpoint retention while it runs.  Recipe and resumed
+#: ensembles bypass the run plan that sets the one-set default.
+_checkpoint_retention = retention_scope
 
 
 def _run_forecast(plan: dict, digests: dict, *, explain: bool,
@@ -4437,11 +4414,14 @@ def memory_gate(plan: dict, *, vram_gib: float | None = None,
         if len(exp.domains) > 1:
             # A split tree: every grid on the cards it runs on, the
             # pricing the tree runner repeats before its first restore.
-            from gpuwm.core.devices_memory import estimate_devices_tree
-            estimate = estimate_devices_tree(
-                exp, vram_gib=vram_gib, forcing_intervals=intervals,
-                source=source, profiles=profiles,
-                forcing_interval_seconds=interval or DEFAULT_FORCING_INTERVAL_SECONDS)
+            from gpuwm.core.devices_memory import estimate_devices_tree, fit_tree_cut
+            pricing = dict(vram_gib=vram_gib, forcing_intervals=intervals,
+                           source=source, profiles=profiles,
+                           forcing_interval_seconds=interval or DEFAULT_FORCING_INTERVAL_SECONDS)
+            estimate = estimate_devices_tree(exp, **pricing)
+            # No [devices] shares and the even cut over a card: priced at
+            # the cut the run's own admission and its birth take.
+            _, estimate = fit_tree_cut(exp, estimate, budgets, **pricing)
         else:
             estimate = estimate_devices(
                 exp, vram_gib=vram_gib, forcing_intervals=intervals, source=source,

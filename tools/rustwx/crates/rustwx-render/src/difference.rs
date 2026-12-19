@@ -22,16 +22,23 @@
 //! * Units must match.  A product drawn in two units by two runs is refused.
 //! * A product that draws values below a floor as nothing (reflectivity
 //!   below its first level, CAPE below its mask) differences those values as
-//!   the floor, and a cell below the floor in both runs is left undrawn.
-//!   Otherwise every no-echo cell of both runs would be drawn as a large
-//!   difference of two sentinels.
+//!   the floor, and a cell below the floor in both runs is drawn as no
+//!   difference and left out of the extent and the bar
+//!   ([`drawn_difference`]).  Otherwise every no-echo cell of both runs
+//!   would be drawn as a large difference of two sentinels.
 //! * An RGB product and a category product carry no quantity to subtract
 //!   and are refused by name.  So is a sheet composed of several panels.
-//! * Overlays (contours, shaded contours, barbs, streamlines) are left out:
-//!   two runs' contours cannot be subtracted into one set of lines.  So a
-//!   map of several fields is differenced in the one it fills, and the
-//!   title, the units and the printed extent are that field's
-//!   ([`difference_title`]).
+//! * Overlays (contours, shaded contours, barbs, streamlines, fills drawn as
+//!   projected polygons) are left out: two runs' contours cannot be
+//!   subtracted into one set of lines, and run A's alone would be drawn over
+//!   a field that is not run A's.  So a map of several fields is differenced
+//!   in the one it fills, and the title, the units and the printed extent
+//!   are that field's ([`difference_title`]).
+//! * A product whose fill is a companion of its own field is differenced on
+//!   its own field ([`MapRenderRequest::difference_field`]): the MSLP and
+//!   isobaric height-and-wind maps fill the wind speed under pressure or
+//!   height contours, and their difference is of the pressure or the
+//!   height, in its units, titled by it.  Wind speed has its own products.
 //! * The colour bar is symmetric about zero; its half range comes from
 //!   `data/difference.json` (see [`half_range`]) and the rule that set it is
 //!   reported with every panel.  A table range is a fixed bar for a loop,
@@ -609,10 +616,37 @@ pub fn subtract_fields(
         .collect())
 }
 
+/// The difference as it is drawn: a cell below the floor in both runs
+/// (undefined in `diff`, a value in both `a` and `b`) is drawn as no
+/// difference, 0, in the bar's neutral colour.  The extent printed on the
+/// panel and the bar's range are taken from `diff` and still count only
+/// the cells where a run is above the floor.  A cell either run has no value
+/// for (off a limited-area mesh) stays empty, and is still the domain's edge.
+///
+/// THE BREAKAGE THIS PREVENTS (hex 60 km region windows, 18 Dec 2026): an
+/// empty cell is transparent, and on an inverse-projected map the renderer
+/// takes the raster's transparency for the edge of the domain, so every area
+/// where neither run had rain (and, on a generic `var:` map, every cell below
+/// its ramp in both runs) was cleared of its basemap and outlined in the
+/// domain frame's thick black stroke, like coastlines that are not there.
+pub fn drawn_difference(diff: &MapRenderRequest, a: &Field2D, b: &Field2D) -> MapRenderRequest {
+    let mut drawn = diff.clone();
+    for ((value, va), vb) in drawn.field.values.iter_mut().zip(&a.values).zip(&b.values) {
+        if value.is_nan() && va.is_finite() && vb.is_finite() {
+            *value = 0.0;
+        }
+    }
+    drawn
+}
+
 /// What run B's pass kept of one product.
 #[derive(Debug, Clone)]
 pub struct CapturedPanel {
+    /// The field the difference subtracts ([`differenced_field`]).
     pub field: Field2D,
+    /// Whether the drawn fill was a companion of `field`
+    /// ([`MapRenderRequest::difference_field`]).
+    pub companion_fill: bool,
     pub scale: ColorScale,
     pub categories: bool,
     pub rgb: bool,
@@ -625,7 +659,8 @@ pub struct CapturedPanel {
 impl CapturedPanel {
     pub fn from_request(request: &MapRenderRequest, panel: Option<PathBuf>) -> Self {
         Self {
-            field: request.field.clone(),
+            field: differenced_field(request).clone(),
+            companion_fill: request.difference_field.is_some(),
             scale: request.scale.clone(),
             categories: request.legend.mode == LegendMode::Categories,
             rgb: request.rgba_grid.is_some(),
@@ -634,6 +669,12 @@ impl CapturedPanel {
             panel,
         }
     }
+}
+
+/// The field a difference of `request` subtracts: the product's own field
+/// when the drawn fill is a companion of it, otherwise the drawn fill.
+pub fn differenced_field(request: &MapRenderRequest) -> &Field2D {
+    request.difference_field.as_ref().unwrap_or(&request.field)
 }
 
 /// The two runs' names, as the metadata line prints them.
@@ -802,21 +843,38 @@ pub fn difference_request(
              quantity"
         )));
     }
-    let floor = undrawn_floor(&a.scale);
-    let values = subtract_fields(&a.field, &b.field, floor)?;
-    let units = chrome_plan::display_units(&a.field.units);
+    let companion_fill = a.difference_field.is_some();
+    if companion_fill != b.companion_fill {
+        return Err(RustwxRenderError::Difference(format!(
+            "{product_key} fills a companion of its own field in one run and not in the other, so \
+             the two runs drew different quantities"
+        )));
+    }
+    let a_field = differenced_field(a);
+    // The floor is the drawn scale's: a companion fill's scale says nothing
+    // about the product's own field, which draws no floor.
+    let floor = if companion_fill { None } else { undrawn_floor(&a.scale) };
+    let values = subtract_fields(a_field, &b.field, floor)?;
+    let units = chrome_plan::display_units(&a_field.units);
     let (half, rule) = half_range(table, product_key, &units, &values);
     let (max_abs, defined, differing) = difference_extent(&values);
     let scale = difference_scale(table, half);
     let step = 2.0 * half / table.bands.max(2) as f64;
-    let had_overlays = !a.contours.is_empty()
+    // A companion fill counts as an overlay of the product's own field: the
+    // title names that field (`MSLP / 10m Winds` differences MSLP), not the
+    // fill it drew ([`MapRenderRequest::fill_title`]).
+    let had_overlays = companion_fill
+        || !a.contours.is_empty()
         || !a.contour_fills.is_empty()
         || !a.wind_barbs.is_empty()
         || !a.wind_streamlines.is_empty();
+    let fill_title = if companion_fill { None } else { a.fill_title.as_deref() };
     let mut request = a.clone();
     let product_name = match &a.field.product {
         ProductKey::Named(name) => name.clone(),
     };
+    request.field = a_field.clone();
+    request.difference_field = None;
     // Its own product name, so a theme's colormap for the product itself
     // is not laid over the difference bar.
     request.field.product = ProductKey::Named(format!("{product_name}_difference"));
@@ -836,11 +894,12 @@ pub fn difference_request(
     request.rgba_grid = None;
     request.contours.clear();
     request.contour_fills.clear();
+    request.projected_data_polygons.clear();
     request.wind_barbs.clear();
     request.wind_streamlines.clear();
     request.title = Some(difference_title(
         a.title.as_deref(),
-        a.fill_title.as_deref(),
+        fill_title,
         product_key,
         &units,
         had_overlays,
@@ -1092,7 +1151,8 @@ fn subtract(
     // Written where the lane asked, because every lane reads back the file
     // it asked for; the caller moves it to [`difference_path`] once the
     // product is reported, and `output` names where it will be.
-    let timing = draw_stepped(&diff, path, png_options, plot_style)?;
+    let a_field = differenced_field(request);
+    let timing = draw_stepped(&drawn_difference(&diff, a_field, &b.field), path, png_options, plot_style)?;
     let output = difference_path(path);
     let a_panel = match panel_dir {
         Some(dir) => {
@@ -1105,7 +1165,7 @@ fn subtract(
     let (max_abs, defined_cells, differing_cells) = difference_extent(&diff.field.values);
     {
         let (mut n, mut sa, mut sb, mut saa, mut sbb, mut sab, mut sd, mut sdd) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
-        for ((d, x), y) in diff.field.values.iter().zip(&request.field.values).zip(&b.field.values) {
+        for ((d, x), y) in diff.field.values.iter().zip(&a_field.values).zip(&b.field.values) {
             if !d.is_finite() || !x.is_finite() || !y.is_finite() { continue; }
             let (d, x, y) = (*d as f64, *x as f64, *y as f64);
             n += 1.0; sa += x; sb += y; saa += x * x; sbb += y * y; sab += x * y; sd += d; sdd += d * d;
@@ -1115,7 +1175,7 @@ fn subtract(
             let va = saa / n - (sa / n).powi(2);
             let vb = sbb / n - (sb / n).powi(2);
             let corr = if va > 0.0 && vb > 0.0 { cov / (va * vb).sqrt() } else { f64::NAN };
-            println!("FULLSTATS	{key}	{}	{}	{:.6}	{:.6}	{:.6}	{:.6}	{:.6}	{max_abs}", request.field.units, n as u64, sd / n, (sdd / n).sqrt(), corr, sa / n, sb / n);
+            println!("FULLSTATS	{key}	{}	{}	{:.6}	{:.6}	{:.6}	{:.6}	{:.6}	{max_abs}", a_field.units, n as u64, sd / n, (sdd / n).sqrt(), corr, sa / n, sb / n);
         }
     }
     let drawn = DrawnDifference {
@@ -1123,7 +1183,7 @@ fn subtract(
         output,
         a_panel,
         b_panel: b.panel.clone(),
-        units: chrome_plan::display_units(&request.field.units),
+        units: chrome_plan::display_units(&a_field.units),
         half_range,
         step,
         rule,
@@ -1413,5 +1473,97 @@ mod tests {
         );
         assert!(staggered.contains("A: IFS start, Init 03/15 12Z, F012"), "{staggered}");
         assert!(staggered.contains("B: GFS start, Init 03/15 18Z, F006"), "{staggered}");
+    }
+
+    #[test]
+    fn a_cell_below_the_floor_in_both_runs_is_drawn_as_no_difference_and_off_the_mesh_stays_empty() {
+        let g = grid(4, 1, 0.0);
+        // Cell 0 has no echo in either run; cell 1 has echo in one run; cell 2 is off the
+        // mesh in run B; cell 3 has echo in both.
+        let a = field(g.clone(), "dBZ", vec![-30.0, 40.0, 20.0, 30.0]);
+        let b = field(g, "dBZ", vec![-35.0, -20.0, f32::NAN, 25.0]);
+        let mut diff = MapRenderRequest::new(a.clone(), ColorScale::Discrete(difference_scale(DifferenceTable::builtin(), 50.0)));
+        diff.field.values = subtract_fields(&a, &b, Some(5.0)).unwrap();
+        // The extent counts the cells a run draws.
+        assert_eq!(difference_extent(&diff.field.values), (35.0, 2, 2));
+        let drawn = drawn_difference(&diff, &a, &b);
+        assert_eq!(drawn.field.values[0], 0.0, "no echo in either run is drawn as no difference");
+        assert_eq!(drawn.field.values[1], 35.0);
+        assert!(drawn.field.values[2].is_nan(), "off the mesh stays empty: it is the domain's edge");
+        assert_eq!(drawn.field.values[3], 5.0);
+    }
+
+    /// One run's `MSLP / 10m Winds` request as the direct lane builds it in
+    /// a difference: the companion wind speed filled (kt), MSLP contoured
+    /// and carried as the field the difference subtracts (hPa), barbs, and
+    /// a translucent fill under the contours.
+    fn mslp_winds_request(mslp_hpa: f32, wind_kt: f32) -> MapRenderRequest {
+        let g = grid(6, 5, 0.0);
+        let cells = 30;
+        let mut request = MapRenderRequest::new(
+            field(g.clone(), "kt", vec![wind_kt; cells]),
+            ColorScale::Discrete(DiscreteColorScale {
+                levels: vec![10.0, 20.0, 30.0, 40.0],
+                colors: vec![Color::BLACK; 3],
+                extend: ExtendMode::Max,
+                mask_below: Some(10.0),
+            }),
+        );
+        request.title = Some("MSLP / 10m Winds".into());
+        request.contours.push(crate::request::ContourLayer {
+            data: vec![mslp_hpa; cells],
+            levels: vec![1000.0, 1004.0],
+            color: Color::BLACK,
+            width: 1,
+            labels: true,
+            show_extrema: false,
+            pattern: Default::default(),
+            major_every: None,
+            major_width: None, rules: None,
+        });
+        request.contour_fills.push(crate::request::ContourFillLayer {
+            data: vec![mslp_hpa; cells],
+            levels: vec![1000.0],
+            colors: vec![Color::BLACK],
+        });
+        request.difference_field = Some(field(g, "hPa", vec![mslp_hpa; cells]));
+        request
+    }
+
+    #[test]
+    fn a_companion_fill_is_differenced_on_the_products_own_field_with_its_units_and_title() {
+        // The reproduced case: run A's pressure 3 hPa higher, the wind the
+        // same.  The difference drew the wind: no differing cell, "kt", and a
+        // title that said MSLP.
+        let table = DifferenceTable::builtin();
+        let a = mslp_winds_request(1013.0, 25.0);
+        let b = CapturedPanel::from_request(&mslp_winds_request(1010.0, 25.0), None);
+        assert!(b.companion_fill);
+        assert_eq!(b.field.units, "hPa");
+        let (diff, _, _, _) =
+            difference_request(&a, &b, "d01-60km_mslp_10m_winds", &DifferenceLabels::default(), table)
+                .unwrap();
+        assert_eq!(diff.field.units, "hPa");
+        assert!(diff.field.values.iter().all(|value| (value - 3.0).abs() < 1.0e-4), "{:?}", diff.field.values);
+        assert_eq!(diff.title.as_deref(), Some("MSLP difference (hPa), A minus B"));
+        assert!(diff.difference_field.is_none());
+        // Every overlay of run A is left out of the difference.
+        assert!(diff.contours.is_empty() && diff.contour_fills.is_empty() && diff.wind_barbs.is_empty());
+        assert!(diff.projected_data_polygons.is_empty());
+        // The wind scale's 10 kt floor is not applied to pressure.
+        assert!(diff.field.values.iter().all(|value| value.is_finite()));
+        // A run that drew the product without the companion fill drew another quantity.
+        let mut plain = mslp_winds_request(1010.0, 25.0);
+        plain.difference_field = None;
+        let err = difference_request(
+            &a,
+            &CapturedPanel::from_request(&plain, None),
+            "d01-60km_mslp_10m_winds",
+            &DifferenceLabels::default(),
+            table,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("companion"), "{err}");
     }
 }

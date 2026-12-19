@@ -349,6 +349,12 @@ def test_shipped_unit_packs_hold_every_current_loader_request(tmp_path):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     directory = aot.DEFAULT_PACK.parent / 'kernel-packs'
+    # Either companion may hold a unit pack (the loader looks in both; 3.0.18 put the GFDL packs in the startup one).
+    try:
+        from gpuwm_kernels_startup import data_path as startup_data
+        folders = (directory, startup_data() / 'kernel-packs')
+    except ModuleNotFoundError:
+        folders = (directory, root / 'gpuwm-kernels-startup' / 'gpuwm_kernels_startup' / 'data' / 'kernel-packs')
     missing = []
     # The families this tool builds; firstrun is built from recorded runs (tools/build_firstrun_pack.py).
     for family in sorted(module.FAMILIES):
@@ -364,7 +370,7 @@ def test_shipped_unit_packs_hold_every_current_loader_request(tmp_path):
                 request = aot.recipe(entry)
                 wanted[(request['module_key'], tuple(request['options']))] = (
                     label, request['compile_request'])
-        files = sorted(directory.glob(family + '-*.json.xz'))
+        files = sorted({path for folder in folders for path in folder.glob(family + '-*.json.xz')})
         assert files, f'no shipped {family} unit pack'
         for path in files:
             held = {(r['module_key'], tuple(r['options']), r['arch'],

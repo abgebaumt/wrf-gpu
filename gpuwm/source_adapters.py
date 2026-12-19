@@ -198,6 +198,17 @@ class SourceAdapter:
     #: not downloaded.  Set, ``gpuwm prep --as-posted`` prepares it lead by
     #: lead with no network posting row; ``None`` keeps the posting-row rule.
     local_posting: str | None = None
+    #: For a source cut from the user's own run over a window (a gpuwm-hex
+    #: export), the command that cuts it, with ``{window}`` and ``{out}``
+    #: left to fill.  ``gpuwm domain`` prints it filled in, the window
+    #: measured over the root's footprint and ``window_margin_deg``
+    #: (:func:`gpuwm.domain_wizard.region_latlon_window`), so the frames
+    #: cover the chain the config plans.  ``None`` prints no such line.
+    window_export: str | None = None
+    #: Degrees the window this source must cover keeps beyond the root's
+    #: footprint, when the source's own spacing sets it rather than the
+    #: wizard's 2-degree default.  ``None`` keeps the default.
+    window_margin_deg: float | None = None
     #: Hours of this source's 2 m air temperature that inland water beyond
     #: the source's reach averages (WRF use_tavg_for_tsk, WPS avg_tsfc).
     #: ``None`` keeps the WPS day (24 h); ``0`` takes the start time's own
@@ -481,6 +492,8 @@ def _adapter(
     forcing_interval_seconds: float | None = None,
     fetch_entire_window: bool = False,
     local_posting: str | None = None,
+    window_export: str | None = None,
+    window_margin_deg: float | None = None,
     inland_air_mean_hours: float | None = None,
     fetch_requires_retrieve: bool = False,
     certified_source_top_pa: float | None = None,
@@ -554,6 +567,8 @@ def _adapter(
         forcing_interval_seconds=forcing_interval_seconds,
         fetch_entire_window=fetch_entire_window,
         local_posting=local_posting,
+        window_export=window_export,
+        window_margin_deg=window_margin_deg,
         inland_air_mean_hours=inland_air_mean_hours,
         fetch_requires_retrieve=fetch_requires_retrieve,
         certified_source_top_pa=certified_source_top_pa,
@@ -581,6 +596,20 @@ def _adapter(
         forecast_time_cycle_argument=forecast_time_cycle_argument,
         case_data_file=case_data_file, case_data_vtable=case_data_vtable,
     )
+
+
+#: The margin, in degrees, a gpuwm-hex export window keeps around an ArWen
+#: root's footprint: ten cells of a 60 km parent, the global hex row, on the
+#: export's lat-lon grid (one cell is the mesh spacing over 6370 km, the
+#: sphere rw_mpas_convert sizes a region on).  Ten cells hold every donor the
+#: preparation reaches from a root point: the 8-cell land/water matching
+#: search of a masked field (``gpuwm.ingest.horiz._MASKED_SEARCH_RADIUS``)
+#: and the 2 cells the sixteen-point stencil reaches past a point.  A finer
+#: parent's cells are smaller, so its ten fit inside.  THE BREAKAGE IT
+#: PREVENTS: the wizard's generic 2-degree margin is under four cells of a
+#: 60 km export, so a coastal point near the root's edge matched land or
+#: water inside a window cut to it instead of its own nearest.
+HEX_EXPORT_WINDOW_MARGIN_DEG = 10 * 60.0 / (6370.0 * math.pi / 180.0)
 
 
 #: The 3 km CONUS Lambert, as the grid-definition section of both HRRR's
@@ -3151,6 +3180,12 @@ _ADAPTERS = (
             "forecast closes it; python -m gpuwm.local_posting --source "
             "hex-global --ready-list EXPORT/export-ready.jsonl publishes "
             "them for gpuwm prep --as-posted"),
+        # `gpuwm domain` prints this line with the window measured over the
+        # root's footprint and the margin below (HEX-ARWEN-CHAIN-2026-12-18
+        # finding 6: it printed lat/lon bounds the export does not take).
+        window_export=("gpuwm-hex export RUN --field-set full "
+                       "--window {window} --out {out}"),
+        window_margin_deg=HEX_EXPORT_WINDOW_MARGIN_DEG,
         # A parent produced beside the nest posts a lead per parent hour: a
         # daily mean over its first 24 h held the nest's head until the whole
         # parent forecast was done (box G 2026-10-23: the as-posted head

@@ -3091,11 +3091,7 @@ def test_the_gpu_extras_carry_the_cuda_toolkit_cupy_cannot_run_without():
     extras = _extras()
     for major in (12, 13):
         resolved = _resolve_extra(extras, f"gpu-cu{major}")
-        # One CuPy entry carries the floor and [ctk]; 3.0.17 adds a bare upper cap beside it (CuPy 14.3.0 removed
-        # the cache-key function gpuwm calls; tests/test_cupy_extras_cap.py), which may only bound from above.
-        caps = [dep for dep in resolved if dep.startswith(f"cupy-cuda{major}x<")]
-        assert all(len(cap.split("<")) == 2 and "," not in cap for cap in caps), caps
-        wheel = [dep for dep in resolved if dep.startswith("cupy") and dep not in caps]
+        wheel = [dep for dep in resolved if dep.startswith("cupy")]
         assert len(wheel) == 1, resolved
         assert wheel[0].startswith(f"cupy-cuda{major}x[ctk]"), (
             f"[gpu-cu{major}] asks for {wheel[0]!r}; without the [ctk] "

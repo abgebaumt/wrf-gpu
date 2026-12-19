@@ -26,9 +26,12 @@ def _rk3_graph_fast_numerics(monkeypatch):
     ``tests/conftest.py`` sets ``GPUWM_NUMERICS=strict`` for the whole battery.
     This fixture resets ``numerics._mode = None``, sets ``GPUWM_NUMERICS=fast``
     and ``gpuwm.wrf_exact.ENABLED = False``, clears graph/stats caches, and
-    restores strict numerics + CuPy memo cleanly on teardown so refusal tests
-    and subsequent battery files remain completely isolated.
+    restores strict numerics + CuPy memo on teardown.  Kernels an earlier
+    strict test left loaded are dropped here, so both arms really run fast;
+    conftest's ``_kernels_of_another_numerics_mode_dropped`` drops the fast
+    ones afterwards.
     """
+    from conftest import drop_kernel_handles
     from gpuwm import numerics
     import gpuwm.wrf_exact as exact
     from gpuwm.core import rk3_graph
@@ -40,21 +43,11 @@ def _rk3_graph_fast_numerics(monkeypatch):
     monkeypatch.delenv("GPUWM_RK3_GRAPH", raising=False)
     rk3_graph.reset_stats()
     rk3_graph.clear_graphs()
+    drop_kernel_handles()
     yield
     rk3_graph.reset_stats()
     rk3_graph.clear_graphs()
-    from gpuwm.core import kernels as _kernels
     numerics._mode = None
-    for _fn in (
-        _kernels.load_module,
-        _kernels.load_module_int_defines,
-        _kernels.load_module_unflushed,
-        _kernels.load_module_no_ftz,
-        _kernels.get_kernel,
-        _kernels.get_kernel_int_defines,
-        _kernels.get_kernel_unflushed,
-    ):
-        _fn.cache_clear()
     cp.clear_memo()
 
 

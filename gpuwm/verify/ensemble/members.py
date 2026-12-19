@@ -25,6 +25,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
+from gpuwm.io.netcdf_serialization import netcdf4_session
 
 RCP = 287.04 / 1004.5
 TIME_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})[_T](\d{2})[:_](\d{2})[:_](\d{2})")
@@ -90,6 +91,7 @@ class WrfoutMember(Member):
         f = self.files.get(valid)
         return None if f is None else netCDF4.Dataset(f)
 
+    @netcdf4_session()
     def grid(self):
         d = self._open(min(self.files))
         try:
@@ -105,6 +107,7 @@ class WrfoutMember(Member):
     def valid_times(self):
         return sorted(self.files)
 
+    @netcdf4_session()
     def fields(self, valid):
         d = self._open(valid)
         if d is None:
@@ -142,6 +145,7 @@ class WrfoutMember(Member):
         finally:
             d.close()
 
+    @netcdf4_session()
     def columns(self, valid, cells):
         d = self._open(valid)
         if d is None or not cells:
@@ -212,7 +216,7 @@ class PoolMember(Member):
                         t = str(z["valid_time"])
             else:
                 import netCDF4
-                with netCDF4.Dataset(f) as d:
+                with netcdf4_session(), netCDF4.Dataset(f) as d:
                     t = getattr(d, "valid_time", None)
                     if t is None and "Times" in d.variables:
                         t = b"".join(np.asarray(d.variables["Times"][0])).decode()
@@ -230,7 +234,7 @@ class PoolMember(Member):
                 data = {k: np.asarray(z[k]) for k in z.files}
         else:
             import netCDF4
-            with netCDF4.Dataset(f) as d:
+            with netcdf4_session(), netCDF4.Dataset(f) as d:
                 data = {k: np.asarray(d.variables[k][:]).squeeze() for k in d.variables
                         if d.variables[k].dtype.kind == "f"}
                 for attr in ("grid_spacing_m", "DX"):
@@ -243,7 +247,7 @@ class PoolMember(Member):
         data = self._frame(min(self.files))
         if self.coordinates is not None and not any(k in data for k in ("XLAT", "latitude", "lat")):
             import netCDF4
-            with netCDF4.Dataset(self.coordinates) as d:
+            with netcdf4_session(), netCDF4.Dataset(self.coordinates) as d:
                 data = {**data, "XLAT": np.asarray(d.variables["XLAT"][:]).squeeze(),
                         "XLONG": np.asarray(d.variables["XLONG"][:]).squeeze()}
         lat = next(data[k] for k in ("XLAT", "latitude", "lat") if k in data).astype(np.float32)

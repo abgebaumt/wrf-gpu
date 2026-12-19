@@ -639,7 +639,11 @@ def _warm_side_by_side(profiles, levels, workers, say, rows, failed):
                 f"{outcome['seconds']:.1f} s; downward longwave {outcome['longwave']}"
                 + (" (retried alone after running out of card memory)" if retried else ""))
 
-    with concurrent.futures.ProcessPoolExecutor(workers, mp_context=context) as pool:
+    from gpuwm import compile_memory
+
+    # Each worker opens its own compile pool: together they stay inside one host-memory budget.
+    with concurrent.futures.ProcessPoolExecutor(workers, mp_context=context, initializer=compile_memory.share_between,
+                                                initargs=(workers,)) as pool:
         futures = {pool.submit(_profile_worker, profile, int(levels)): profile
                    for profile in profiles}
         for future in concurrent.futures.as_completed(futures):

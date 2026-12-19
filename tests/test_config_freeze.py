@@ -344,6 +344,9 @@ def test_new_fields_are_reviewed_defaults_appended_last():
     assert groundwater.kw_only and groundwater.default == 30.0
     assert names.index("wtddt")==names.index("opt_tdrn")+1
     names.remove("wtddt")
+    assert names.pop() == "vinterp_ground_floor"
+    assert RunConfig.__dataclass_fields__["vinterp_ground_floor"].default is False
+    assert RunConfig.__dataclass_fields__["vinterp_ground_floor"].kw_only
     # Theta relaxed on inflow cells only (experimental, opt-in): off,
     # keyword-only, appended last.
     assert names.pop() == "relax_theta_inflow_only"
@@ -575,6 +578,9 @@ def test_new_fields_are_reviewed_defaults_appended_last():
     from gpuwm import correct_mode
     assert names[-4:] == ['sf_ocean_physics', 'oml_hml0', 'oml_gamma', 'oml_relaxation_time']
     names = names[:-4]
+    # 3.0.18 MY3 (MYNN repair fill heat), keyword-only like HN1.
+    assert names.pop() == 'mynn_fill_heat_once'
+    assert RunConfig.__dataclass_fields__['mynn_fill_heat_once'].kw_only
     # 3.0.16 MY2 (MYNN column water), keyword-only like HN1.
     assert names.pop() == 'mynn_column_mass'
     assert RunConfig.__dataclass_fields__['mynn_column_mass'].kw_only
@@ -602,7 +608,7 @@ def test_new_fields_are_reviewed_defaults_appended_last():
      'wsm3_conservative_surface', 'wsm5_conservative_surface',
      'wsm7_conservative_surface', 'hydrometeor_handover_numbers',
      'noahmp_melt_reset_esat', 'mynn_boulac_down_sign', 'pbl_boulac_down_sign',
-     'mynn_column_mass'):
+     'mynn_column_mass', 'mynn_fill_heat_once'):
         assert RunConfig.__dataclass_fields__[field].default is correct_mode.CORRECT_KEYS_DEFAULT
         assert correct_mode.CORRECT_KEYS_DEFAULT is (not correct_mode.STRICT)
     from gpuwm.lightning_contract import LIGHTNING_DEFAULTS
@@ -992,6 +998,7 @@ def _check_frozen_defaults(actual):
         assert actual.pop(key) == value
     assert actual.pop("rain_mix6_off") is False
     assert actual.pop("relax_theta_inflow_only") is False
+    assert actual.pop("vinterp_ground_floor") is False
     assert actual.pop("aercu_opt") == 0
     # Derived marker (2582c065c99): whether h_sca_adv_order was left unset.
     actual.pop("_legacy_h_sca")
@@ -1084,6 +1091,8 @@ def _check_frozen_defaults(actual):
     assert actual.pop("pbl_boulac_down_sign") is CORRECT_KEYS_DEFAULT
     # 3.0.16: MY2, the MYNN column water key, same default.
     assert actual.pop("mynn_column_mass") is CORRECT_KEYS_DEFAULT
+    # 3.0.18: MY3, the MYNN repair fill-heat key, same default.
+    assert actual.pop("mynn_fill_heat_once") is CORRECT_KEYS_DEFAULT
     # Declared default correction, 2.8.8 (test above).
     assert actual.pop("terrain_clock") == "local_face"
     assert actual.pop("use_rap_aero_icbc") is False

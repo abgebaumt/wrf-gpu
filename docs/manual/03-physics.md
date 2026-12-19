@@ -76,11 +76,12 @@ the measurement is one idealized dry convective boundary layer, six seeds, one c
 one day; agreement with a published similarity curve, not skill against
 observations, and it moved no maturity rung [docs/public/PHYSICS.md:883-891].
 
-MYNN's option identity is pinned: eleven knobs (`bl_mynn_closure` 2.6, cloudpdf 2,
+MYNN's option identity is pinned: ten knobs (`bl_mynn_closure` 2.6, cloudpdf 2,
 mixlength 1, edmf 1, edmf_mom 1, edmf_tke 0, cloudmix 1, mixqt 0,
-output 0, tkeadvect false, `icloud_bl` 1; mixscalars is separately admitted
-at 0/1 with 1 pinned to bl_pbl_physics=5 + mp_physics=28 + bldt=0)
-have exactly one implemented value each,
+output 0, `icloud_bl` 1; mixscalars is separately admitted
+at 0/1 with 1 pinned to bl_pbl_physics=5 + mp_physics=28 + bldt=0, and
+`bl_mynn_tkeadvect` takes false, the default, or true, which advects QKE
+as the `qke_adv` scalar) have exactly one implemented value each,
 refused before the run starts rather than three hours into a forecast
 [docs/public/PHYSICS.md:920-933; gpuwm/config.py MYNN_PBL_OPTION_IDENTITY]. One
 genuine WRF-inherited pairing rule: the MYNN surface layer requires the PBL slot to
@@ -339,7 +340,7 @@ transfer varies on cloud timescales, not grid scales, so nothing about halving d
 makes a shorter radiation interval more correct; WRF's own namelist guidance says to
 set `radt` once for the coarsest domain and use the same value for every nest. The
 wizard's `radt_ladder_minutes` returns the root's `radt` for every domain
-[gpuwm/domain_wizard.py:2526-2558]. The rule it replaced, `radt = max(1.0, dx_km)`
+[gpuwm/domain_wizard.py:2567-2599]. The rule it replaced, `radt = max(1.0, dx_km)`
 per nest (shipped in v2.4.1), was wrong in both directions: under the 12-minute
 suites a 12-3-1-0.5 ladder emitted 12/3/1/1, radiation once a simulated minute on
 both sub-km rungs, and the floor flattened the bottom of the ladder (1 km and 500 m

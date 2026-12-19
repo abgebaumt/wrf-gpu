@@ -105,7 +105,8 @@ def _launch_flag_inputs(args):
                         restart=getattr(args, "restart", None),
                         lake_state=getattr(args, "lake_state", None))
     from gpuwm.go_cli import _checkpoint_retention
-    with memory_gate_override(args.no_memory_gate), _visual_scope(args.verify_visuals), _checkpoint_retention(args.keep_checkpoints):
+    with memory_gate_override(args.no_memory_gate), _visual_scope(args.verify_visuals), _checkpoint_retention(
+            args.keep_checkpoints, named=getattr(args, "checkpoint_at", None)):
         return run_wrf_forecast(directory, outdir, restart=args.restart,
             allow_shared_gpu=args.allow_shared_gpu,
             exclusive_gpu=not args.no_supervise,
@@ -147,7 +148,7 @@ def launch(args, *, observer=None):
     from gpuwm.go_cli import _checkpoint_retention
     with (memory_gate_override(args.no_memory_gate),
           _visual_scope(args.verify_visuals),
-          _checkpoint_retention(args.keep_checkpoints)):
+          _checkpoint_retention(args.keep_checkpoints, named=getattr(args, "checkpoint_at", None))):
         return run_wrf_forecast(
             directory, outdir, restart=args.restart,
             render_products=args.render_products,

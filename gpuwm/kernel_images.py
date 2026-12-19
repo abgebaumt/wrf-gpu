@@ -79,9 +79,11 @@ def load_pins(path: Path | None = None) -> dict:
 
 
 def bundle_pin(identity, pins=None):
-    from gpuwm.kernel_pack import digest
+    """The pin of ``identity``'s whole first-run pack: by its compiler binding (gpuwm.kernel_pack.binding), the
+    NVRTC build, so CuPy 14.2 and 14.3 installs of one NVRTC fetch the one pack that holds both releases' rows."""
+    from gpuwm.kernel_pack import binding_digest
     pins = load_pins() if pins is None else pins
-    return pins["bundles"].get(digest(identity))
+    return pins["bundles"].get(binding_digest(identity))
 
 
 def cache_directory() -> Path:
@@ -198,8 +200,8 @@ def on_this_machine(identity):
 
 def bundle_path(identity, *, fetch=True, pins=None):
     """The verified whole first-run pack for ``identity`` on this machine, fetching it once; else None."""
-    from gpuwm.kernel_pack import digest
-    key = digest(identity)
+    from gpuwm.kernel_pack import binding_digest
+    key = binding_digest(identity)
     with _LOCK:
         if key in _RESOLVED:
             return _RESOLVED[key]

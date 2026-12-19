@@ -159,7 +159,7 @@ def test_completed_batch_reuses_one_job_and_rejects_changed_identity(tmp_path, m
         fetched.append(key)
         return {"package_root": str(tmp_path / "sealed-weights")}
     monkeypatch.setattr(hf_fetch, "fetch", fetch_weights)
-    monkeypatch.setattr(earth2_run, "earth2_python", lambda: "isolated-python")
+    monkeypatch.setattr(earth2_run, "earth2_python", lambda *_: "isolated-python")
     prefix = ["pool-helper", "--cards", "1", "e2c-test", "--", "timeout", "600"]
     monkeypatch.setenv("GPUWM_EARTH2_STAGE_PREFIX", json.dumps({"model": prefix}))
 

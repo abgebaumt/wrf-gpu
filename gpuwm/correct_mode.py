@@ -123,6 +123,21 @@ MY2  MYNN's vertical transport loses or makes column water on three of its
      (mynn471_gpu.post_run_mass).  WRF 4.6.1's closes to 0.1% of the flux and
      does not read the key.
 
+MY3  MYNN's moisture repair (moisture_check) fills a layer's negative cloud
+     water, ice or snow from its vapour and adds the latent heat of the fill
+     to the ``th`` it is handed.  WRF 4.6.1 hands it thl, then builds theta
+     from that thl and the filled cloud water and ice, which carry the same
+     heat again: every cloud-water or ice fill heats its layer twice
+     (WOOF issue 6).  NCAR/MYNN-EDMF e4476911 (v6.1.0, 7 Oct 2026)
+     builds theta before the repair and lets the repair add its heat to the
+     tendency; correct mode compiles the same order into the wrf_461 and
+     gsd_41 tendency kernel (kernels/mynn_pbl.cu, MYNN_FILL_HEAT_ONCE), in its
+     fast and ArWen+ forms too.  The snow fill was already counted once (the
+     theta rebuild has no snow term) and still is.  WRF 4.7.1's MYNN carries
+     the same order and 4.8.0's builds theta from the pre-mixing cloud (the
+     other half of the same upstream fix); both are their own generated
+     sources and are listed as uncorrected (:data:`KEY_UNREAD`).
+
 WHICH SCHEMES CARRY EACH FINDING is data too (:attr:`Correction.carriers`),
 separate from which schemes a key corrects (:data:`KEY_SCOPE`).  A domain
 whose schemes carry a finding that no key in scope corrects is listed as
@@ -289,6 +304,20 @@ CORRECTIONS: tuple[Correction, ...] = (
         # GSD 4.1 and the two generated WRF generations (CARRIER_GENERATIONS).
         carriers=(("bl_pbl_physics", (5,)),),
     ),
+    Correction(
+        finding="MY3",
+        keys=("mynn_fill_heat_once",),
+        summary=(
+            "MYNN moisture repair heats its layer once: theta is built from "
+            "the mixed thl and condensate before the repair, which adds the "
+            "latent heat of its own cloud-water, ice or snow fill, as "
+            "NCAR/MYNN-EDMF e4476911 (v6.1.0) does, instead of after it, "
+            "where the heat of a cloud-water or ice fill was in both thl and "
+            "the filled condensate"),
+        # Every MYNN generation (CARRIER_GENERATIONS); the key is compiled
+        # into wrf_461 and gsd_41 (KEY_UNREAD names the other two).
+        carriers=(("bl_pbl_physics", (5,)),),
+    ),
 )
 
 #: Finding -> ``(selector, absent value, values)``: a carrier that is a
@@ -304,6 +333,10 @@ CARRIER_GENERATIONS: Mapping[str, tuple[str, str, tuple[str, ...]]] = {
     # MY2: gsd_41's transport has no air density; wrf_471's and wrf_480's
     # wrapper does not close.  wrf_461's does.
     "MY2": ("bl_mynn_version", "wrf_461", ("gsd_41", "wrf_471", "wrf_480")),
+    # MY3: wrf_461 and gsd_41 (its default cloud-tendency form) and wrf_471
+    # repair into thl and rebuild theta after; wrf_480 rebuilds it from the
+    # pre-mixing cloud.
+    "MY3": ("bl_mynn_version", "wrf_461", ("wrf_461", "gsd_41", "wrf_471", "wrf_480")),
 }
 
 #: Key -> ``(selector, absent value, values)``: a key read only under one
@@ -344,6 +377,8 @@ KEY_SCOPE: Mapping[str, tuple[str, tuple[int, ...]]] = {
     "pbl_boulac_down_sign": ("bl_pbl_physics", (8, 17)),
     # MY2: the MYNN PBL, off wrf_461 (KEY_GENERATIONS).
     "mynn_column_mass": ("bl_pbl_physics", (5,)),
+    # MY3: the tendency kernel of the wrf_461/gsd_41 MYNN unit.
+    "mynn_fill_heat_once": ("bl_pbl_physics", (5,)),
 }
 
 #: Key -> ``(selector, values)``: selections inside :data:`KEY_SCOPE` under
@@ -352,6 +387,7 @@ KEY_SCOPE: Mapping[str, tuple[str, tuple[int, ...]]] = {
 #: uncorrected, never as applied.
 KEY_UNREAD: Mapping[str, tuple[str, tuple[str, ...]]] = {
     "mynn_boulac_down_sign": ("bl_mynn_version", ("wrf_471", "wrf_480")),
+    "mynn_fill_heat_once": ("bl_mynn_version", ("wrf_471", "wrf_480")),
 }
 
 

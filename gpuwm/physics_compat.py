@@ -3216,6 +3216,43 @@ def physics_selection_differences(
                 return True
         return False
 
+    def vertical_bounds_were_widened(name: str) -> bool:
+        # A raised column ceiling admits deeper grids and changes nothing a
+        # grid the old ceiling admitted computes; the complete old option
+        # must still hash exactly, with only its maximum lowered.  Breakage:
+        # 3.0.18 raised Thompson's, UDM's and RCON's ceilings from 256 to
+        # 1,024 levels (refusal audit rows 25/26), and every preparation an
+        # earlier release made with them was refused ("registry physics of
+        # components.microphysics.options.thompson-mp8 (changed)").
+        kind, _, rest = name.partition(".")
+        component, separator, option_id = rest.partition(".options.")
+        if kind != "components" or not separator:
+            return False
+        option = ((registry.get("components") or {}).get(component, {}).get("options") or {}).get(option_id)
+        if not isinstance(option, Mapping):
+            return False
+        if expected_parts.get(name) != canonical_sha256(strip_registry_documentation(option)):
+            return False
+        consumers = option.get("consumers")
+        bounds = consumers.get("vertical_level_bounds") if isinstance(consumers, Mapping) else None
+        if not isinstance(bounds, Mapping):
+            return False
+        nz = _selection_value_or_absent(settings, "nz") if settings is not None else _ABSENT
+        for previous in option.get("compatible_previous_vertical_level_bounds", ()):
+            if not (isinstance(previous, list) and len(previous) == 2):
+                continue
+            low, high = previous
+            if (low != bounds.get("minimum") or not isinstance(high, int)
+                    or (bounds.get("maximum") is not None and high > bounds["maximum"])):
+                continue
+            if isinstance(nz, int) and nz > high:
+                continue
+            prior = {**option, "consumers": {
+                **consumers, "vertical_level_bounds": {**bounds, "maximum": high}}}
+            if recorded_parts.get(name) == canonical_sha256(strip_registry_documentation(prior)):
+                return True
+        return False
+
     # A receipt written before registry_physics existed (or in another
     # identity schema) resolves to every part its document had; the
     # selection's own scope is then this build's.  A receipt's own parts
@@ -3240,6 +3277,8 @@ def physics_selection_differences(
         if knob_gained_a_per_domain_form(name):
             continue
         if forbidden_values_were_extended(name):
+            continue
+        if vertical_bounds_were_widened(name):
             continue
         if (name not in recorded_parts and name in expected_parts
                 and part_added_at_off_value(name)):

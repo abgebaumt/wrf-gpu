@@ -682,6 +682,31 @@
 -        // asymmetry is WRF's, not a transcription slip.
 -        dth[idx] = 0.0f;
 -    }
+-#if defined(MYNN_FILL_HEAT_ONCE)
+-    // Correct-mode MY3 (RunConfig.mynn_fill_heat_once; NCAR/MYNN-EDMF
+-    // e4476911, v6.1.0): theta from the mixed thl and the mixed condensate
+-    // BEFORE the repair, which then adds the latent heat of its own fill to
+-    // dth, once.  WRF 4.6.1 builds theta AFTER the repair, from thl (to which
+-    // the repair, handed thl as its ``th``, has added that heat) and from the
+-    // filled condensate (which carries it again): every fill heated its layer
+-    // twice.  The fork's defect form never calls the repair and keeps its own
+-    // theta below.
+-#if defined(MYNN_GSD41)
+-    if (!old_cloud_tendencies)
+-#endif
+-    for (int k = 0; k < nz; ++k) {
+-        int idx = base + k;
+-        dth[idx] = MYNN_DIV(
+-            MYNN_SUB(
+-                MYNN_ADD(
+-                    MYNN_ADD(thl[idx],
+-                             MYNN_MUL(MYNN_DIV(xlvcp, exner[idx]),
+-                                      sqc2[idx])),
+-                    MYNN_MUL(MYNN_DIV(xlscp, exner[idx]), sqi2[idx])),
+-                th[idx]),
+-            delt);
+-    }
+-#endif
 -#if defined(MYNN_GSD41)
 -    if (!old_cloud_tendencies) {
 -#endif
@@ -811,6 +836,10 @@
  
 -#if defined(MYNN_GSD41)
 -    // Fork :3487-3497 under the explicit defect form; conserving heat otherwise.
+-#if defined(MYNN_FILL_HEAT_ONCE)
+-    // MY3: the conserving form was written before the repair, above.
+-    if (old_cloud_tendencies)
+-#endif
 -    for (int k = 0; k < nz; ++k) {
 -        int idx = base + k;
 -        dth[idx] = MYNN_DIV(
@@ -824,8 +853,9 @@
 -                th[idx]),
 -            delt);
 -    }
--#else
+-#elif !defined(MYNN_FILL_HEAT_ONCE)
 -    // ---- module_bl_mynn.F:5033-5046 theta --------------------------------
+-    // (Under MY3 it was written before the repair, above.)
 -    for (int k = 0; k < nz; ++k) {
 -        int idx = base + k;
 -        dth[idx] = MYNN_DIV(

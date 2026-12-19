@@ -122,6 +122,22 @@ km, 2 h (Thompson 28, RUC, legacy RRTMG): domain-mean precipitable water 31.93 t
 W m-2, 2 m temperature -0.005 K. With `mynn_column_mass = false` all 5,080 variable
 frames of the second are 3.0.16-candidate 1294b517d3's byte for byte.
 
+## Moisture repair
+
+`moisture_check` fills a layer's negative cloud water, ice or snow from its
+vapour and adds the latent heat of the fill to the `th` it is handed. WRF
+4.6.1 hands it thl and then builds theta from that thl and from the filled
+cloud water and ice, so the heat of those fills is counted twice (the theta
+rebuild has no snow term, so a snow fill counts once). `mynn_fill_heat_once`
+(correct-mode finding MY3, on by default from 3.0.18) builds theta before the
+repair and lets the repair add its heat to the theta tendency, the order of
+NCAR/MYNN-EDMF commit e4476911 (v6.1.0, Apache-2.0). It is compiled into the
+`wrf_461` and `gsd_41` tendency kernel under `MYNN_FILL_HEAT_ONCE`; the fork's
+own cloud form (`bl_mynn_cloud_tendency_form = "gsd_41"`) has no repair.
+`wrf_471` and `wrf_480` are generated sources that do not read the key.
+`tests/test_mynn_fill_heat_once.py` holds the arithmetic on the WRF 4.6.1
+tendency oracle's columns, on the CPU and the card.
+
 ## Selection
 
 The HRRR and RAP rows of `gpuwm/data/physics_sources/request-defaults.v1.toml`

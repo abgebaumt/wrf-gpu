@@ -158,7 +158,7 @@ pub(super) fn build_render_request(
 ) -> Result<(MapRenderRequest, DirectRequestBuildTiming), Box<dyn std::error::Error>> {
     let mut timing = DirectRequestBuildTiming::default();
     let field_prepare_start = Instant::now();
-    let filled_field = render_filled_field(recipe, filled, extracted)?;
+    let (filled_field, companion_fill) = render_filled_field_marked(recipe, filled, extracted)?;
     timing.field_prepare_ms = field_prepare_start.elapsed().as_millis();
     let overlay_only = should_render_overlay_only(filled.selector, recipe.contours.is_some());
     let visual_mode = visual_mode_for_direct_recipe(recipe, filled.selector, overlay_only);
@@ -235,6 +235,17 @@ pub(super) fn build_render_request(
     request.empty_note = empty_note_for_recipe(recipe, filled.selector);
     request.title = Some(static_title_with_suffix(recipe.title));
     request.fill_title = fill_title(recipe, companion_wind(recipe, filled, extracted).is_some());
+    // A run difference of a product that fills the companion wind speed
+    // (MSLP / 10m Winds, the isobaric Height / Winds and Heights / Wind
+    // Speed maps) subtracts the product's own field, the pressure or the
+    // height, in the units its own fill would draw
+    // (rustwx_render::difference).  THE BREAKAGE THIS PREVENTS: the
+    // difference took the drawn fill, so a run with its pressure raised drew
+    // no differing cell, in kt.  Only while a difference is in progress:
+    // every other render is unchanged.
+    if rustwx_render::difference::stage().is_some() {
+        carry_own_field(recipe, filled, companion_fill, &mut request);
+    }
     // A cloud-cover plane stored yes/no (a run that wrote no cloud fraction) is drawn as one; any other on the fixed
     // cloud-cover table, whatever this frame's values (plot_design::present_cloud_plane).
     if recipe.style == RenderStyle::WeatherCloudCover {
@@ -280,7 +291,15 @@ pub(super) fn build_render_request(
         barb_layer_cache,
         barb_stride_cache,
     );
-    apply_planned_wind_layers(&mut request, filled.grid.shape);
+    // A zoom (`--bounds`) draws a box of a larger grid: its barbs are spaced
+    // by the cells inside the box, not by the whole grid's.
+    let cells_across = if crate::shared_context::zoom_frame_requested() && !request.wind_barbs.is_empty() {
+        let (visible_nx, visible_ny) = visible_grid_span(&filled.grid, bounds);
+        Some((visible_nx, visible_ny))
+    } else {
+        None
+    };
+    apply_planned_wind_layers(&mut request, filled.grid.shape, cells_across);
     timing.barb_prepare_ms = barb_prepare_start.elapsed().as_millis();
     if !overlay_only {
         let contour_fill_start = Instant::now();
@@ -306,15 +325,23 @@ pub(super) fn build_render_request(
 /// Streamlines left on automatic are dropped when the product draws
 /// barbs: every WRF grid turned them on, and under barbs they read as
 /// hatching.  `--streamlines` still draws them.
+///
+/// `visible`: the grid points across and down the map when it shows only
+/// part of the grid (a `--bounds` zoom).  THE BREAKAGE THIS PREVENTS: a zoom
+/// of a 60 km global grid onto a 50 x 26 degree box spaced its barbs by the
+/// whole globe's 664 columns across the map, about 300 px apart, so eight
+/// barbs (or arrows) drew over a deep low.  `None` keeps the whole grid.
 fn apply_planned_wind_layers(
     request: &mut MapRenderRequest,
     shape: rustwx_core::GridShape,
+    visible: Option<(usize, usize)>,
 ) {
     let Some(plan) = request.canvas_plan() else {
         return;
     };
-    let cells_x = shape.nx.saturating_sub(1).max(1) as f64;
-    let cells_y = shape.ny.saturating_sub(1).max(1) as f64;
+    let (nx, ny) = visible.unwrap_or((shape.nx, shape.ny));
+    let cells_x = nx.saturating_sub(1).max(1) as f64;
+    let cells_y = ny.saturating_sub(1).max(1) as f64;
     let px_per_cell_x = plan.map.w as f64 / cells_x;
     let px_per_cell_y = plan.map.h as f64 / cells_y;
     // The glyph grows with the size class the way its spacing does: a
@@ -486,7 +513,10 @@ fn maybe_apply_experimental_projected_contours(
         | NativeContourRenderMode::Signature => false,
         NativeContourRenderMode::ExperimentalAllProjected => true,
     };
-    if !enabled {
+    // A run difference subtracts the field cell by cell, and this fill moves
+    // it into polygons and leaves the field NaN, so a difference keeps the
+    // raster fill.
+    if !enabled || rustwx_render::difference::stage().is_some() {
         return Ok(());
     }
     let Some(projected_domain) = request.projected_domain.as_ref() else {
@@ -578,8 +608,18 @@ pub(super) fn render_filled_field(
     field: &SelectedField2D,
     extracted: &HashMap<FieldSelector, SelectedField2D>,
 ) -> Result<rustwx_core::Field2D, Box<dyn std::error::Error>> {
+    Ok(render_filled_field_marked(recipe, field, extracted)?.0)
+}
+
+/// The field a product fills, and whether that fill is the companion wind
+/// speed of the product's own field rather than the field itself.
+fn render_filled_field_marked(
+    recipe: &PlotRecipe,
+    field: &SelectedField2D,
+    extracted: &HashMap<FieldSelector, SelectedField2D>,
+) -> Result<(rustwx_core::Field2D, bool), Box<dyn std::error::Error>> {
     if let Some(wind_speed) = derived_companion_wind_speed_fill(recipe, field, extracted)? {
-        return Ok(wind_speed);
+        return Ok((wind_speed, true));
     }
     let mut converted = convert_filled_field(recipe, field);
     if crate::plot_design::smooth_fill_row(recipe.slug)
@@ -587,7 +627,21 @@ pub(super) fn render_filled_field(
     {
         cyclonic_signed(&mut converted.values, &field.grid.lat_deg);
     }
-    Ok(converted)
+    Ok((converted, false))
+}
+
+/// The product's own field beside a companion fill, for a run difference to subtract
+/// (`rustwx_render::MapRenderRequest::difference_field`): converted as a fill of it would be (MSLP in hPa). Nothing
+/// for a map that fills its own field.
+pub(super) fn carry_own_field(
+    recipe: &PlotRecipe,
+    filled: &SelectedField2D,
+    companion_fill: bool,
+    request: &mut MapRenderRequest,
+) {
+    if companion_fill {
+        request.difference_field = Some(convert_filled_field(recipe, filled).into());
+    }
 }
 
 /// A field times the sign of the latitude, in place: cyclonic positive in both hemispheres
@@ -1307,6 +1361,13 @@ fn build_barb_layers(
         halo_width: static_barb_halo_width(),
         width: static_barb_width(),
         length_px: static_barb_length_px(),
+        // Speed-scaled arrows only when a caller asked (`--quivers`,
+        // `--curved-quivers`); a transport layer keeps its direction arrows.
+        quiver: if is_transport {
+            None
+        } else {
+            crate::shared_context::wind_quiver_style_kt(crate::plot_design::wind_arrow_key_kt(u_selector.vertical))
+        },
     }];
     let mut cache = barb_layer_cache
         .lock()
@@ -1450,6 +1511,10 @@ pub(super) fn static_streamline_setting() -> StreamlineSetting {
         } else {
             StreamlineSetting::Disabled
         };
+    }
+    // Arrows asked for are the wind layer: no automatic streamlines under them.
+    if crate::shared_context::wind_quiver_request().is_some() {
+        return StreamlineSetting::Disabled;
     }
     std::env::var("RUSTWX_WIND_STREAMLINES")
         .ok()

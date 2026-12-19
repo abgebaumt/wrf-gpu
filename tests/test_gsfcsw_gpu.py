@@ -27,6 +27,27 @@ def test_column_stride_and_repeat(nlay):
     for _ in range(2):
         np.testing.assert_array_equal(cp.asnumpy(packed_columns(inputs,nlay,**args)).view('u4'),expected)
 
+@pytest.mark.parametrize('nlay',(8,60))
+def test_a_low_model_top_gets_the_sun_and_reads_only_what_the_call_set(nlay):
+    """With the model top as the interface nearest 400 hPa the flux loop read a level
+    nothing had set: the sunlight at the ground was whatever the workspace held before."""
+    from gpuwm.core.gsfcsw import WORKSPACE_WORDS,workspace_columns
+    tops=(80000.,70000.,50000.,40000.,30000.);z=np.zeros(1)
+    def column(top):
+        p8=np.linspace(1e5,top,nlay+1);p=.5*(p8[1:]+p8[:-1]);ex=(p/1e5)**.2857
+        rows=[np.maximum(300*ex,210.),p,ex,.012*(p/1e5)**3,0*p,0*p,0*p,0*p]
+        rows=[np.r_[r,z] for r in rows]
+        return np.concatenate([rows[0],rows[1],p8,*rows[2:],[.8,.2]]).astype('f4')
+    inputs=cp.asarray(np.stack([column(top) for top in tops]))
+    def run(fill):
+        workspace=cp.full((workspace_columns(len(tops)),WORKSPACE_WORDS),fill,dtype=cp.float32)
+        return cp.asnumpy(packed_columns(inputs,nlay,julday=172,solcon=1361.,center_lat=37.,workspace=workspace))
+    clean=run(0.)
+    for fill in (float('nan'),3e30):
+        np.testing.assert_array_equal(run(fill).view('u4'),clean.view('u4'))
+    gsw=clean[:,3*(nlay+1)]
+    assert np.all(np.abs(gsw/gsw[-1]-1)<.05), dict(zip(tops,gsw))
+
 def test_stock_callable_consumes_native_droplet_number():
     from datetime import datetime
     from types import SimpleNamespace

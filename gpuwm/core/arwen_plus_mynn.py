@@ -447,7 +447,13 @@ _TENDENCIES = r"""
                 dqc[idx] = (sqc2[idx] - sqc[idx]) * inv_delt;
                 dqi[idx] = (sqi2[idx] - sqi[idx]) * inv_delt;
                 dqs[idx] = 0.0f;
+#if defined(MYNN_FILL_HEAT_ONCE)
+                // MY3 (NCAR/MYNN-EDMF e4476911): theta before the repair, which adds its fill's heat once.
+                const real inv_ex = 1.0f / exner[idx];
+                dth[idx] = (thl[idx] + (xlvcp * inv_ex) * sqc2[idx] + (xlscp * inv_ex) * sqi2[idx] - th[idx]) * inv_delt;
+#else
                 dth[idx] = 0.0f;
+#endif
             }
             mynn_moisture_check_column(
                 delt, delp + base, exner + base, sqv2 + base, sqc2 + base,
@@ -488,6 +494,10 @@ _TENDENCIES = r"""
             const real inv_ex = 1.0f / exner[idx];
             const real c_use = old_cloud_tendencies ? sqc[idx] : sqc2[idx];
             const real i_use = old_cloud_tendencies ? sqi[idx] : sqi2[idx];
+#if defined(MYNN_FILL_HEAT_ONCE)
+            // MY3: a repaired column's theta was written before the repair, above.
+            if (old_cloud_tendencies || !need_repair)
+#endif
             dth[idx] = (thl[idx] + (xlvcp * inv_ex) * c_use + (xlscp * inv_ex) * i_use - th[idx]) * inv_delt;
         }
         return;
@@ -1140,7 +1150,13 @@ __device__ __noinline__ void mynn_gsd41_tendencies_repair_fallback(
         dqv[k] = (sqv2[k] - sqv[k]) * inv_delt;
         dqc[k] = (sqc2[k] - sqc[k]) * inv_delt;
         dqi[k] = (sqi2[k] - sqi[k]) * inv_delt;
+#if defined(MYNN_FILL_HEAT_ONCE)
+        // MY3 (NCAR/MYNN-EDMF e4476911): theta before the repair, which adds its fill's heat once.
+        const real inv_ex = 1.0f / exner[k];
+        dth[k] = (thl[k] + (xlvcp * inv_ex) * sqc2[k] + (xlscp * inv_ex) * sqi2[k] - th[k]) * inv_delt;
+#else
         dth[k] = 0.0f;
+#endif
     }
     // Reuse a as scratch dqs in moisture_check (dqs is discarded by runtime)
     for (int k = 0; k < nz; ++k) a[k] = 0.0f;
@@ -1163,8 +1179,10 @@ __device__ __noinline__ void mynn_gsd41_tendencies_repair_fallback(
             dqi[k] = (sqi2[k] * inv_den - qi_original[k]) * inv_delt;
         }
 #endif
+#if !defined(MYNN_FILL_HEAT_ONCE)
         const real inv_ex = 1.0f / exner[k];
         dth[k] = (thl[k] + (xlvcp * inv_ex) * sqc2[k] + (xlscp * inv_ex) * sqi2[k] - th[k]) * inv_delt;
+#endif
     }
 }
 #undef APF_I
@@ -1669,6 +1687,8 @@ def _driver(read, species, surface_in, out_state, tendencies, stage, work, lo, p
     ncol, nz = dz.shape
     stream = cp.cuda.get_current_stream()
     mass = {"mynn_column_mass": True} if options.get("mynn_column_mass", False) else {}
+    # MY3: the fused tendency solve's repair heats its layer once.
+    fill = {"mynn_fill_heat_once": True} if options.get("mynn_fill_heat_once", False) else {}
     unsquared = bool(options.get("bl_mynn_gsd41_unsquared_qtke", False))
     old_cloud = i32(options.get("bl_mynn_cloud_tendency_form", "wrf_461") == "gsd_41")
 
@@ -1779,7 +1799,7 @@ def _driver(read, species, surface_in, out_state, tendencies, stage, work, lo, p
 
     solved = work.group(g.SLOT_TENDENCY, g._TENDENCIES_SOLVED, (ncol, nz))
     solve_work = work.group(g.SLOT_TENDENCY_WORK, g._TENDENCIES_LAYER_SCRATCH, (ncol, nz))
-    kernel("mynn_gsd41_tendencies_fast", **mass)(columns_, block, (
+    kernel("mynn_gsd41_tendencies_fast", **mass, **fill)(columns_, block, (
         dz, rho, u, v, th, species["qv"], p, exner, thl, sqv, sqc, sqi, species["qc"], species["qi"],
         closure["tcd"], closure["qcd"], closure["dfm"], closure["dfh"], el, predicted["qke"],
         *(faces[name] for name in ("s_aw", "s_awthl", "s_awqv", "s_awqc", "s_awu", "s_awv")),

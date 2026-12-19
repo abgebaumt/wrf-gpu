@@ -183,7 +183,11 @@ def profile_mapping(table, profile_id):
         "location": "surface", "staggering": "none", "missing": {"kind": "reject"},
     }
     donor_mapping = physical_donor(table, profile["donor"])
-    donor_fields = donor_mapping["fields"]
+    donor_fields = dict(donor_mapping["fields"])
+    # A field bound to another role takes that role's mapping contract.
+    for binding in table["donor_policy"]["donors"][profile["donor"]].get("bound_supplements", {}).values():
+        other = json.loads((ROOT / binding["mapping"]).read_text())["fields"]
+        donor_fields.update({name: other[name] for name in binding["fields"]})
     for name in profile["companion_analysis"]["fields"]:
         fields[name] = _bound(name)
         # Bind the effective donor contract, including inherited base metadata.
@@ -464,12 +468,24 @@ def physical_donor(table, donor_id):
     return donor
 
 
-def variant_composition(table, profile, donor, donor_sha):
+def variant_composition(table, profile, donor, donor_sha, authored=None):
+    import hashlib
     fields = list(profile["companion_analysis"]["fields"])
     merge = profile.get("vertical_merge")
     if merge:
         fields += list(merge["fields"])
-    result = composition(donor_sha, fields)
+    # A field the donor's own analysis never carries (the IFS donor's sea-ice concentration)
+    # is bound to the role its fetch route supplies beside it, not to the analysis.
+    bound = table["donor_policy"]["donors"][profile["donor"]].get("bound_supplements", {})
+    taken = {field for binding in bound.values() for field in binding["fields"]}
+    result = composition(donor_sha, [field for field in fields if field not in taken])
+    for name, binding in bound.items():
+        data = (authored or {}).get(binding["mapping"]) or (ROOT / binding["mapping"]).read_bytes()
+        result["field_sources"][name] = {
+            "source_id": binding["source_id"], "mapping_role": binding["mapping_role"],
+            "mapping_sha256": hashlib.sha256(data).hexdigest(), "data_role": binding["data_role"],
+            "provenance_role": binding["provenance_role"], "fields": list(binding["fields"]),
+            "grid_alignment": binding["grid_alignment"], "time_alignment": binding["time_alignment"]}
     binding = result["field_sources"]["physical_analysis_surface"]
     binding["source_id"] = donor["name"]
     binding["grid_alignment"] = profile["companion_analysis"]["grid_alignment"]
@@ -498,10 +514,15 @@ def documents():
         stem = "rw-wps-" + profile_id.removesuffix("-v1")
         doc, donor_sha = donors[profile["donor"]]
         out[stem + ".mapping.json"] = _dump(profile_mapping(table, profile_id))
-        out[stem + ".composition.json"] = _dump(variant_composition(table, profile, doc, donor_sha))
+        out[stem + ".composition.json"] = _dump(variant_composition(table, profile, doc, donor_sha, out))
         prov = provenance(table, profile_id)
         prov["donor"] = {"id": profile["donor"], "mapping": table["donor_policy"]["donors"][profile["donor"]]["mapping"],
                          "sha256": donor_sha, "clock": "source_cycle_analysis_broadcast"}
+        bound = table["donor_policy"]["donors"][profile["donor"]].get("bound_supplements")
+        if bound:
+            prov["donor"]["bound_supplements"] = {
+                name: {key: binding[key] for key in ("data_role", "fields", "provenance", "why")}
+                for name, binding in bound.items()}
         if profile.get("vertical_merge"):
             prov["vertical_merge"] = profile["vertical_merge"]
         out[stem + ".provenance.json"] = _dump(prov)

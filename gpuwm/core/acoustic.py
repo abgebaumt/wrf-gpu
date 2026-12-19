@@ -426,7 +426,12 @@ def acoustic_substep_explicit(state: DomainState, cfg: RunConfig,
 #: the below-ceiling kernel identical by construction rather than by
 #: measurement.  Higher tiers exist only to admit deeper columns; they are
 #: coarse on purpose, so a sweep over nz does not compile a module per nz.
-WPHI_LEVEL_TIERS = (129, 193, 257)
+#:
+#: 385 through 1025 lift the old 256-level ceiling (refusal audit row 25,
+#: 3.0.18).  The bound sizes one FP32 column, so the deepest tier costs
+#: 4,128 B a thread (about 0.8 GiB of local-memory backing store on a
+#: 170-SM card): the in-thread solve was never what limited depth.
+WPHI_LEVEL_TIERS = (129, 193, 257, 385, 513, 769, 1025)
 
 #: The tier compiled with no define injected (the literal in acoustic.cu).
 UNSPECIALIZED_WPHI_LEVEL_TIER = WPHI_LEVEL_TIERS[0]

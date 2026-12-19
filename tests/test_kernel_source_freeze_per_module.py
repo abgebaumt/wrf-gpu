@@ -202,7 +202,7 @@ BASELINE_PINNED: dict[str, str] = {
     # turns x / C into x * RN(1/C) on Blackwell).  Strict arithmetic, where
     # x / C was already IEEE, is unchanged; the device oracle reruns on the
     # GPU shard.
-    "goddard": "05d66de119882ea269e05f27469e0ab922fa70dd362d6ab40595870ce6a45776",
+    "goddard": "c0810e00c3c277ae374c89b1be2049b8f0bd495269546b0da87c63c18fa365f5",
     # aer_opt = 2 user AOD/Angstrom optics, lane aer-opt2-aod.
     "aer_opt2": "8f35a7663dd28386c27dbe7c36e614c5da687e58b23e78d20d1fdcb7067e3475",
     # aer_opt = 1 six-type climatology optics, lane aer-opt1-climatology.
@@ -968,8 +968,12 @@ BASELINE_PINNED: dict[str, str] = {
     # Fortran's declared REAL/DOUBLE types with WRF's radar words, graded by
     # the same oracle; refl.cu's copied prologue is unchanged.  Previously
     # 5dff160d.
+    # RE-PINNED 2026-12-19 (3.0.18, with wdm7_refl in kernel_source_pins.json):
+    # rain at or below nrmin takes the scheme's own number, so the snow and
+    # graupel echo of its cell is kept (tests/test_wdm_refl_numberless_rain.py);
+    # every other cell keeps its word.  Previously 16b57270.
     "wdm6_refl":
-        "16b57270344b0f89c12f44c5a11619b162a0a2e5ed73fe1cdb8ac547a5dfea32",
+        "7bef5ed62c2104d244836962bb41f3b5ee4f70a051d8e0cb9a5a183229945aac",
     # c5afbc870 Batch YSU output validation
     "ysu_validation":
         "ed125e770df19cb3161c4a8bed53e55cc0d740f521f318cf9166e2a1063ddd25",
@@ -1405,7 +1409,8 @@ BASELINE_PINNED: dict[str, str] = {
     'sfclay_tofd': 'cc082df0074b78841c58b2d66ae7ed368da1c1ed5b8e45220bb7529a9a0ea87a',
     # r290 exact-chain intake: source identity, numerical gates separate.
     'rcon': '3d4d3e1b6584c7ea558a75adac9ddf0839d3b6058027b6dae9a9b9d5d0a60e5b',
-    'udm': 'bdb41754f151bcfa329e21b3e12c673a0bb9f23f5e3c719baabc088d22d9371a',
+    # 3.0.18: strict numerics writes WRF's max(-35., NaN) = -35; the default's statement is as it was.
+    'udm': '8fb138624d4235785be9f7f1f366a911e5860dd0fb0169c203dd45bf7af9f73d',
     # r290 exact-chain intake: source identity, numerical gates separate.
     'sfs_output': 'f8df238d672aae46bfbe83e71fdd322feced36a8bda503544f9a9c2701236da9',
     # gfs_v17 sea ice and open-water fluxes (ccpp-physics 8b1a00854f sfc_sice /
@@ -1665,7 +1670,9 @@ PINNED_HEADERS = {
     'lin_wrf.cuh': '3954ddbef0420d1f88f0eba3ae81e5db9df3918a58f60779d1b5055e9ee8c2d0',
     # 3.0.16: correct-mode MY2 (MYNN_COLUMN_MASS, off by define) and mynn_generated_post_mass; the
     # other entries compile as before (tests/test_mp8_frozen.py mynn_pbl row). Was c13ee57a.
-    'mynn_pbl.cu': '29715094a651f3cbffc5d90c57143fece47a20889fe6d72397df34db9f106854',
+    # 3.0.18: correct-mode MY3 (MYNN_FILL_HEAT_ONCE, off by define); every entry compiles as
+    # before without it (tests/test_mp8_frozen.py mynn_pbl row). Was 29715094.
+    'mynn_pbl.cu': 'eb64bd554f761c95e05b7a9f0a8643e3134c075cd4974dafad45f96109807431',
     'nsas_constants.cuh': 'e50bd02c62e11ec3c4bf5619bab6e30805832401df930c1235a136db2fb4c907',
     'radar_backscatter_common.cuh': '7564e059e3e99be94134b97c625d85a9a74fdee872bba193197ade7196d9fd72',
     'refl.cu': '1e2c45699a721b4b042769f9f868d85d8a6eb4960fc547ce9affb59b69f43f66',
@@ -1706,7 +1713,8 @@ PINNED_HEADERS = {
     # r290 exact-chain intake: source identity, numerical gates separate.
     'rcon_generated.cuh': '80f53e2cba923455fb587935df624c07aaf3c3cdf0155ed3471c2db915613894',
     'rcon_math.cuh': 'addef84feb517485b080087a191922e8c6633a12a4610cc2e6a7217c7cb19831',
-    'udm_generated.cuh': '06c73cad4ed21031297f3595f7189aa53309f0cdc418dc2b4567c4dfb5a723d7',
+    # 3.0.18: the reflectivity gives rain at or below nrmin the scheme's own number; strict numerics keeps WRF's words.
+    'udm_generated.cuh': '15c6ea983e6eb354ca6ce7a5b76144a3509aa79547e5e1a9b5690e2f729a71f5',
     'udm_math.cuh': '114e56c297d4ded4632df451077798b56db39a610b791c7358683c1b378df3a9',
 }
 
@@ -1723,7 +1731,8 @@ COMPOSED_HEADERS = {
     "samf_deep32_ccpp.cuh": "922bfb5d5be2ad90fa1b156174ff42af546ccf0abc84c587c1ee2ac0fe55336d",
     "samf_shal32_ccpp.cuh": "37d248bf8b6086896c2a4b8313b5d1d112f123998c89c16a7e05852e65e2187e",
     # GSFC SW production fast image, port-ra2-gsfcsw d15d6f3. Numerical checks are separate.
-    'gsfcsw_fast.cuh': 'e6f663eaeaa24a205d74a287983ef7d9ecdc118c0b7b94d6d7a901db6d788dc2',
+    # 3.0.18: the cloud borders stay at kts + 1 or deeper (tests/test_gsfcsw_gpu.py, low model top).
+    'gsfcsw_fast.cuh': '008224ed6d19bf4ff12d1232f5d0e15912884c6bfd9b089bd2ea426239b5c167',
     # LF-normalized at golden/wrf-fixes: the lane blob ended in one stray CR after
     # its final #endif; the oracle-only helper is otherwise byte-identical.
     "urban_root_uptake_480.cuh": "30d091b0ce27830798128f1bb0228c6c8101435c1bf3e530320a723386b237f8",

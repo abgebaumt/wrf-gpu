@@ -10,6 +10,16 @@ compressed as one.  A row then names its group, and the offset and length of its
 Every row keeps its image's own SHA-256, checked after unpacking (``gpuwm.kernel_aot.Pack``); a group also carries
 the SHA-256 of its compressed bytes.  :func:`image` unpacks one group to read one image and raises ValueError naming
 a group that is missing, damaged or short.  Engines before 3.0.16 refuse a v2 pack by its schema and compile.
+
+A pack is bound to the compiler that made its images, :func:`binding`: the NVRTC library and CuPy's compile
+switches, not the CuPy release.  THE BREAKAGE THIS PREVENTS (17 Dec 2026): CuPy 14.3.0 reached PyPI with the same
+NVRTC builds as 14.2.0, and every shipped pack, named and checked by the whole identity (CuPy's version and header
+key included), served none of a fresh install's requests; holding both CuPy releases' images in separate files
+needed more room than the two companion wheels have.  What CuPy adds to a request (its options, include folders,
+program name) is in each row (source digest, options, header trees, request metadata), so one file holds the rows of
+both releases and an image the two compile alike is stored once.  A row may also name its image by digest alone
+(:data:`SHARED_IMAGE`): the bytes are those of another row of the packs loaded beside it for the same compiler
+(``gpuwm.kernel_aot.Pack``), still checked against the row's own SHA-256.
 """
 from __future__ import annotations
 
@@ -40,6 +50,43 @@ _GROUP_LOCKS: dict = {}
 
 def digest(arguments) -> str:
     return hashlib.sha256(json.dumps(arguments, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+#: The parts of a CUDA compiler identity (``gpuwm.kernel_aot.compiler_identity``) that decide an image: the NVRTC
+#: library that compiles it and CuPy's switches that change what NVRTC is asked (PTX instead of cubin, precompiled
+#: headers, debug info).  CuPy's release and its header key are left out: rows bind what CuPy adds.  The CuPy wheel's
+#: name stays in (``cupy_wheel``: cupy-cuda12x or cupy-cuda13x, each with its own toolkit header layout), so a box that
+#: pairs one with the other's NVRTC is still told no pack serves it (gpuwm.kernel_aot.pack_status; the storm-scale box
+#: of 10 Dec 2026).
+BINDING_KEYS = ("nvrtc", "nvrtc_package", "nvrtc_library_sha256", "use_ptx", "use_pch", "debug")
+#: A row holding no image of its own, only its digest (``cubin_sha256``): another row of the same compiler's loaded
+#: packs holds those bytes.
+SHARED_IMAGE = "cubin_shared"
+_IMAGE_FIELDS = ("cubin_group", "cubin_xz_base64", "cubin_base64")
+
+
+def binding(identity):
+    """The part of a compiler identity a pack is bound to (:data:`BINDING_KEYS`).
+
+    An identity that names no NVRTC library (the ROCm backend's binding, a catalog of requests with none) is
+    returned whole: only a measured NVRTC build lets two CuPy releases share images."""
+    if not isinstance(identity, dict) or not identity.get("nvrtc_library_sha256"):
+        return identity
+    bound = {key: identity[key] for key in BINDING_KEYS if key in identity}
+    wheel = identity.get("cupy_wheel") or str(identity.get("cupy_package") or "").partition("==")[0]
+    if wheel:
+        bound["cupy_wheel"] = wheel
+    return bound
+
+
+def binding_digest(identity) -> str:
+    """The digest pack files and release assets are named by: of :func:`binding`."""
+    return digest(binding(identity))
+
+
+def holds_image(row) -> bool:
+    """Whether ``row`` carries its image's bytes (else it names them by digest, :data:`SHARED_IMAGE`)."""
+    return any(field in row for field in _IMAGE_FIELDS)
 
 
 #: Each .xz pack's decoded JSON, kept once per pack file under CuPy's kernel cache, so every engine process that
@@ -133,7 +180,7 @@ def read(path, compiler) -> list[dict]:
 def _read(path, document, compiler) -> list[dict]:
     if not isinstance(document, dict) or document.get("schema") not in (SCHEMA, GROUPED_SCHEMA):
         raise ValueError(f"{path}: not a {SCHEMA} or {GROUPED_SCHEMA} document")
-    if document.get("compiler") != compiler:
+    if binding(document.get("compiler")) != binding(compiler):
         raise ValueError(f"{path}: built for compiler {document.get('compiler')!r}, "
                          f"this process has {compiler!r}")
     records = document.get("entries")
@@ -199,6 +246,9 @@ def image(row) -> bytes:
         if offset < 0 or length <= 0 or offset + length > len(group):
             raise ValueError(f"kernel image group {name[:16]} is short: it ends before an image its pack lists")
         return group[offset:offset + length]
+    if not holds_image(row):
+        raise ValueError("the row names its image by digest only; another pack loaded beside it holds the bytes"
+                         if row.get(SHARED_IMAGE) else "the row holds no kernel image")
     try:
         if "cubin_xz_base64" in row:
             return lzma.decompress(base64.b64decode(row["cubin_xz_base64"], validate=True))
@@ -226,6 +276,8 @@ def _grouped(rows, first):
     images, order = {}, {}
     for row in rows:
         name = row["cubin_sha256"]
+        if not holds_image(row):
+            continue                    # a shared image (SHARED_IMAGE): its bytes are in another pack
         if name not in images:
             images[name] = image(row)
             if hashlib.sha256(images[name]).hexdigest() != name:
@@ -257,9 +309,8 @@ def _grouped(rows, first):
         size += len(images[name])
         last = part
     close()
-    plain = ("cubin_group", "cubin_xz_base64", "cubin_base64")
-    return [{**{key: value for key, value in row.items() if key not in plain},
-             "cubin_group": places[row["cubin_sha256"]]} for row in rows], groups
+    return [{**{key: value for key, value in row.items() if key not in _IMAGE_FIELDS},
+             "cubin_group": places[row["cubin_sha256"]]} if holds_image(row) else row for row in rows], groups
 
 
 def write(path, compiler, entries, *, grouped=False, first=None) -> None:

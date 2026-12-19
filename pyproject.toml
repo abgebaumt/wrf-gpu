@@ -9,7 +9,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gpuwm"
-version = "3.0.17"
+version = "3.0.18"
 description = "Native WRF preprocessing and GPU-native limited-area weather modeling"
 readme = "README.md"
 # The SPDX expression (PEP 639), not `{ file = "LICENSE" }`: the file
@@ -148,7 +148,7 @@ requires-python = ">=3.11"
 dependencies = ["numpy>=2.0", "netCDF4>=1.6", "matplotlib>=3.8",
                 "jsonschema>=4.0", "threadpoolctl>=3.1",
                 "scipy>=1.11", "pyshp>=2.3", "cdsapi>=0.7.7", "psutil>=5.9",
-                "gpuwm-data==3.0.17", "gpuwm-kernels==3.0.17", "gpuwm-kernels-startup==3.0.17"]
+                "gpuwm-data==3.0.18", "gpuwm-kernels==3.0.18", "gpuwm-kernels-startup==3.0.18"]
 keywords = ["WRF", "WPS", "GRIB", "NetCDF", "weather", "CUDA"]
 # No `License ::` classifier: PEP 639 deprecates them outright and
 # setuptools >=77 refuses to combine one with the SPDX expression above.
@@ -223,19 +223,19 @@ Changelog = "https://github.com/recastsystems/arwen/blob/main/CHANGELOG.md"
 # requested extra.  Kept at >=13.0/>=13.6, a box already holding CuPy
 # 13.x would resolve, print a warning nobody reads, install no toolkit,
 # and sit in exactly the broken state this line closes.
-# The cap below 14.3: CuPy 14.3.0 (PyPI, 17 Dec 2026) removed cupy.cuda.compiler._get_cupy_cache_key, which
-# gpuwm calls for its compiler identity and to find a kernel's image in the first-run packs (kernel_aot.py,
-# kernel_plan.py, nvrtc_ptx_cache.py); a fresh install took 14.3.0 and failed at the first GPU call, and 14.3's
-# per-source cache key would miss the shipped images. Lift it when gpuwm keys its images the 14.3 way
-# (tests/test_cupy_extras_cap.py names the breakage).
-gpu-cu12 = ["cupy-cuda12x[ctk]>=14.0", "cupy-cuda12x<14.3"]
+# No upper bound on CuPy.  3.0.17 capped it below 14.3: CuPy 14.3.0 (PyPI, 17 Dec 2026) removed the private
+# cupy.cuda.compiler._get_cupy_cache_key and keys each kernel by the header groups it includes.  gpuwm now reads
+# CuPy's header key where each release keeps it (gpuwm.kernel_aot.cupy_cache_key), serves 14.3's requests at the
+# final NVRTC request, and binds its shipped kernel images to the NVRTC build rather than the CuPy release, so
+# one pack holds the first-run images of both (tests/test_kernel_pack_fresh_resolve.py lists both releases).
+gpu-cu12 = ["cupy-cuda12x[ctk]>=14.0"]
 # NVRTC stays below 13.5: 13.5.37 reached PyPI on 2026-11-04 and no kernel ULP row, prebuilt image or strict
 # receipt is recorded for it (the 2.9.13 GPU gate refused it: tests/_toolchain_rows.py "no row for NVRTC 13.5
 # on sm_120"); gpuwm-hex 0.4.13 holds the same cap.  Lift it when a 13.5 row and pack are recorded.
 # nvJitLink with it: cuda-toolkit 13.4.3 pins every component but nvjitlink (>=13.4.92,<14), so without this line
 # a fresh install took nvJitLink 13.5.37 beside NVRTC 13.4.92 and the batch kernels refused the mixed compilers
 # (2.9.13 pass1fix2 R6: "no installed nvJitLink matches NVRTC").
-gpu-cu13 = ["cupy-cuda13x[ctk]>=14.0", "cupy-cuda13x<14.3", "nvidia-cuda-nvrtc>=13.0,<13.5", "nvidia-nvjitlink>=13.0,<13.5"]
+gpu-cu13 = ["cupy-cuda13x[ctk]>=14.0", "nvidia-cuda-nvrtc>=13.0,<13.5", "nvidia-nvjitlink>=13.0,<13.5"]
 # Experimental AMD backend; ROCm 7.0 wheel, see docs/amd-backend.md.
 rocm = ['cupy-rocm-7-0==14.2.0; sys_platform == "linux" and platform_machine == "x86_64"']
 gpu = ["gpuwm[gpu-cu12]"]

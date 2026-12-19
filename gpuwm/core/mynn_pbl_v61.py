@@ -57,8 +57,14 @@ Not applicable to the WRF 4.6.1 lineage, so not carried:
   LSM's, or saturation at TSK where it is not positive (module_sf_mynn.F:
   522-534).
 * MYNN-SFC winds relative to ocean currents: no current input on this route.
-* MYNN-EDMF stale cloud water in the theta tendency (sqc/sqi vs sqc2/sqi2):
-  WRF 4.6.1 already uses the post-mixing sqc2/sqi2.
+* MYNN-EDMF e4476911 (v6.1.0, "moisture check placement and thl-to-th
+  conversion"): its sqc/sqi-to-sqc2/sqi2 half does not apply (WRF 4.6.1
+  already builds theta from the post-mixing sqc2/sqi2); its placement half
+  does: WRF 4.6.1 counts the heat of a moisture-repair fill twice.  That is
+  carried by correct mode, not by this unit, as finding MY3
+  (``RunConfig.mynn_fill_heat_once``, the ``MYNN_FILL_HEAT_ONCE`` define of
+  the tendency kernel, in this unit and in the frozen one alike), so it
+  reaches gsd_41 as well.
 * MYNN-EDMF plume sigma exponent sign + retuned plume excess (1935d2b): a
   valid upstream fix, not in this lane's brief (it is coupled to a retune of
   the excess constants); PORT-PLAN.md item A3.

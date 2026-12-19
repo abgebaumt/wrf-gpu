@@ -1659,7 +1659,8 @@ fn direct_synoptic_contours_use_operational_emphasis() {
     )
     .expect("height contour layer");
     assert_eq!(height.major_every, Some(2));
-    assert_eq!(height.major_width, Some(2));
+    assert_eq!((height.width, height.major_width), (2, Some(3)));
+    assert!(height.rules.is_some() && pressure.rules.is_none());
     assert!(height.labels);
     assert!(!height.show_extrema);
     assert_eq!(height.data[0], 540.0);
@@ -2151,8 +2152,11 @@ fn the_10m_wind_takes_its_fixed_ladder_on_every_run() {
 }
 
 /// A run difference subtracts the one field a map fills, so its title, its units and its values are that field's on
-/// every map that draws several. THE BREAKAGE THIS PREVENTS (a WRF benchmark pair, 15 Dec 2026): `MSLP / 10m Winds`
-/// and `500mb Height / Winds` fill the wind speed, and their differences in kt were titled MSLP and 500mb Height.
+/// every map that draws several; a map that fills the companion wind speed of its own field (`MSLP / 10m Winds`,
+/// `500mb Height / Winds`, `500mb Heights / Wind Speed`) is differenced on its own field, the pressure or the height.
+/// THE BREAKAGES THIS PREVENTS: a WRF benchmark pair (15 Dec 2026) titled the wind-speed difference of those maps
+/// MSLP and 500mb Height; a 60 km hex frame with PSFC + 300 Pa (18 Dec 2026) drew their difference as the unchanged
+/// wind, no differing cell, while `var:mslp` drew 2,204.
 #[test]
 fn a_difference_of_a_map_of_several_fields_is_titled_by_the_field_it_subtracts() {
     use rustwx_render::difference::{CapturedPanel, DifferenceLabels, DifferenceTable, difference_request};
@@ -2172,6 +2176,8 @@ fn a_difference_of_a_map_of_several_fields_is_titled_by_the_field_it_subtracts()
             CanonicalField::RelativeHumidity => "RH",
             CanonicalField::AbsoluteVorticity => "Vorticity",
             CanonicalField::CompositeReflectivity | CanonicalField::RadarReflectivity => "Reflectivity",
+            CanonicalField::PressureReducedToMeanSeaLevel => "MSLP",
+            CanonicalField::GeopotentialHeight => "Height",
             _ => "IVT",
         }
     };
@@ -2192,36 +2198,43 @@ fn a_difference_of_a_map_of_several_fields_is_titled_by_the_field_it_subtracts()
         }
         let filled = field(recipe.filled.selector.unwrap(), vec![5500.0 - shift; 9]);
         let projected = build_projected_map_with_projection(&grid.lat_deg, &grid.lon_deg, None, bounds, 1.3).unwrap();
-        let (request, _) = super::rendering::build_render_request(recipe, &filled, &extracted, projected, bounds, 600, 450,
-            None, &Default::default(), &Default::default(), &Default::default(), &Default::default(),
+        let (mut request, _) = super::rendering::build_render_request(recipe, &filled, &extracted, projected, bounds,
+            600, 450, None, &Default::default(), &Default::default(), &Default::default(), &Default::default(),
             crate::derived::NativeContourRenderMode::Automatic, 1).unwrap();
+        // What the lane adds while a difference is in progress (a session is process-wide, so it is not opened here).
+        let companion = request.field.product.as_named().is_some_and(|name| name == format!("{}_wind_speed", recipe.slug));
+        super::rendering::carry_own_field(recipe, &filled, companion, &mut request);
         request
     };
     let table = DifferenceTable::builtin();
-    let mut of_the_wind = Vec::new();
+    let mut of_their_own = Vec::new();
     let (mut checked, mut shaded) = (0, 0);
     for recipe in rustwx_models::built_in_plot_recipes() {
         if recipe.filled.selector.is_none() || (recipe.contours.is_none() && recipe.barbs_u.is_none()) { continue; }
         // A contour or a barb drawn from a difference of selectors, not a stored field, has nothing to stand in for it.
         if [&recipe.contours, &recipe.barbs_u, &recipe.barbs_v].into_iter().flatten().any(|spec| spec.selector.is_none()) { continue; }
         let (a, b) = (request(recipe, 1.0), request(recipe, 0.0));
-        let wind = a.field.product.as_named().is_some_and(|name| name == format!("{}_wind_speed", recipe.slug));
+        let companion = a.difference_field.is_some();
         let key = format!("d01-3km_{}", recipe.slug);
         let (drawn, ..) = difference_request(&a, &CapturedPanel::from_request(&b, None), &key,
             &DifferenceLabels::default(), table).unwrap();
         let title = drawn.title.clone().unwrap();
-        let mine = quantity(recipe, wind);
+        let mine = quantity(recipe, false);
         for names in QUANTITIES {
             let named = names.iter().any(|name| title.contains(name));
             assert_eq!(named, names.contains(&mine), "{}: {title:?} is a difference of {mine}", recipe.slug);
         }
-        if wind {
-            assert!(title.contains("(kt)"), "{title}");
-            let step = 2.0f32.sqrt() * 1.943_844_5;
-            assert!(drawn.field.values.iter().all(|value| (value - step).abs() < 1.0e-3), "{title}: {:?}", drawn.field.values);
-            assert!(table.rows.iter().filter(|row| row.product == recipe.slug).all(|row| ["kt", "m/s"].contains(&row.units.as_str())),
-                "{}: its bar's row is in the units of its fill", recipe.slug);
-            of_the_wind.push(title.clone());
+        if companion {
+            // Differenced on its own field, in its units: the barb wind is the same shift in both runs' fill.
+            let (own_a, own_b) = (a.difference_field.as_ref().unwrap(), b.difference_field.as_ref().unwrap());
+            assert!(!title.contains("(kt)"), "{title}");
+            assert_eq!(drawn.field.units, own_a.units, "{title}");
+            let step = own_a.values[0] - own_b.values[0];
+            assert!(step != 0.0 && drawn.field.values.iter().all(|value| (value - step).abs() < 1.0e-3),
+                "{title}: {:?} against {step}", drawn.field.values);
+            assert!(table.rows.iter().filter(|row| row.product == recipe.slug).all(|row| row.units == own_a.units),
+                "{}: its bar's row is in the units of its own field", recipe.slug);
+            of_their_own.push(title.clone());
         }
         // Run A's contours, its shaded ones too (updraft helicity over reflectivity), and its barbs are not differences.
         assert!(drawn.contours.is_empty() && drawn.contour_fills.is_empty() && drawn.wind_barbs.is_empty(), "{title}");
@@ -2229,7 +2242,7 @@ fn a_difference_of_a_map_of_several_fields_is_titled_by_the_field_it_subtracts()
         shaded += usize::from(!a.contour_fills.is_empty());
     }
     assert!(checked >= 40 && shaded > 0, "{checked} maps of several fields, {shaded} with a shaded contour field");
-    for title in ["10m AGL Wind Speed difference (kt), A minus B", "500mb Wind Speed difference (kt), A minus B"] {
-        assert!(of_the_wind.iter().any(|drawn| drawn == title), "{title}: {of_the_wind:?}");
+    for title in ["MSLP difference (hPa), A minus B", "500mb Height difference (si), A minus B"] {
+        assert!(of_their_own.iter().any(|drawn| drawn == title), "{title}: {of_their_own:?}");
     }
 }

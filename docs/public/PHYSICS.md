@@ -1843,6 +1843,11 @@ May afternoon forecast at 3 km), the cloud tendency form
 `"wrf_461"` (the fork heats with the pre-mixing condensate and clips
 negative condensate in the tendency, which creates water) and the squared
 `0.5*qkw**2` at the fork's `:995`, which every other generation writes.
+Under `wrf_461` and `gsd_41` the moisture repair heats its layer once
+(`mynn_fill_heat_once`, 3.0.18): WRF 4.6.1 adds the latent heat of a
+cloud-water or ice fill to the liquid-water potential temperature and
+again through the filled condensate; the default takes the order of
+NCAR/MYNN-EDMF v6.1.0.
 
 WRF v4.6.1 zeroes QKE, QC_BL and CLDFRA_BL after its cycled keep decision; WOOF carries them by default with `cycling = true`.
 The QKE seed decision uses the domain's lowest-level maximum and float32
@@ -2024,8 +2029,15 @@ surface-driver checks. Use longwave and shortwave options 1, 3 or 4;
 option 4 shortwave requires `ra_rrtmg_variant = 'rrtmg_legacy'` for the four
 spectral flux and albedo carriers. Lake coupling and NLCD40 land use remain
 refused for the concrete constraints recorded in the SSiB registry row.
-Its default path enables fast arithmetic and repairs the native sea-ice
-return units; strict numerics retains native arithmetic and pins two
+Its default path enables fast arithmetic, repairs the native sea-ice
+return units, and measures the lowest model level from the canopy top where
+that level lies at or below it. WRF's own surface-layer routine (RASIT5)
+returns a negative friction velocity there: about -3.7 m/s in the gfortran
+build of WRF v4.6.1 over 35 m evergreen forest with the level at 29 m. SSiB's
+canopy tops are 35 m (evergreen broadleaf), 20 m (deciduous and mixed
+forest, cropland type 12) and 14 to 18 m (needleleaf and savanna types).
+Columns whose level is above the canopy keep every word. Strict numerics
+retains native arithmetic, the negative values included, and pins two
 native undefined local reads to zero. Source hashes and the public-domain notice are
 in `gpuwm/data/ssib/MANIFEST.json` and `WRF-LICENSE.txt`.
 
@@ -2244,6 +2256,11 @@ non-chemistry radiation path. Column arithmetic, cloud fraction, packing and
 unpacking run on the GPU. Fast numerics remain the default; strict replay
 uses `GPUWM_NUMERICS=strict`. The oracle and its source, compiler and table
 identities are under `tools/gsfcsw_wrf461_oracle/`.
+
+A model top near 400 hPa or lower down leaves no layer above the border the
+scheme puts between high and middle cloud, and WRF then reads a level it never
+sets. gpuwm keeps that border, and the one between middle and low cloud, at least
+one layer down, here and in the new Goddard scheme (`ra_sw_physics = 5`).
 
 The CUDA kernel uses a private, warp-coalesced workspace, bounded to 4,096
 columns at a time. Its maximum workspace is 535,379,968 bytes. On sm_120
@@ -2468,9 +2485,21 @@ A whole-forecast diagnostic profile attributes 57.9% of sampled inclusive
 CAM cycles to native `radcswmx`: its 19 spectral intervals and maximum/random
 cloud-overlap configurations require separate adding-method solves.
 This additional native work is the named opt-in cost. Fast physics is
-REAL32. The static fast image contains four binary64 multiply instructions
-inside CUDA float trigonometric range reduction; it does not run a binary64 CAM
-physics path. The profile is attribution, not a lower bound.
+REAL32, with one exception since 3.0.18: a shortwave layer whose
+delta-Eddington divisor 1 - (lm mu)**2 is within 0.01 of zero is evaluated in
+binary64, as native CAM evaluates every layer. In REAL32 such a layer could
+return any flux at all (19,420 W m-2 at the ground in one column of a 9 km
+run), and the land surface under it then heated by hundreds of kelvin in one
+step. The profile is attribution, not a lower bound.
+Cloud optics by band follow native WRF in both modes since 3.0.18. Native
+CAM tests `wavmin` against 0.700, 0.701 and 0.702 in REAL(R8) but fills it
+from four-byte literals, so in a standard WRF build (four-byte default
+reals) none of the tests holds and solar bands 10 to 16 keep the visible
+cloud optics. Until 3.0.17 the fast image compared in REAL32, found all
+seven, and gave them the near-infrared optics, which absorb more: on one
+9 km frame over southern Brazil the ground under cloud got 12 W m-2 less
+sunlight on average than strict numerics gives, 80 at most. After the change
+the two agree within 0.03 W m-2 on that frame.
 See [the forecast receipt](../evidence/retime-20261102/cam-summary.json) and
 [the native work profile](../evidence/retime-20261102/cam-native-work-clock-profile.json).
 Fresh strict WRF 4.7.1 replay compares 397,632 defined words at zero
@@ -3034,8 +3063,8 @@ with Grell-Freitas, SASE on the revised MM5 surface layer, and the three
 large-eddy closures (1.5-order TKE, 3D Smagorinsky, constant K). None of
 them reads anything source-specific, so none of them is a source's
 choice to make, and every source that names any suite at all names all
-six. On the prepared single-domain route that is seventy of its
-seventy-one sources; the other one is the caller-supplied composition row,
+six. On the prepared single-domain route that is seventy-five of its
+seventy-six sources; the other one is the caller-supplied composition row,
 which names no suite because the caller states the physics. A source
 with no measured suite of its own is not emptied: it reports the suites
 that route names for every source it HAS measured, with the limitation
@@ -3413,7 +3442,7 @@ Three consequences worth stating plainly:
   compile to the run's own layer count and derive the Planck sources in
   the solver, so its only bound is the kernels' 32-bit indices per
   chunk (2,683 layers at the default 3,125-column chunk, above anything
-  the 256-level acoustic core admits); the preflight records it and the
+  the 1,024-level acoustic core admits); the preflight records it and the
   solver refuses a chunk past it. Only the routes that launch the
   stand-alone Planck-source kernel (`staged_solvers`, a strict
   `GPUWM_WRF_EXACT=1` process) keep its fixed `pfrac[128]`, and the

@@ -2043,6 +2043,10 @@ def _dispatch_with_outputs(args) -> int:
             recipe_door.refuse_unsupervised(args)
             return recipe_door.run_recipe_ensemble(args, request)
 
+    if (args.command == "run" and getattr(args, "member_pool", None)
+            and (args.wrfinput is None or args.met_em is not None)):
+        # Breakage it prevents: the flag would be read by nothing and the run would file no member.
+        raise ValueError("--member-pool files a --wrfinput forecast as one member; this run has no --wrfinput")
     if args.command == "run" and (args.wrfinput is not None or args.met_em is not None):
         from gpuwm.wrfinput_forecast import run_wrf_forecast
         from gpuwm.metem_forecast import run_metem_forecast
@@ -2059,7 +2063,14 @@ def _dispatch_with_outputs(args) -> int:
             raise ValueError("WRF input execution does not consume " + ", ".join(unsupported)
                              + "; remove these CONFIG supervision options")
         from gpuwm.ensemble.door import request_for_inputs
-        ensemble_request = request_for_inputs(members=getattr(args, "members", None),
+        # EXPERIMENTAL --member-pool: one forecast (one bundle, one start) filed as a pooled-collector member; the
+        # ensemble of analyses runs one such process per member, each from its own analysis bundle.
+        member_pool = bool(getattr(args, "member_pool", None))
+        if member_pool and getattr(args, "members", None) not in (None, 1):
+            raise ValueError("--member-pool files one forecast as one member; drop --members")
+        ensemble_request = request_for_inputs(
+            override={"members": 1, "member_pool": True} if member_pool else None,
+            members=None if member_pool else getattr(args, "members", None),
             keep_member_files=getattr(args, "keep_member_files", None))
         from gpuwm.da.analysis_door import request_from_args
         analysis_request = request_from_args(args)

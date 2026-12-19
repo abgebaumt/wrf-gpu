@@ -9932,13 +9932,14 @@ def defer_step_health(stepper, state, cfg, *, boundary_width: int,
 
     def refuse(bits):
         from gpuwm.core.health import StepStabilityError
+        from gpuwm.vertical_step import stop_advice
         detail = ("a non-finite state" if bits & 1 else
                   "a non-finite vertical Courant number: a model layer's "
                   "live thickness is non-positive or non-finite")
         # Typed, so the nested health recovery sees it (jacobbieker/woof#115).
         raise StepStabilityError(
             f"d{grid_id:02d} integration produced {detail} by model step "
-            f"{step_count}" + health_ledger.deferred_note(),
+            f"{step_count}" + stop_advice(cfg, state) + health_ledger.deferred_note(),
             grid_id=grid_id, step=step_count,
             variable="u/w/theta'" if bits & 1 else "vertical Courant number")
 

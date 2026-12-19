@@ -29,6 +29,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from types import MappingProxyType, SimpleNamespace
@@ -130,6 +131,8 @@ from gpuwm import progress_log  # noqa: E402
 from gpuwm.progress_log import (  # noqa: E402
     ProgressOptions, add_progress_arguments)
 from gpuwm.receipt_paths import receipt_basename  # noqa: E402
+from gpuwm.resume import (  # noqa: E402
+    add_retention_argument, apply_retention_argument, newest_set_by_default)
 from gpuwm.native_wrf_contract import (  # noqa: E402
     NATIVE_LANDUSE_IDENTITY,
     native_landuse_identity,
@@ -331,8 +334,15 @@ def sealed_extension_fingerprint(exp, runtime_identity) -> str:
     return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
 
 
-def _atomic_json(path: Path, payload, *, heartbeat: bool = False) -> None:
+def _atomic_json(path: Path, payload, *, heartbeat: bool = False,
+                 durable: bool = True) -> None:
     """Publish one JSON document atomically, through the supervisor's replace.
+
+    ``durable=False`` keeps the atomic replace and skips the fsync, as
+    :func:`gpuwm.supervisor.atomic_write_json` does for its own per-step
+    beat: it is for the RUNNING beat the next root step replaces, which
+    :class:`_ProgressBeats` writes off the stepping thread.  Status changes
+    stay durable.
 
     ``heartbeat=True`` is for the progress publications a watcher is
     TOLD to read (``evidence/progress.json``): on Windows a plain
@@ -355,7 +365,8 @@ def _atomic_json(path: Path, payload, *, heartbeat: bool = False) -> None:
     with temporary.open("wb") as stream:
         stream.write(encoded)
         stream.flush()
-        os.fsync(stream.fileno())
+        if durable:
+            os.fsync(stream.fileno())
     try:
         supervisor_replace_file_with_retry(temporary, path)
     except PermissionError:
@@ -363,6 +374,78 @@ def _atomic_json(path: Path, payload, *, heartbeat: bool = False) -> None:
             raise
         supervisor_quarantine_file(
             temporary, reason="heartbeat-sharing-violation")
+
+
+class _ProgressBeats:
+    """The per-root-step RUNNING beat of ``evidence/progress.json``, written off the stepping thread.
+
+    THE COST THIS REMOVES (HEX-ARWEN-CHAIN-2026-12-18, finding 10): the tree
+    runner published the beat from the stepping thread at every root step,
+    482 times in the chain's 12 h 12 km + 3 km West run, on the disk the
+    run's own history frames and restart sets keep busy.  Each write waited
+    behind them: 104.5 s of a 337.5 s forecast loop in an fsync (gpuwm
+    3.0.17, RTX 5090), and with the fsync dropped, 52.6 s in the rename that
+    replaces the file, with the card idle all the while.  Any file
+    operation on that disk can wait so; the stepping thread now makes none
+    for the beat.
+
+    :meth:`beat` hands the newest payload to one writer thread and returns:
+    a beat not yet written when a newer one arrives is replaced, so a slow
+    disk delays the file, never the model.  Each beat is still a temporary
+    plus an atomic replace (:func:`_atomic_json`, not fsynced).
+    :meth:`close` writes the last beat and joins the writer before the
+    runner publishes a status, so no beat lands after it.  A beat that
+    cannot be written is said once on stderr; a stale heartbeat is safer
+    than stopping a healthy forecast.
+    """
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self._cond = threading.Condition()
+        self._pending = None
+        self._closed = False
+        self._thread = None
+        self.written = 0
+        self.superseded = 0
+        self.failed = 0
+
+    def beat(self, payload) -> None:
+        with self._cond:
+            if self._closed:
+                return
+            if self._pending is not None:
+                self.superseded += 1
+            self._pending = payload
+            if self._thread is None:
+                self._thread = threading.Thread(
+                    target=self._run, name="progress-beat", daemon=True)
+                self._thread.start()
+            self._cond.notify()
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while self._pending is None and not self._closed:
+                    self._cond.wait()
+                if self._pending is None:
+                    return
+                payload, self._pending = self._pending, None
+            try:
+                _atomic_json(self.path, payload, heartbeat=True, durable=False)
+                self.written += 1
+            except Exception as error:  # noqa: BLE001 - a heartbeat never stops the forecast
+                self.failed += 1
+                if self.failed == 1:
+                    print(f"prepared tree: progress beat not written ({type(error).__name__}: "
+                          f"{error}); the forecast continues", file=sys.stderr, flush=True)
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._cond.notify()
+            thread = self._thread
+        if thread is not None:
+            thread.join()
 
 
 def _json_object(path: Path, label: str) -> dict[str, object]:
@@ -3242,6 +3325,47 @@ def _priced_external_boundary_source(boundaries, source):
     return source if carried is None else carried
 
 
+def _device_probe_rows(devices):
+    """``{card: row}`` in the form ``gpuwm check`` probes the cards in
+    (:func:`gpuwm.core.devices.probe_devices`), read in this process."""
+    import cupy as cp
+    runtime = cp.cuda.runtime
+    rows = {}
+    for dev in dict.fromkeys(devices):
+        with cp.cuda.Device(dev):
+            free, total = runtime.memGetInfo()
+            props = runtime.getDeviceProperties(dev)
+            name = props["name"]
+            rows[dev] = {"free_bytes": int(free), "total_bytes": int(total), "profile": {
+                "name": name.decode() if isinstance(name, bytes) else str(name),
+                "multiprocessor_count": int(props["multiProcessorCount"]),
+                "max_threads_per_multiprocessor": int(props["maxThreadsPerMultiProcessor"]),
+                "default_stack_limit_bytes": (
+                    0 if runtime.is_hip else int(runtime.deviceGetLimit(0)))}}
+    return rows
+
+
+def _devices_tree_profiles(rows):
+    """Each card's own kernel and context profile, as ``gpuwm check`` prices it.
+
+    BREAKAGE PREVENTED: the run priced every card on the 170-SM reference
+    profile and the check on the card's own, so one tree on one machine had
+    two prices (0.32 GiB a grid apart on a 188-SM card) and could be admitted
+    by the check and refused by the run, or cut differently by the two.
+    """
+    from gpuwm.core.preflight import profile_from_device_probe
+    return {int(dev): profile_from_device_probe(row) for dev, row in rows.items()}
+
+
+def _birth_repricer(exp, split_ids, grid_id, *, stream_head=None, **pricing):
+    """Prices one split birth at another cut, as :func:`_admit_devices_tree` priced the tree."""
+    from gpuwm.core.devices_memory import birth_repricer
+    return birth_repricer(
+        exp, split_ids, grid_id, streaming_boundaries=stream_head is not None,
+        profiles=_devices_tree_profiles(_device_probe_rows(exp.devices.device_ids())),
+        **pricing)
+
+
 def _admit_devices_tree(exp, split_ids, *, forcing_intervals,
                         forcing_interval_seconds, source, stream_head=None):
     """Per-card memory admission for a split tree, before anything restores.
@@ -3257,32 +3381,38 @@ def _admit_devices_tree(exp, split_ids, *, forcing_intervals,
     import cupy as cp
     from gpuwm.core.devices import DevicesRefused, validate_device_count
     from gpuwm.core.devices_memory import (devices_fit_advice, devices_gate,
-                                           estimate_devices_tree)
+                                           estimate_devices_tree, fit_tree_cut)
     from gpuwm.core.preflight import host_available_bytes
 
     validate_device_count(exp.devices, cp.cuda.runtime.getDeviceCount())
     ids = list(dict.fromkeys(exp.devices.device_ids()))
-    budgets = {}
-    measured = {"cards": {}}
+    measured = {"cards": _device_probe_rows(ids)}
+    budgets = {dev: row["free_bytes"] for dev, row in measured["cards"].items()}
     identities = {}
     from gpuwm.core.device_probe import cuda_device_identity
     for dev in ids:
         with cp.cuda.Device(dev):
-            free, total = cp.cuda.runtime.memGetInfo()
-            budgets[dev] = int(free)
-            measured["cards"][dev] = {"free_bytes": int(free), "total_bytes": int(total)}
             identities[dev] = cuda_device_identity(dev)
     budgets = prepared_single._devices_stream_budgets(
         budgets, stream_head, identities=identities)
     # The same pricing `gpuwm check --devices` and the `gpuwm go` gate
     # print before the download (devices_memory.estimate_devices_tree).
-    estimate = estimate_devices_tree(
-        exp, split_ids=split_ids, forcing_intervals=forcing_intervals,
-        forcing_interval_seconds=forcing_interval_seconds, source=source,
-        streaming_boundaries=stream_head is not None)
+    pricing = dict(forcing_intervals=forcing_intervals,
+                   forcing_interval_seconds=forcing_interval_seconds, source=source,
+                   profiles=_devices_tree_profiles(measured["cards"]),
+                   streaming_boundaries=stream_head is not None)
+    estimate = estimate_devices_tree(exp, split_ids=split_ids, **pricing)
+    # No [devices] shares and the even cut over a card: the cut the birth
+    # takes, priced and admitted here (devices_memory.fit_tree_cut).
+    cut, estimate = fit_tree_cut(exp, estimate, budgets, **pricing)
+    fitted_shares = None if cut is exp else list(cut.devices.shares)
     cards = {row["card"]: int(row["total_bytes"]) for row in estimate["cards"]}
     host = int(estimate["host_bytes"])
     rows = estimate["grids"]
+    if fitted_shares is not None:
+        for row in rows:
+            if row["road"] == "split":
+                row["shares"] = fitted_shares
     host_budget = prepared_single._stream_host_budget(host_available_bytes(), stream_head)
     gate = devices_gate(estimate, budgets=budgets, host_budget=host_budget)
     refused = gate["refuse"]
@@ -3297,7 +3427,9 @@ def _admit_devices_tree(exp, split_ids, *, forcing_intervals,
             verdict += "\n" + advice
     print("prepared tree: [devices] grids " + ", ".join(
         f"d{g:02d}" for g in split_ids) + " split on cards "
-        f"{list(exp.devices.device_ids())}\n" + verdict, flush=True)
+        f"{list(exp.devices.device_ids())}"
+        + ("" if fitted_shares is None else f" with shares {fitted_shares}")
+        + "\n" + verdict, flush=True)
     overridden = False
     if refused:
         from gpuwm.core.resident_admission import memory_gate_overridden
@@ -3314,7 +3446,24 @@ def _admit_devices_tree(exp, split_ids, *, forcing_intervals,
             "card_bytes": {str(dev): cards[dev] for dev in ids},
             "card_free_bytes": {str(dev): budgets[dev] for dev in ids},
             "host_bytes": host, "verdict": verdict, "refused": bool(refused),
-            "overridden": overridden}
+            "overridden": overridden,
+            **({} if fitted_shares is None else {"fitted_shares": fitted_shares})}
+
+
+def _admitted_devices(options, admission):
+    """The run's ``[devices]`` at the cut its admission priced and admitted."""
+    shares = (admission or {}).get("fitted_shares")
+    return options if shares is None else replace(options, shares=tuple(shares))
+
+
+def _birth_devices(bundle, grid_id, options, admission):
+    """The ``[devices]`` a split newborn's slabs were built at, for its stepper.
+
+    A cut the birth fitted is also written to the admission receipt."""
+    born = getattr(bundle, "devices", None) or options
+    if born != options and admission is not None:
+        admission.setdefault("birth_cuts", {})[f"d{int(grid_id):02d}"] = born.to_json()
+    return born
 
 
 def _devices_tree_receipt(exp, split_ids, steppers, decisions, admission):
@@ -3639,6 +3788,9 @@ def run_prepared_tree(
         evidence = evidence / f"restart-{uuid.uuid4().hex}"
     evidence.mkdir()
     progress_path = evidence / "progress.json"
+    # The RUNNING beat, off the stepping thread; closed before the PASS
+    # status below (and on any failure) so no beat lands after a status.
+    beats = _ProgressBeats(progress_path)
     runtime._preparation_progress(observer, "restore-prepared-domain-tree")
     exp = inputs.experiment
     # GPUWM_THOMPSON_FAST_POW asked for by name where no domain reads it: said once, or refused under
@@ -3759,6 +3911,7 @@ def run_prepared_tree(
         planning_exp, cold_nodes, machine=planning_machine, decisions=cold_decisions,
         source=priced_boundary, urban_columns=urban_columns)
     devices_admission = None
+    run_devices = exp.devices
     if split_ids:
         # The split grids are priced per card, the resident ones on the
         # first card, all before anything restores; and the split grids are
@@ -3767,10 +3920,13 @@ def run_prepared_tree(
             exp, split_ids, forcing_intervals=retained_intervals,
             forcing_interval_seconds=inputs.boundary_interval_seconds,
             source=priced_boundary, stream_head=stream_head)
+        # The split grids run at the cut the admission priced (a fitted cut
+        # when [devices] names no shares and the even cut did not fit).
+        run_devices = _admitted_devices(exp.devices, devices_admission)
         for dc in exp.domains:
             if int(dc.grid_id) in split_ids:
                 cold_decisions[dc.grid_id] = streaming.ranked_decision(
-                    dc.run, exp.devices)
+                    dc.run, run_devices)
     # What this run fell back to when the card refused it resident (receipt
     # field ``resident_fallback``); None, and no field, on every other run.
     resident_fallback = None
@@ -4022,7 +4178,7 @@ def run_prepared_tree(
             }
             if block is not None:
                 payload["waiting"] = block
-            _atomic_json(progress_path, payload, heartbeat=True)
+            beats.beat(payload)
 
         seam_waits = SeamWaits(
             emit=None if events is None else events.emit,
@@ -4377,10 +4533,10 @@ def run_prepared_tree(
                     # to node.state (ranked_domain_builder's node=).
                     from gpuwm.core.adaptive_clock import maximum_map_factor
                     cold_decisions[domain.grid_id] = streaming.ranked_decision(
-                        domain.run, exp.devices, max_map_factor=maximum_map_factor(
+                        domain.run, run_devices, max_map_factor=maximum_map_factor(
                             geography=store_bundle.geography))
                     stream = _attach_ranked_tree_stepper(
-                        node, store_bundle, exp.devices, cold_decisions[domain.grid_id])
+                        node, store_bundle, run_devices, cold_decisions[domain.grid_id])
                 else:
                     stream = streaming.store_domain_builder(store_bundle, node=node, clock=node.clock)(
                         None, domain.run, cold_decisions[domain.grid_id])
@@ -4551,9 +4707,12 @@ def run_prepared_tree(
         row = next(row for row in devices_admission["grids"] if row["grid_id"] == gid)
         return materialize_ranked_spawn(
             child_dc, parent_node, static_fields=kwargs["static_fields"],
-            options=exp.devices, preparer=kwargs["on_child_built"],
+            options=run_devices, preparer=kwargs["on_child_built"],
             blend_width=kwargs["blend_width"], trigger_receipt=kwargs["trigger_receipt"],
-            vertical=kwargs["vertical"], admission=row)
+            vertical=kwargs["vertical"], admission=row, reprice=_birth_repricer(
+                exp, split_ids, gid, forcing_intervals=retained_intervals,
+                forcing_interval_seconds=inputs.boundary_interval_seconds,
+                source=priced_boundary, stream_head=stream_head))
 
     spawn_runner = runtime.build_prepared_tree_spawn_runner(
         exp, statics_corridor=inputs.statics_corridor, model=model,
@@ -4918,22 +5077,18 @@ def run_prepared_tree(
         if observer is not None:
             observer(**event)
         memory_watch.sample()
-        _atomic_json(
-            progress_path,
-            {
-                "schema": PROGRESS_SCHEMA,
-                "status": "RUNNING",
-                "model_elapsed_seconds": event["model_elapsed_seconds"],
-                "outer_step": event["outer_step"],
-                "requested_run_seconds": float(exp.run_seconds),
-                "forecast_wall_seconds": time.perf_counter() - forecast_started,
-                "gpu_peak_used_bytes_observed": memory_watch.peak_bytes(
-                    "cuda_device_used"),
-                "last_durable_wrfout": event.get("last_durable_wrfout"),
-                "last_checkpoint": event.get("last_checkpoint"),
-            },
-            heartbeat=True,
-        )
+        beats.beat({
+            "schema": PROGRESS_SCHEMA,
+            "status": "RUNNING",
+            "model_elapsed_seconds": event["model_elapsed_seconds"],
+            "outer_step": event["outer_step"],
+            "requested_run_seconds": float(exp.run_seconds),
+            "forecast_wall_seconds": time.perf_counter() - forecast_started,
+            "gpu_peak_used_bytes_observed": memory_watch.peak_bytes(
+                "cuda_device_used"),
+            "last_durable_wrfout": event.get("last_durable_wrfout"),
+            "last_checkpoint": event.get("last_checkpoint"),
+        })
         if boundary_source is not None:
             # Once per ROOT step, after that instant's frames and
             # checkpoint: the interval the next root step needs is asked
@@ -5073,8 +5228,9 @@ def run_prepared_tree(
             bundle, decision, ranks = prepared.ranked_birth
             bundle.scalars["elapsed_seconds"] = float(node.clock.elapsed_seconds)
             stream = streaming.ranked_domain_builder(
-                bundle, clock=node.clock, options=exp.devices, node=node,
-                ready_ranks=ranks)(node.state, node.cfg.run, decision)
+                bundle, clock=node.clock,
+                options=_birth_devices(bundle, grid_id, run_devices, devices_admission),
+                node=node, ready_ranks=ranks)(node.state, node.cfg.run, decision)
             stream._state = node.state
             node.state._streamed_domain = stream
             setattr(node.state, streaming._STORE_ATTR, stream._run.raw_store)
@@ -5109,7 +5265,7 @@ def run_prepared_tree(
                     spawned_stepper_factory=_newborn_stepper,
                     history_handler=None if writers is None else history_handler,
                     restart_handler=restart_handler,
-                    progress_callback=progress_callback,
+                    progress_callback=recovery.watching(progress_callback),
                     validate_state=True, health_debug=health_debug,
                     skip_feedback_path=(int(exp.feedback) == 0),
                     steppers=steppers, step_observer=step_observer,
@@ -5117,7 +5273,8 @@ def run_prepared_tree(
                     **({} if schedule_dispatch is None else {"schedule_dispatch": schedule_dispatch}))
             return execute_experiment(
                 model, output_directory=outdir, history_handler=None if writers is None else history_handler,
-                restart_handler=restart_handler, progress_callback=progress_callback,
+                restart_handler=restart_handler,
+                progress_callback=recovery.watching(progress_callback),
                 validate_state=True, health_debug=health_debug,
                 skip_feedback_path=(int(exp.feedback) == 0),
                 relocation_runner=relocation_runner, steppers=steppers,
@@ -5242,6 +5399,7 @@ def run_prepared_tree(
         # durable and carries its marker, so run_end is true when read.
         step_log.close(status="SUCCESS")
     finally:
+        beats.close()
         native_print.drain(print_rows, outdir / "diagnostic-timeseries.json")
         native_print.end(print_token)
         memory_watch.stop()
@@ -6025,6 +6183,7 @@ def build_parser() -> argparse.ArgumentParser:
                              "is an upper bound and the card's own "
                              "allocation then decides; a model state too big "
                              "to build at all is still refused")
+    add_retention_argument(parser)
     # The same four flags the single-domain door carries, registered
     # from the same function so the two cannot drift.
     add_progress_arguments(parser)
@@ -6033,6 +6192,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+@newest_set_by_default
 def main(argv=None, *, observer=None) -> int:
     """The tree runner's command line.
 
@@ -6081,6 +6241,7 @@ def main(argv=None, *, observer=None) -> int:
               "the only argument on the command line", file=sys.stderr)
         return 2
     args = build_parser().parse_args(argv)
+    apply_retention_argument(args)
     from gpuwm.first_products import render_without_output_refusal
 
     render_refusal = render_without_output_refusal(

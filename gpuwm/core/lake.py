@@ -162,12 +162,28 @@ def launch_lake_columns(kernel, n: int, args: tuple, arena) -> None:
     ``args`` are the kernel's own arguments through ``errors``; the launch
     window and the arena are appended.  Columns are independent, so the
     windows change no column's arithmetic.
+
+    The part of the arena a window uses is zeroed before it launches, on the
+    launch's stream, so every column starts its step from the same working
+    storage.  The breakage this prevents: WRF's SnowCompaction reads
+    ``imelt`` of a snow layer that ShalLakeHydrology created after
+    PhaseChange_Lake had set ``imelt`` for the layers that existed
+    (module_sf_lake.F, an unset local in WRF itself), so the new layer took
+    whatever its arena slot held from an earlier launch: another column's
+    words, in a tiled run whose buffer another tile had used.  When that word
+    was 1 the layer compacted as if melting.  Two identical 6-tile runs of a
+    3 km HRRR case on an RTX 5090 parted at one snow-on-ice Lake Erie column
+    (snow depth and the new layer's thickness first, then the column's
+    fluxes, 17 Dec 2026).  Zero is "did not melt this step"; the other words
+    the transcription reads before writing (a snowless column's top
+    conductivity, the water-balance start) reach no output.
     """
     import numpy as np
 
     n = int(n)
     for col0 in range(0, n, LAKE_LAUNCH_COLUMNS):
         count = min(LAKE_LAUNCH_COLUMNS, n - col0)
+        arena[:count * LAKE_ARENA_SLOTS * 8].fill(0)
         kernel(((count + 31) // 32,), (32,),
                (*args, np.int32(col0), np.int32(count), arena))
 

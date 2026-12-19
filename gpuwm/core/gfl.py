@@ -350,13 +350,20 @@ _TABLES = {}
 
 
 def _device_table(key, dtype):
-    """A small device table (source pointers, levels), uploaded once per distinct key."""
+    """A small device table (source pointers, levels), uploaded once per distinct key ON EACH CARD.
+
+    Keyed by the current card as _KERNELS is. Keyed by contents alone, a rank on card 1 was handed the level
+    table the rank on card 0 had uploaded (the levels are the same on both), and its pack kernel read card 0's
+    memory: cudaErrorIllegalAddress at the first GF step of a forecast split over two cards (cu_physics=3;
+    tests/test_multislab_hazards_gpu.py::test_multislab_step_identity[True-gf-91], 3.0.17 on two RTX PRO 6000).
+    """
     import cupy as cp
-    held = _TABLES.get((key, dtype))
+    slot = (cp.cuda.runtime.getDevice(), key, dtype)
+    held = _TABLES.get(slot)
     if held is None:
         if len(_TABLES) > 64:
             _TABLES.clear()
-        held = _TABLES[(key, dtype)] = cp.asarray(list(key), dtype=dtype)
+        held = _TABLES[slot] = cp.asarray(list(key), dtype=dtype)
     return held
 
 

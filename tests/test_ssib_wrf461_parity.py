@@ -155,7 +155,10 @@ def test_default_arm_within_measured_tolerance(tmp_path):
     from gpuwm import wrf_exact
     if wrf_exact.ENABLED:
         pytest.skip("the default arm is graded without GPUWM_WRF_EXACT")
-    out, oracle, errors, meta = _replay(tmp_path, fixes=None)
+    # The canopy-level repair moves whole columns by design; its own tests
+    # below hold it, and this one grades the arithmetic on every column.
+    out, oracle, errors, meta = _replay(
+        tmp_path, fixes=ssib.FIXES_ALL & ~ssib.FIX_CANOPY_LEVEL)
     assert np.isfinite(out).all()
     assert np.isfinite(oracle).all()
     assert errors & ~ssib.ERR_ICASE_UNSET == 0
@@ -202,12 +205,83 @@ def test_default_arm_reproduces_the_retained_field_receipt(tmp_path):
         pytest.skip("the retained default receipt uses ordinary arithmetic")
     from tools.ssib_wrf461_oracle.compare import grade
     expected = json.loads(FIXTURE.with_name("default-field-receipt.json").read_text())
-    out, oracle, errors, meta = _replay(tmp_path, fixes=None)
+    out, oracle, errors, meta = _replay(
+        tmp_path, fixes=ssib.FIXES_ALL & ~ssib.FIX_CANOPY_LEVEL)
     assert errors == 0
     actual = grade(out, oracle)
     assert sum(row["different_bits"] for row in actual.values()) == expected["different_bits"]
     for name, row in expected["fields"].items():
         assert {key: actual[name][key] for key in row} == row, name
+
+
+def _canopy_top_and_level(cols, ref):
+    """Each oracle column's canopy top Z2 and lowest level, metres."""
+    ncol, nstep, nz = (int(v) for v in np.frombuffer(cols[:12], "<i4"))
+    nc, ns, nf = len(ssib.STATIC), len(ssib.STATE), len(ssib.FORCING) + nz
+    words = np.frombuffer(cols, "<f4", offset=12)
+    forcing = words[ncol * (nc + ns):].reshape(nstep, ncol, nf)
+    level = np.float32(0.5) * forcing[0, :, ssib.FORCING.index("dz8w1")]
+    veg = np.frombuffer(ref, np.float32).reshape(nstep, ncol, ns)[
+        0, :, ssib.STATE.index("ssib_veg")].astype(int)
+    tables = json.loads(ssib.TABLE_PATH.read_text())["tables"]
+    z2 = np.array([int(h, 16) for h in tables["z20"]["f32_hex"]],
+                  "<u4").view("<f4").reshape(12, 13)
+    assert (z2 == z2[0]).all()      # the canopy top does not vary by month
+    top = np.where(veg > 0, z2[0][np.maximum(veg, 1) - 1], np.float32(0.0))
+    return top.astype(np.float32), level.astype(np.float32)
+
+
+def test_native_wrf_friction_velocity_is_negative_below_the_canopy_top():
+    """What the canopy-level repair answers, read from WRF's own output."""
+    cols, ref, meta = _fixture()
+    top, level = _canopy_top_and_level(cols, ref)
+    ust = np.frombuffer(ref, np.float32).reshape(
+        -1, meta["ncol"], len(ssib.STATE))[..., ssib.STATE.index("ust")]
+    below = level <= top
+    assert 0 < below.sum() < meta["ncol"]
+    assert (ust[:, below] < 0.0).all()
+    assert (ust[:, ~below] >= 0.0).all()
+    assert ssib.FIXES_ALL & ssib.FIX_CANOPY_LEVEL
+
+
+@pytest.mark.gpu
+def test_a_level_below_the_canopy_top_is_measured_from_it(tmp_path):
+    """The repaired column IS WRF's column with its level at Z2 + level.
+
+    Before the repair the default arm returned WRF's negative friction
+    velocity here, and a 2.5 km forecast over the southeastern US (lowest
+    level near 9 m, 60,150 forest cells) stopped with "YSU returned
+    non-finite du tendency ... ust (60150 <= 0)" (WOOF issue 5).
+    Every other column keeps every word.
+    """
+    cols, ref, meta = _fixture()
+    top, level = _canopy_top_and_level(cols, ref)
+    below = level <= top
+    units = ssib.FIXES_ALL & ~ssib.FIX_CANOPY_LEVEL
+    path = tmp_path / "columns.bin"
+    path.write_bytes(cols)
+    repaired, errors = ssib.replay_columns(path, fixes=ssib.FIXES_ALL)
+    assert errors & ~ssib.ERR_ICASE_UNSET == 0
+    as_wrf, _ = ssib.replay_columns(path, fixes=units)
+
+    ncol, nstep, nz = (int(v) for v in np.frombuffer(cols[:12], "<i4"))
+    nc, ns, nf = len(ssib.STATIC), len(ssib.STATE), len(ssib.FORCING) + nz
+    words = np.frombuffer(cols, "<f4", offset=12).copy()
+    forcing = words[ncol * (nc + ns):].reshape(nstep, ncol, nf)
+    forcing[:, below, ssib.FORCING.index("dz8w1")] = (
+        np.float32(2.0) * (top + level))[below]
+    raised_path = tmp_path / "raised.bin"
+    raised_path.write_bytes(cols[:12] + words.tobytes())
+    raised, _ = ssib.replay_columns(raised_path, fixes=units)
+
+    np.testing.assert_array_equal(repaired.view(np.uint32), raised.view(np.uint32))
+    np.testing.assert_array_equal(repaired[:, ~below].view(np.uint32),
+                                  as_wrf[:, ~below].view(np.uint32))
+    ust = ssib.STATE.index("ust")
+    assert (as_wrf[:, below, ust] < 0.0).all()
+    assert np.isfinite(repaired[:, below]).all()
+    assert (repaired[:, below, ust] > 0.0).all()
+    assert (repaired[:, below, ust] < 3.0).all()
 
 
 def test_only_strict_compilation_disables_contraction():

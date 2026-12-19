@@ -181,7 +181,7 @@ files do not establish compatibility with other mesh layouts.
 
 ## `use_theta_m` on the WRF doors
 
-`use_theta_m = 1` selects moist potential temperature for dynamics. Physics and physical-temperature products use dry theta. `T` in history remains dry theta minus 300 K; `THM` holds the selected prognostic minus 300 K. Set `use_theta_m = 1` in the namelist or shared TOML configuration, or `RunConfig(use_theta_m=1)` in Python. The engine's own configuration default remains 0. Both choices use fast numerics by default.
+`use_theta_m = 1` (experimental) selects moist potential temperature for dynamics. Physics and physical-temperature products use dry theta. `T` in history remains dry theta minus 300 K; `THM` holds the selected prognostic minus 300 K. Set `use_theta_m = 1` in the namelist or shared TOML configuration, or `RunConfig(use_theta_m=1)` in Python. The engine's own configuration default remains 0. Both choices use fast numerics by default.
 
 An omitted namelist key takes the default of the declared WRF version: WRF 4 defaults to 1 and WRF 3.9 defaults to 0. `run --wrfinput` reads the version from the files' `TITLE`; `import-namelist` assumes WRF 4 unless given `--wrf-version 3`. The log and import receipt record the resolved value and its source.
 

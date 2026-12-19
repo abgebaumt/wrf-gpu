@@ -10,11 +10,11 @@
     "cupy.ReductionKernel",
     "cupy.cuda.compiler.compile_using_nvrtc"
   ],
-  "site_count": 587,
+  "site_count": 589,
   "site_count_by_kind": {
     "cupy.ElementwiseKernel": 52,
     "cupy.RawKernel": 59,
-    "cupy.RawModule": 356,
+    "cupy.RawModule": 358,
     "cupy.ReductionKernel": 14,
     "cupy.cuda.compiler.compile_using_nvrtc": 106
   },
@@ -25,14 +25,14 @@
     "package": {
       "cupy.ElementwiseKernel": 41,
       "cupy.RawKernel": 13,
-      "cupy.RawModule": 164,
+      "cupy.RawModule": 165,
       "cupy.ReductionKernel": 10,
       "cupy.cuda.compiler.compile_using_nvrtc": 59
     },
     "tests": {
       "cupy.ElementwiseKernel": 6,
       "cupy.RawKernel": 20,
-      "cupy.RawModule": 119,
+      "cupy.RawModule": 120,
       "cupy.ReductionKernel": 2,
       "cupy.cuda.compiler.compile_using_nvrtc": 32
     },
@@ -4106,6 +4106,24 @@
       "call_sha256": "b3d372fe6f04aa6fa2088f5e3dcd180a1a00274bdcce865a949914be56be1c44"
     },
     {
+      "site": "gpuwm/core/thompson_deep.py::_raw_module#0",
+      "file": "gpuwm/core/thompson_deep.py",
+      "qualname": "_raw_module",
+      "ordinal": 0,
+      "surface": "package",
+      "constructor": "cp.RawModule",
+      "constructor_kind": "cupy.RawModule",
+      "enclosing": "_raw_module",
+      "takes_caller_options": true,
+      "options_argument_present": true,
+      "options_expression": "options",
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "compiled = cp.RawModule(code=source, options=options)",
+      "call_sha256": "e572c975167175735f15c5ebba8bf41df94cde42f9c2d9899c51e6eed2fc41fc"
+    },
+    {
       "site": "gpuwm/core/thompson_f32.py::aerosol_module#0",
       "file": "gpuwm/core/thompson_f32.py",
       "qualname": "aerosol_module",
@@ -8046,6 +8064,24 @@
       "options_are_literal": true,
       "text": "mod = cp.RawModule(code=src, options=(\"-std=c++17\",))",
       "call_sha256": "c5c2ec81dd51f8dae8560a374e5908938d144f845f6ebea753e513f1e601cacc"
+    },
+    {
+      "site": "tests/test_physics_params.py::test_every_sas_and_boulac_row_edited_at_once_compiles#0",
+      "file": "tests/test_physics_params.py",
+      "qualname": "test_every_sas_and_boulac_row_edited_at_once_compiles",
+      "ordinal": 0,
+      "surface": "tests",
+      "constructor": "cp.RawModule",
+      "constructor_kind": "cupy.RawModule",
+      "enclosing": "test_every_sas_and_boulac_row_edited_at_once_compiles",
+      "takes_caller_options": true,
+      "options_argument_present": true,
+      "options_expression": "kernel_loader.module_options(module)",
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "mod = cp.RawModule(code=source,",
+      "call_sha256": "98fd8d181f05f7304d1578b7ca3c9cc05ef6ddedbb15ece6667dc47988be2585"
     },
     {
       "site": "tests/test_physics_params_kernel_isolation.py::_compile_pair#0",

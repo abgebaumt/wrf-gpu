@@ -138,6 +138,7 @@ fn sample_canvas_request(product: &str, title: &str, colorbar: bool) -> MapRende
         line_key: Vec::new(),
         member_plan: None,
         fill_title: None,
+        difference_field: None,
     }
 }
 
@@ -818,6 +819,40 @@ fn contour_only_map_with_height_contours_and_barbs_renders_visible_overlays() {
         non_white > 1000,
         "overlay-only render should remain visible"
     );
+}
+
+/// A westerly over a 9 x 9 map whose rows are 5 degrees apart, the first one at `south`.
+fn westerly_map(south: f32) -> MapRenderRequest {
+    let shape = GridShape::new(9, 9).unwrap();
+    let lat = (0..81).map(|k| south + 5.0 * (k / 9) as f32).collect();
+    let lon = (0..81).map(|k| 10.0 + 5.0 * (k % 9) as f32).collect();
+    let grid = LatLonGrid::new(shape, lat, lon).unwrap();
+    let field = |value: f32| Field2D::new(ProductKey::named("wind"), "kt", grid.clone(), vec![value; 81]).unwrap();
+    let style = WindBarbStyle { stride_x: 2, stride_y: 2, ..Default::default() };
+    MapRenderRequest::contour_only(field(0.0)).with_wind_barbs(&field(25.0), &field(0.0), style).unwrap()
+}
+
+/// On a map that crosses the equator each barb takes the side of its own latitude: the rows north of it, and the one on
+/// it, are the northern map's pixel for pixel, the rows south of it the southern map's.
+#[test]
+fn a_map_across_the_equator_has_each_barb_on_its_own_hemispheres_side() {
+    let [across, north, south] = [-20.0, 20.0, -60.0].map(|first| render_image(&westerly_map(first)).unwrap());
+    assert_eq!(across.dimensions(), north.dimensions());
+    let same = |a: &RgbaImage, b: &RgbaImage, y: u32| (0..a.width()).all(|x| a.get_pixel(x, y) == b.get_pixel(x, y));
+    let telling: Vec<u32> = (0..north.height()).filter(|&y| !same(&north, &south, y)).collect();
+    let (northern, southern): (Vec<u32>, Vec<u32>) = telling.iter().partition(|&&y| same(&across, &north, y));
+    assert!(northern.len() > 10 && southern.len() > 10, "{} northern rows, {} southern", northern.len(), southern.len());
+    assert!(southern.iter().all(|&y| same(&across, &south, y)), "a southern row is neither map's");
+    assert!(northern.iter().max() < southern.iter().min(), "the sides are not split at the equator");
+}
+
+/// A flat model plane's coordinates are kilometres and may be negative: it has no southern side.
+#[test]
+fn only_a_grid_of_latitudes_south_of_the_equator_has_a_southern_side() {
+    let grid = |south: f32| westerly_map(south).field.grid;
+    assert!(southern_latitudes(&grid(-20.0), false).is_some());
+    assert!(southern_latitudes(&grid(-20.0), true).is_none());
+    assert!(southern_latitudes(&grid(0.0), false).is_none());
 }
 
 /// Three category codes, 0, 1 and 2, as integer-centred bands.

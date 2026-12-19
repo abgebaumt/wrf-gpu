@@ -41,11 +41,14 @@ PIECE = 64 * 1024
 class _Host:
     """A local HTTP/1.1 server that counts the TCP connections it accepted."""
 
-    def __init__(self, *, statuses=None, slow_s_per_piece=0.2):
+    def __init__(self, *, statuses=None, slow_s_per_piece=0.2, hold_after=None, hold_until=0):
         self.statuses = {path: list(answers) for path, answers in (statuses or {}).items()}
         self.connections = 0
         self.requests: list[tuple[str, str | None]] = []
-        self.active = self.most = 0
+        self.active = self.most = self.slow_started = 0
+        # Slow answers past the first ``hold_after`` stay open until ``hold_until`` overlap, so the overlap
+        # is the client's width and not how quickly a busy machine starts its threads.
+        self.overlap = threading.Event()
         self.lock = threading.Lock()
         host = self
 
@@ -83,6 +86,12 @@ class _Host:
                 with host.lock:
                     host.active += 1
                     host.most = max(host.most, host.active)
+                    host.slow_started += 1
+                    held = hold_after is not None and host.slow_started > hold_after
+                    if host.most >= hold_until:
+                        host.overlap.set()
+                if held:
+                    host.overlap.wait(30)
                 try:   # a slow hour: about 0.3 MB/s on every connection, as DWD served on 26 Nov 09:17Z
                     for at in range(0, len(body), PIECE):
                         self.wfile.write(body[at:at + PIECE])
@@ -303,7 +312,7 @@ def test_a_fast_hour_keeps_ten():
 
 
 def test_a_slow_hour_moves_twenty_four_at_once_end_to_end(served, tmp_path):
-    host = served()
+    host = served(hold_after=10, hold_until=24)
     jobs = [fetch_pool.TransferJob(name=f"s{i}", url=f"{host.base}/slow/s{i}.grib2",
                                    action=lambda i=i: _get(f"{host.base}/slow/s{i}.grib2",
                                                            tmp_path / f"s{i}.grib2"))

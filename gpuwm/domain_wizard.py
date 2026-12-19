@@ -694,7 +694,48 @@ def _fetch_margin_deg(source: str) -> float:
     if source == "gfs":
         from gpuwm.fetch import gfs_suggested_fetch_margin_deg
         return gfs_suggested_fetch_margin_deg()
-    return _FETCH_MARGIN_DEG
+    try:
+        declared = get_source_adapter(source).window_margin_deg
+    except (KeyError, ValueError):
+        declared = None
+    return _FETCH_MARGIN_DEG if declared is None else float(declared)
+
+
+def region_latlon_window(area: str) -> str:
+    """The ``--window`` a run cut to AREA (``S,W,N,E``) is exported over.
+
+    ``region-latlon:CLAT,CLON,W_KM,H_KM``, sized the way rw_mpas_convert
+    reads it (tools/rustwx/crates/rw-mpas/src/window.rs,
+    ``region_at_mesh_spacing``): the box spans H_KM of meridian and W_KM
+    of the centre latitude's parallel on a 6370 km sphere, centred on
+    CLAT, CLON, and the lat-lon grid it writes covers at least that box.
+    The centre is printed to 0.01 degree and the extents in whole
+    kilometres rounded up from the box widened by the printed area's own
+    rounding and the centre's, so the window always contains AREA.  A box
+    the region form cannot hold (past half a meridian, or centred within
+    a degree of a pole) takes ``global-mesh``.
+    """
+
+    from gpuwm.fetch import AREA_HINT_DECIMALS
+
+    south, west, north, east = (float(value) for value in str(area).split(","))
+    pad = 0.5 * 10.0 ** -AREA_HINT_DECIMALS
+    south, west, north, east = south - pad, west - pad, north + pad, east + pad
+    width_deg = east - west if east > west else east - west + 360.0
+    centre_lat = round(0.5 * (south + north), 2) + 0.0
+    exact_lon = west + 0.5 * width_deg
+    centre_lon = round(((exact_lon + 180.0) % 360.0) - 180.0, 2) + 0.0
+    lon_offset = abs(((centre_lon - exact_lon + 180.0) % 360.0) - 180.0)
+    km_per_degree = EARTH_RADIUS_M * math.pi / 180.0 / 1000.0
+    height_km = math.ceil(2.0 * max(north - centre_lat, centre_lat - south)
+                          * km_per_degree)
+    width_km = math.ceil((width_deg + 2.0 * lon_offset) * km_per_degree
+                         * math.cos(math.radians(centre_lat)))
+    half_meridian_km = math.pi * EARTH_RADIUS_M / 1000.0
+    if (abs(centre_lat) > 89.0 or width_deg >= 360.0
+            or max(width_km, height_km) > half_meridian_km):
+        return "global-mesh"
+    return f"region-latlon:{centre_lat:.2f},{centre_lon:.2f},{width_km},{height_km}"
 
 #: Forcing cadence per source: estimator LBC-interval sizing + the
 #: ``&share/interval_seconds`` the emitted namelist.wps carries.
@@ -1284,14 +1325,19 @@ def _radiation_words(switches: dict) -> str:
     # calling every 4 RTE+RRTMGP.  A header that names the wrong solver is
     # the same misreading hazard this function exists to remove.
     legacy = switches.get("ra_rrtmg_variant") == RRTMG_VARIANT_LEGACY
-    names = {0: "OFF", 1: "Dudhia",
-             4: "legacy RRTMG" if legacy else "RTE+RRTMGP"}
+    rrtmg = "legacy RRTMG" if legacy else "RTE+RRTMGP"
+    # Selector 1 is a different scheme on each stream: RRTM longwave
+    # (ra_lw_physics = 1) and Dudhia shortwave (ra_sw_physics = 1), as WRF's
+    # Registry and the radiation registry row wrf-rrtm-dudhia say.  One table
+    # for both printed "longwave Dudhia" for the RRTM suites.
+    longwave = {0: "OFF", 1: "RRTM", 4: rrtmg}
+    shortwave = {0: "OFF", 1: "Dudhia", 4: rrtmg}
     lw = int(switches.get("ra_lw_physics", -1))
     sw = int(switches.get("ra_sw_physics", -1))
     if (lw, sw) == (-1, -1):
         lw = sw = int(switches.get("ra_physics", 0))
-    return (f"longwave {names.get(lw, lw)}, "
-            f"shortwave {names.get(sw, sw)}")
+    return (f"longwave {longwave.get(lw, lw)}, "
+            f"shortwave {shortwave.get(sw, sw)}")
 
 
 def prepared_route_physics_notice(profile: str | None,
@@ -4484,6 +4530,11 @@ def render_config(*, name: str, start_time: datetime, hours: int,
             "# ground the terrain clock caps it at launch.  Re-emit with "
             "`--clock fixed`\n"
             "# for one step throughout.\n")
+    from gpuwm.vertical_step import with_implicit_advection
+    thin_layers = with_implicit_advection(
+        shared, root_dx_m=root_dx_m, time_step=time_step, ratios=ratios)
+    if thin_layers:
+        header += f"# {thin_layers}\n"
     # WRF 4.7.1 NWP interval diagnostics take their window from the
     # history interval in whole minutes (idump = history_interval*60/dt,
     # module_diag_nwp.F); validate_run_config refuses a domain whose history
@@ -8434,6 +8485,16 @@ def _domain_main(args, *, sizing_budget: SizingBudget | None = None,
             f"{fetch_hints['hours']} h at {spacing_h} h spacing)",
             f"#   `gpuwm prep --show-source {args.source}` names the exact "
             f"products this route requires.",
+            # A source cut from the user's own run: the cutting command,
+            # its window covering the box named above (HEX-ARWEN-CHAIN
+            # 2026-12-18: the box was printed as lat/lon bounds, which the
+            # export does not take).
+            *((f"#   cut them from your own run (RUN is its folder) over that "
+               "window:",
+               get_source_adapter(args.source).window_export.format(
+                   window=region_latlon_window(fetch_hints["area"]),
+                   out=_printed_path(printed_out)))
+              if get_source_adapter(args.source).window_export else ()),
             # The request and the supplement's own fetch line, from the
             # source's row, so the folder step 3 reads can be filled by
             # following step 1 alone.
@@ -8559,6 +8620,10 @@ def _domain_main(args, *, sizing_budget: SizingBudget | None = None,
     for note in speak(profile, root_dx_m / 1000.0,
                       cumulus_requested=cumulus_requested):
         print(f"advisory: {note}")
+    from gpuwm.vertical_step import written_note
+    thin_layers = written_note(text)
+    if thin_layers:
+        print(f"advisory: {thin_layers}")
     if explain:
         for line in prepared_route_physics_notice(profile, args.source):
             print(line)

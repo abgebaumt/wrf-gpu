@@ -17,7 +17,7 @@ import time
 
 from gpuwm.kernel_aot import (ARCHITECTURES, Pack, compiler_identity, local_options,
                               portable_options, recipe, source_hash)
-from gpuwm.kernel_pack import read, write
+from gpuwm.kernel_pack import binding, holds_image, read, write
 
 _HEADER_SNAPSHOTS = {}
 
@@ -151,7 +151,8 @@ def build(output, recipes, *, architectures=ARCHITECTURES, workers=None, base_pa
             if existing is None:
                 jobs.append((row, arch))
             else:
-                if selected.image(existing) is None:
+                # A row naming a shipped pack's image (SHARED_IMAGE) is checked where that pack is loaded beside it.
+                if holds_image(existing) and selected.image(existing) is None:
                     raise ValueError("base pack image failed its digest")
                 reused += 1
     from gpuwm.ingest.preparation_workers import cpu_budget
@@ -170,7 +171,8 @@ def build(output, recipes, *, architectures=ARCHITECTURES, workers=None, base_pa
     # A request compiled here replaces any base row of the same request (its image no longer selects).
     fresh = {_request_identity(row) for row in compiled}
     retained = [row for row in retained if _request_identity(row) not in fresh]
-    write(output, identity, [*retained, *compiled])
+    # Bound to the NVRTC build, not the CuPy release (gpuwm.kernel_pack.binding): one file holds the rows of both.
+    write(output, binding(identity), [*retained, *compiled])
     return {"modules": len(rows), "entries": len(retained) + len(compiled),
             "compiled": len(compiled), "reused": reused, "architectures": list(architectures),
             "workers": count, "wall_seconds": time.perf_counter() - started}

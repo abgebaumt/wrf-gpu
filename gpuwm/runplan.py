@@ -397,7 +397,8 @@ WARNING_CODES = {
         "a static nested forecast failed its full-state health check and "
         "bounded checkpoint recovery acted on it: it rewinds to the last "
         "proven checkpoint and runs again with half-sized adaptive step "
-        "caps, at most twice; `recovery` carries the retry number, its "
+        "caps, at most twice (a failure after the caps were raised back "
+        "does not count); `recovery` carries the retry number, its "
         "phase (validating_restore, resumed, refused or interrupted), the "
         "checkpoint, the cause, the per-domain clock_policy_changes and "
         "the path of the stability-recovery.json receipt",
@@ -5511,7 +5512,8 @@ def _hrrr_chain(plan: RunPlan, *, config_path: Path, exp,
     def hierarchy(*, observe_stage=True):
         # A nested HRRR run takes a THIRD stage between the root
         # preparation and the forecast, and then a different runner.
-        from gpuwm.static.corridor import configured_statics_corridor
+        from gpuwm.static.corridor import (configured_statics_corridor,
+                                           declared_follow_subjects)
 
         return _hrrr_hierarchy_stage(
             prep_root=prep_root, inputs=inputs, hints=hints,
@@ -5524,9 +5526,16 @@ def _hrrr_chain(plan: RunPlan, *, config_path: Path, exp,
             # spawned nest then refused, after the fetch and the preparation.
             statics_corridor=configured_statics_corridor(exp),
             acknowledgements=tuple(exp.acknowledgements),
+            # The tree-level [relocation] follow source counts too: the
+            # namelists cannot spell it either, and without it the stage
+            # sealed a corridor over the nest's own footprint only, which
+            # the forecast then refused against the follower's reach
+            # ("d02 statics corridor covers child cells 522..641 ...").
             lifecycle_config=(config_path if any(
                 getattr(dc, name, None) is not None for dc in exp.domains
-                for name in ("spawn", "follow", "retire", "rearm")) else None),
+                for name in ("spawn", "follow", "retire", "rearm"))
+                or declared_follow_subjects(exp)["relocation_declares_follow"]
+                else None),
             observe_stage=observe_stage)
 
     if len(exp.domains) == 1 and not prepare_only:

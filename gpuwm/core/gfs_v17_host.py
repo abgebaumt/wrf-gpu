@@ -230,9 +230,10 @@ class GfsV17Host:
     def _load_start(self, path):
         import cupy as cp
         from netCDF4 import Dataset
+        from gpuwm.io.netcdf_serialization import netcdf4_session
         from gpuwm.core.gfs_v17_bind import local_to_standard
         f = self.f
-        with Dataset(path) as d:
+        with netcdf4_session(), Dataset(path) as d:
             d.set_auto_mask(False)
 
             idx = self.cells
@@ -429,13 +430,12 @@ class GfsV17Host:
         valid = self._clock(float(elapsed))
         self._atmosphere(**inputs)
         if self.kdt == 1:
-            # the vertical coordinate the drag's NGW set-up reads: MPAS is height based, so a pure sigma from the
-            # first step's mean interface pressures (as the reference harness hands it), over the whole mesh
-            # (gpuwm.core.gfs_v17_whole_mesh: a rank's host holds only its own columns)
+            # the vertical coordinate the drag's NGW set-up reads: MPAS is height based, so a pure sigma that no
+            # column of the start moves (gpuwm.core.gfs_v17_whole_mesh.drag_sigma)
             from gpuwm.core import gfs_v17_whole_mesh
-            pi = gfs_v17_whole_mesh.interface_pressure(f["air_pressure_at_interface"], nmesh=self.nmesh)
             f["sigma_pressure_hybrid_coordinate_a_coefficient"][...] = 0.0
-            b = pi.mean(axis=1) / pi[0].mean()
+            b = gfs_v17_whole_mesh.drag_sigma(f["air_pressure_at_interface"],
+                                              f["geopotential_at_interface"] / CON_G, nmesh=self.nmesh)
             f["sigma_pressure_hybrid_coordinate_b_coefficient"][...] = b
             f["sigma_pressure_hybrid_vertical_coordinate"][...] = b
         self._reset()

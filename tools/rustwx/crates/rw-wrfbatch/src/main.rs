@@ -150,6 +150,17 @@ fn default_source_label() -> String {
 /// Changing any of those is changing this contract, so the literal
 /// changes with it and every binary predating the change fails the
 /// handshake instead of quietly answering the old grammar.
+///
+/// `difference-composite-fill`: a run difference of a map that fills the
+/// companion wind speed of its own field (MSLP / 10m Winds, the isobaric
+/// Height / Winds maps) subtracts that field, in its units
+/// (`rustwx_render::difference`), so a caller can tell from the binary
+/// itself that such a difference is of the pressure or the height.
+///
+/// `wind-arrows`: `--quivers` and `--curved-quivers` draw speed-scaled wind
+/// arrows, straight or bent along the flow, at the barb points in place of
+/// barbs, with a key; `--quiver-reference KT` fixes the key's speed.  A front
+/// door offers the choice only to a binary that names them here.
 const ABI_MARKER: &str = "gpuwm-rw-wrfbatch-catalog-v1\tPRODUCT\tslug\tkind\tstatus\tdetail\tcode\tCATALOG\t\
 gpuwm-rw-wrfbatch-requirements-v1\tNEEDS\tslug\tselector\tPLANNED\tstore_field\t\
 gpuwm-rw-wrfbatch-wrfout-lane-v1\tWRFOUT\tslug\tkind\tverdict\tminimum_hour\tdetail\t\
@@ -158,7 +169,8 @@ gpuwm-rw-wrfbatch-sections-v1\tSECTIONFILL\tslug\tlo\thi\tabsence\trule\t\
 gpuwm-rw-wrfbatch-inputs-json-v1\t\
 gpuwm-rw-wrfbatch-vocabulary-v2\tgeneric\tvar:\tvariables\txsec:\tmesh:\tmeshdiff:\tselectable_slugs\t\
 gpuwm-rw-wrfbatch-layout-v1\t--layout\tauto\tfixed\t--size-class\t--scale\t--pair-sheet\t\
-gpuwm-rw-wrfbatch-difference-v2\t--diff-against\t--diff-inputs-json\t--diff-label-a\t--diff-label-b\t--diff-labels\t--diff-sheet\tDIFFERENCE\tdiffering_cells\tRUSTWX_DIFFERENCE_TABLE\t\
+gpuwm-rw-wrfbatch-wind-arrows-v1\t--quivers\t--curved-quivers\t--quiver-reference\t\
+gpuwm-rw-wrfbatch-difference-v2\t--diff-against\t--diff-inputs-json\t--diff-label-a\t--diff-label-b\t--diff-labels\t--diff-sheet\tDIFFERENCE\tdiffering_cells\tRUSTWX_DIFFERENCE_TABLE\tdifference-composite-fill\t\
 gpuwm-rw-wrfbatch-scale-override-v1\t--range\t--ladder\t\
 gpuwm-rw-wrfbatch-observed-radar-v1\t--radar-volumes\tobs_radar_lowest_tilt\tobs_radar_composite";
 
@@ -189,6 +201,10 @@ struct Args {
     /// for.  `None` leaves `RUSTWX_WIND_STREAMLINES`, and then the
     /// automatic per-grid choice, in charge.
     streamlines: Option<bool>,
+    /// `--quivers` / `--curved-quivers` and `--quiver-reference KT`:
+    /// speed-scaled wind arrows in place of barbs, straight or bent along the
+    /// flow.  `None`, the default, draws every wind layer as before.
+    quivers: Option<rustwx_products::shared_context::WindQuiverRequest>,
     source_label: String,
     /// `--overlays FILE.json`: map overlays in geographic degrees.
     overlays: Option<rustwx_products::geographic_overlays::MapOverlays>,
@@ -300,6 +316,16 @@ fn scale_override_entry(
 /// keyed by its field (`radar_reflectivity_1km_agl`), a name a user never
 /// sees.  No overrides and no theme returns `None`: the renderer's own look,
 /// byte for byte.
+/// The arrow request a theme's `wind.arrows` makes; `None` (barbs) for a theme without one, or no theme.
+fn theme_quiver_request(
+    theme: Option<&rustwx_render::RenderTheme>,
+) -> Option<rustwx_products::shared_context::WindQuiverRequest> {
+    theme.and_then(|theme| theme.wind_arrows).map(|arrows| rustwx_products::shared_context::WindQuiverRequest {
+        curved: arrows.curved,
+        reference_kt: arrows.reference_kt,
+    })
+}
+
 fn with_scale_overrides(
     theme: Option<rustwx_render::RenderTheme>,
     ranges: Vec<(String, rustwx_render::ladder::ValueRange)>,
@@ -337,7 +363,7 @@ fn with_scale_overrides(
 fn usage() -> &'static str {
     "usage: rw_wrfbatch --store-root DIR --out-dir DIR [--products all|SLUGS] \
 [--frames all|N] [--layout auto|fixed] [--size-class standard|phone|large] [--scale S] \
-[--width N] [--height N] [--heavy] [--streamlines|--barbs] \
+[--width N] [--height N] [--heavy] [--streamlines|--barbs|--quivers|--curved-quivers] [--quiver-reference KT] \
 [--source-label TEXT] [--theme NAME|FILE.json] [--radar-colors standard|classic] [--range PRODUCT=LOW:HIGH[:STEP]]... [--ladder PRODUCT=NAME|FILE]... [--radar-volumes FILES|DIRS] [--section lat,lon,lat,lon|FILE.json] \
 [--section-across KM] [--isotherms L,L,...[@H]] [--section-top-km N] \
 [--section-size WxH] [--section-reference-km N] \
@@ -871,6 +897,8 @@ fn parse_args_from(raw: impl IntoIterator<Item = String>) -> Result<Invocation, 
     let mut save_import: Option<PathBuf> = None;
     let mut from_import: Option<PathBuf> = None;
     let mut streamlines: Option<bool> = None;
+    let mut quivers_curved: Option<bool> = None;
+    let mut quiver_reference_kt: Option<f64> = None;
     let mut source_label = default_source_label();
     let mut overlays_path: Option<PathBuf> = None;
     let mut annotate_path: Option<PathBuf> = None;
@@ -1255,6 +1283,20 @@ fn parse_args_from(raw: impl IntoIterator<Item = String>) -> Result<Invocation, 
             // flag the environment can silently overrule is a lie.
             "--streamlines" => streamlines = Some(true),
             "--barbs" => streamlines = Some(false),
+            // Speed-scaled arrows at the barb points, straight or bent along
+            // the flow, with a key (rustwx_render::QuiverStyle).  Off unless
+            // asked.
+            "--quivers" => quivers_curved = Some(false),
+            "--curved-quivers" => quivers_curved = Some(true),
+            "--quiver-reference" => {
+                let value = raw.next().ok_or_else(|| {
+                    CliError::Usage("--quiver-reference requires the key arrow's speed in knots".to_string())
+                })?;
+                let speed = value.trim().parse::<f64>().ok().filter(|speed| speed.is_finite() && *speed > 0.0);
+                quiver_reference_kt = Some(speed.ok_or_else(|| {
+                    CliError::Usage(format!("--quiver-reference {value:?} is not a positive speed in knots"))
+                })?);
+            }
             "--list-products" => list_products = true,
             "--help" | "-h" => return Err(CliError::Help),
             // Answered before anything else is validated, and on stdout:
@@ -1308,6 +1350,22 @@ fn parse_args_from(raw: impl IntoIterator<Item = String>) -> Result<Invocation, 
         )));
     }
     let keep_profile = keep_profile.unwrap_or_default();
+    // One wind layer: arrows replace barbs, so asking for streamlines or
+    // barbs beside them asks for two answers to one question.
+    if quivers_curved.is_some() && streamlines.is_some() {
+        return Err(CliError::Usage(
+            "--quivers / --curved-quivers draw the wind layer; drop --streamlines / --barbs".to_string(),
+        ));
+    }
+    if quiver_reference_kt.is_some() && quivers_curved.is_none() {
+        return Err(CliError::Usage(
+            "--quiver-reference sets the key of --quivers or --curved-quivers; name one of them".to_string(),
+        ));
+    }
+    let quivers = quivers_curved.map(|curved| rustwx_products::shared_context::WindQuiverRequest {
+        curved,
+        reference_kt: quiver_reference_kt,
+    });
     let layout = resolve_layout(layout_spec.as_deref(), width, height, size_class, layout_scale)
         .map_err(CliError::Usage)?;
     let width = width.unwrap_or(1_200);
@@ -1347,6 +1405,9 @@ fn parse_args_from(raw: impl IntoIterator<Item = String>) -> Result<Invocation, 
     env_ranges.extend(range_specs);
     env_ladders.extend(ladder_specs);
     let theme = with_scale_overrides(theme, env_ranges, env_ladders);
+    // A theme's `wind.arrows` (a site run's maps all carry its theme, RUSTWX_THEME) draws arrows on every wind layer
+    // the command line left alone: --barbs, --streamlines, --quivers and --curved-quivers outrank it.
+    let quivers = quivers.or_else(|| if streamlines.is_none() { theme_quiver_request(theme.as_ref()) } else { None });
     let radar_colors = match radar_colors_spec {
         Some(name) => rustwx_render::RadarColorSet::parse(&name)
             .map_err(|error| CliError::Usage(format!("--radar-colors: {error}")))?,
@@ -1390,6 +1451,7 @@ fn parse_args_from(raw: impl IntoIterator<Item = String>) -> Result<Invocation, 
         keep_planes,
         list_products,
         streamlines,
+        quivers,
         source_label,
         overlays: overlays_path
             .as_deref()
@@ -1929,6 +1991,8 @@ fn run(mut args: Args) -> Result<(), String> {
     // `None` when neither flag was given so RUSTWX_WIND_STREAMLINES and the
     // automatic per-grid choice keep their existing meaning.
     rustwx_products::shared_context::set_wind_streamline_request(args.streamlines);
+    // Cleared to `None` when no arrow flag was given: barbs as before.
+    rustwx_products::shared_context::set_wind_quiver_request(args.quivers);
     // The theme is installed before the first presentation is built and
     // before the first glyph is drawn (its fonts load with it).  Absent, the
     // renderer's own look is installed by name so a later RUSTWX_THEME read
@@ -2151,17 +2215,32 @@ fn run(mut args: Args) -> Result<(), String> {
     // Read after the import below has settled any NBM choice; the inputs
     // are cloned here because the request takes `args` apart.
     let nbm_inputs = args.inputs.clone();
+    // A listing of the whole plan imports a column sample of its frames into
+    // a store of its own, removed when the listing is done (list_sample).
+    let list_sample = if args.list_products && args.from_import.is_none() && args.save_import.is_none() {
+        list_sample_points(&store_products, args.heavy)
+    } else {
+        None
+    };
+    let sample_store = match list_sample {
+        Some(_) => Some(ListSampleStore::create()?),
+        None => None,
+    };
+    let import_store = sample_store
+        .as_ref()
+        .map_or(args.store_root.clone(), |store| store.path().to_path_buf());
     let imported = match &args.from_import {
         Some(path) => saved_import(path)?,
         None => {
             let imported = import_run(
                 args.inputs,
-                &args.store_root,
+                &import_store,
                 &store_products,
                 args.heavy,
                 args.keep_profile,
                 &args.keep_planes,
                 args.list_products,
+                list_sample,
             )?;
             if let Some(path) = &args.save_import {
                 save_import(path, &imported, &identity, refc_note.as_deref())?;
@@ -2177,14 +2256,16 @@ fn run(mut args: Args) -> Result<(), String> {
         run_context: _,
     } = imported;
     if args.list_products {
-        return list_products(
-            &args.store_root,
+        let listed = list_products(
+            &import_store,
             &import_model,
             &import_run_slug,
             &stored_slots,
             args.heavy,
             fire_rows,
         );
+        drop(sample_store);
+        return listed;
     }
 
     // --frames N is an ordinal index into the ascending stored slots (the
@@ -2488,6 +2569,91 @@ fn print_keep_timing(stage: &str, started: std::time::Instant) {
 }
 
 /// Import `inputs` into `store_root` for the store products asked for.
+/// Whether an import of `store_products` takes the named plan (only what
+/// those products read) rather than the whole plan.
+fn import_is_named(store_products: &str, heavy: bool, list_products: bool) -> bool {
+    !heavy
+        && named_product_request(store_products)
+        && (!list_products || names_a_product(store_products))
+}
+
+fn incremental_import_requested() -> bool {
+    std::env::var("RUSTWX_INCREMENTAL_IMPORT").as_deref() == Ok("1")
+}
+
+/// Columns per horizontal side a whole-plan listing imports by default.
+const LIST_SAMPLE_POINTS: usize = 64;
+
+/// The column sample a `--list-products` of `store_products` imports, or
+/// `None` when it imports as before.
+///
+/// Which products a frame can draw is decided by the planes the import
+/// writes, and which planes it writes is decided by the variables,
+/// dimensions and attributes the frame carries and by the import's code,
+/// both unchanged on a column sample of the frame (`wrf_core::file::
+/// ColumnSample`): the same code runs on 64 x 64 of the frame's columns,
+/// with their real values.  A frame whose missing columns stop a plane
+/// (the cells outside a hex region's circle stop PR92 and the layer mean
+/// wind) keeps such columns in the sample, which spans both edges of
+/// both axes.
+///
+/// THE BREAKAGE THIS PREVENTS: the listing imported every plane of the
+/// whole grid.  On a 3 km hex frame of 130,072 cells (560 x 557 x 59 on
+/// the render grid) that was 25 s and 200 CPU-s for one frame and 36-44 s
+/// for two, against 1.8 s to draw the four maps the site's 4D-Var publish
+/// then asked for: 61 s of every 6 h run's 108 s of rendering.
+///
+/// Left whole: a named listing (it imports what its render reads, and the
+/// render that follows reuses that import from the store), a rainfall-only
+/// listing (already only rain), `--save-import` (a later render reads
+/// that import), the incremental kept store, and
+/// `RUSTWX_LIST_FULL_IMPORT=1`, the whole-grid referee the tests compare
+/// the sampled listing with.  `RUSTWX_LIST_SAMPLE_POINTS=N` sets the
+/// points per side.
+fn list_sample_points(store_products: &str, heavy: bool) -> Option<usize> {
+    if import_is_named(store_products, heavy, true)
+        || (!heavy && rainfall_import_options(store_products).is_some())
+        || incremental_import_requested()
+        || std::env::var("RUSTWX_LIST_FULL_IMPORT").as_deref() == Ok("1")
+    {
+        return None;
+    }
+    let points = std::env::var("RUSTWX_LIST_SAMPLE_POINTS")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(LIST_SAMPLE_POINTS);
+    (points >= 2).then_some(points)
+}
+
+/// The private store a sampled listing imports into, removed with it.  A
+/// sampled run must never be found by a render: in the caller's store a
+/// later render of the same frames could take it for the whole grid.
+struct ListSampleStore(PathBuf);
+
+impl ListSampleStore {
+    fn create() -> Result<Self, String> {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir()
+            .join(format!("rw-wrfbatch-list-sample-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&path)
+            .map_err(|err| format!("create the listing's sample store {}: {err}", path.display()))?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for ListSampleStore {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn import_run(
     inputs: Vec<PathBuf>,
     store_root: &std::path::Path,
@@ -2496,16 +2662,15 @@ fn import_run(
     keep_profile: keep_profile::KeepProfile,
     keep_planes: &[String],
     list_products: bool,
+    column_sample: Option<usize>,
 ) -> Result<ImportedRun, String> {
     // A listing asked about NAMED products imports the frames exactly as the
     // render of those products does, so the render that follows into the
     // same store finds that run there and imports nothing
     // (`wrf_process::published_import_record`).  A listing of group keywords
-    // alone, the default, still imports in full: it answers what the frames
-    // can draw at all.
-    let named = !heavy
-        && named_product_request(store_products)
-        && (!list_products || names_a_product(store_products));
+    // alone, the default, still imports the whole plan: it answers what the
+    // frames can draw at all (of a column sample of them, list_sample_points).
+    let named = import_is_named(store_products, heavy, list_products);
     let mut options = WrfProcessOptions {
         heavy_ecape: heavy,
         snow_since: std::env::var("GPUWM_SNOW_SINCE").ok().filter(|s| !s.trim().is_empty()),
@@ -2546,7 +2711,9 @@ fn import_run(
         );
     }
     let import_started = std::time::Instant::now();
-    let task = if std::env::var("RUSTWX_INCREMENTAL_IMPORT").as_deref() == Ok("1") {
+    let task = if let Some(points) = column_sample {
+        wrf_process::spawn_process_column_sample(inputs, store_root.to_path_buf(), options, points)
+    } else if incremental_import_requested() {
         wrf_process::spawn_process_incremental_paths(inputs, store_root.to_path_buf(), options)
     } else {
         spawn_process_paths(inputs, store_root.to_path_buf(), options)
@@ -3576,6 +3743,79 @@ mod tests {
         ));
     }
 
+    /// The arrows' front door: `--quivers` / `--curved-quivers` and
+    /// `--quiver-reference KT` are read into one request, absent means none
+    /// (barbs as before), and two wind layers or a key with no arrows are
+    /// refused instead of one of them being dropped unseen.
+    #[test]
+    fn quiver_flags_are_parsed_and_refused_beside_another_wind_layer() {
+        use rustwx_products::shared_context::WindQuiverRequest;
+        let argv = |extra: &[&str]| {
+            let mut v: Vec<String> = ["--store-root", "s", "--out-dir", "o"].iter().map(|s| s.to_string()).collect();
+            v.extend(extra.iter().map(|s| s.to_string()));
+            v.push("frame.nc".to_string());
+            v
+        };
+        let quivers = |extra: &[&str]| match parse_args_from(argv(extra)) {
+            Ok(Invocation::Batch(args)) => (args.quivers, args.streamlines),
+            _ => panic!("{extra:?} was not parsed"),
+        };
+        assert_eq!(quivers(&[]), (None, None));
+        assert_eq!(quivers(&["--quivers"]), (Some(WindQuiverRequest { curved: false, reference_kt: None }), None));
+        assert_eq!(
+            quivers(&["--curved-quivers", "--quiver-reference", "30"]),
+            (Some(WindQuiverRequest { curved: true, reference_kt: Some(30.0) }), None)
+        );
+        for refused in [
+            &["--curved-quivers", "--streamlines"][..],
+            &["--barbs", "--quivers"][..],
+            &["--quiver-reference", "30"][..],
+            &["--curved-quivers", "--quiver-reference", "-5"][..],
+            &["--curved-quivers", "--quiver-reference", "fast"][..],
+        ] {
+            assert!(
+                matches!(parse_args_from(argv(refused)), Err(CliError::Usage(message)) if message.contains("quiver")),
+                "{refused:?} was not refused"
+            );
+        }
+        assert!(
+            ABI_MARKER.contains("rw-wrfbatch-wind-arrows-v1\t--quivers\t--curved-quivers\t--quiver-reference\t"),
+            "{ABI_MARKER}"
+        );
+    }
+
+    /// A theme's `wind.arrows` is the arrow request of a command that names no wind layer; a command that names one
+    /// (--barbs, --streamlines, --quivers, --curved-quivers) keeps its own.
+    #[test]
+    fn a_theme_with_wind_arrows_draws_arrows_where_the_command_names_no_wind_layer() {
+        use rustwx_products::shared_context::WindQuiverRequest;
+        let dir = std::env::temp_dir().join(format!("rw-theme-wind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let theme = dir.join("run-theme.json");
+        std::fs::write(&theme, r#"{"extends":"woof-light","wind":{"arrows":"curved-quivers","reference_kt":40}}"#)
+            .unwrap();
+        let plain = dir.join("plain-theme.json");
+        std::fs::write(&plain, r#"{"extends":"woof-light"}"#).unwrap();
+        let parsed = |theme: &std::path::Path, extra: &[&str]| {
+            let mut v: Vec<String> =
+                ["--store-root", "s", "--out-dir", "o", "--theme"].iter().map(|s| s.to_string()).collect();
+            v.push(theme.display().to_string());
+            v.extend(extra.iter().map(|s| s.to_string()));
+            v.push("frame.nc".to_string());
+            match parse_args_from(v) {
+                Ok(Invocation::Batch(args)) => (args.quivers, args.streamlines),
+                _ => panic!("{extra:?} was not parsed"),
+            }
+        };
+        let curved = Some(WindQuiverRequest { curved: true, reference_kt: Some(40.0) });
+        assert_eq!(parsed(&theme, &[]), (curved, None));
+        assert_eq!(parsed(&plain, &[]), (None, None));
+        assert_eq!(parsed(&theme, &["--barbs"]), (None, Some(false)));
+        assert_eq!(parsed(&theme, &["--streamlines"]), (None, Some(true)));
+        assert_eq!(parsed(&theme, &["--quivers"]), (Some(WindQuiverRequest { curved: false, reference_kt: None }), None));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// WHAT BREAKAGE THIS PREVENTS (gate law): `--list-products` printed ONE
     /// reason literal for every excluded heavy row, so a permanent exclusion
     /// (the three native-CAPE ratio pairs, which divide by the source model's
@@ -3696,6 +3936,7 @@ mod tests {
             keep_planes: Vec::new(),
             list_products: false,
             streamlines: None,
+            quivers: None,
             source_label: default_source_label(),
             overlays: None,
             annotations: None,
@@ -4089,6 +4330,7 @@ mod tests {
         assert!(ABI_MARKER.contains("\tdetail\tcode\t"), "{ABI_MARKER}");
         assert!(ABI_MARKER.contains("requirements-v1\tNEEDS\t"), "{ABI_MARKER}");
         assert!(ABI_MARKER.contains("\tPLANNED\tstore_field\t"), "{ABI_MARKER}");
+        assert!(ABI_MARKER.contains("\tRUSTWX_DIFFERENCE_TABLE\tdifference-composite-fill\t"), "{ABI_MARKER}");
     }
 
     #[test]

@@ -96,7 +96,9 @@ def test_the_demo_box_pair_is_reported_mismatched_with_its_remedy():
     status = pack_status(DEMO_BOX)
     assert status["status"] == "mismatched"
     assert "cupy-cuda12x==14.2.0" in status["reason"]
-    assert status["remedy"].startswith("pip install cupy-cuda13x")
+    # 3.0.18: the NVRTC 13.2.51 family pack this remedy was once read from is gone (no extra resolves 13.2.51); the
+    # remedy is the extra of the box's NVRTC major, its cupy-cuda12x leaving first
+    assert status["remedy"] == "pip uninstall cupy-cuda12x && pip install 'gpuwm[gpu-cu13]'"
 
 
 def test_the_family_pack_matches_its_own_build_identity():

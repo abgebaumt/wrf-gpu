@@ -33,6 +33,17 @@ interfaces resampled from the default stretched ladder. Omitting it keeps
 the original 49 levels exactly. The requested levels are included in both
 forecast and preparation memory estimates.
 
+More levels make thinner layers, and a strong updraft can cross a thin layer
+in less than one time step, which can stop the forecast. Where the layers are
+thin for the step, `gpuwm domain` writes `zadvect_implicit = 1` and
+`w_crit_cfl = 2.0` (WRF's implicit vertical advection) into the file and says
+so. `gpuwm check` names the same two lines for a file that lacks them. A step
+then takes about 13 percent longer at 118 levels on a 204 x 174 grid at 3 km.
+It also changes the strongest updrafts: in one severe storm (17 May 2025,
+15 minutes, that grid, adaptive clock) the largest rose from 45.4 to 55.7 m/s.
+With the fixed 15 s step gpuwm gives 47.2 m/s and WRF 4.7.1 46.8 m/s, both with
+the two lines and in the same grid cell.
+
 The wizard keeps the requested spacing and output intervals. If its default
 time step cannot land those events exactly, it chooses the nearest compatible
 exact rational step at or below the spacing-based recommendation and names the

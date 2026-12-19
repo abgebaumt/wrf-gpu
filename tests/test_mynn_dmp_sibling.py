@@ -88,7 +88,9 @@ def test_default_source_pin_unchanged():
     # hooks; forward output identity: OPT-IN-FOLDS-2026-11-25/FOLD-k2arch-cloud-mynn.md. Was 53096ac0.
     # RE-PINNED for 3.0.16: correct-mode MY2 (MYNN_COLUMN_MASS) and its post-conversion entry; the
     # default arm compiles every entry to the same PTX (receipt named in test_mp8_frozen). Was 455c1ff0.
-    assert hashlib.sha256(source.encode()).hexdigest() == "e07f4c69a80eca7c394770490cbd109cfc0021627a7164de2b4d32f2a33e19e5"
+    # RE-PINNED for 3.0.18: correct-mode MY3 (MYNN_FILL_HEAT_ONCE) in the tendency kernel; the
+    # default arm compiles every entry to the same PTX (receipt named in test_mp8_frozen). Was e07f4c69.
+    assert hashlib.sha256(source.encode()).hexdigest() == "09cf823f294520f19be0d2923a1aa567212ddd0e76cd654554a1c840c499169a"
 
 
 def test_export_arm_is_the_frozen_sibling_dmp_entry():

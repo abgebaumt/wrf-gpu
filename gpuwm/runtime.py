@@ -2118,6 +2118,31 @@ def rebuild_child_driver_from_land_state(*, exp: ExperimentConfig,
     return _time.perf_counter() - started
 
 
+#: The radiation-carrier block of a move with no overlap.  Nothing is
+#: carried -- a carrier on ground the nest never held has no donor column
+#: -- and none is needed: the rebuilt driver is marked to call radiation
+#: on its first step (``force_radiation_next_step``), so every carrier is
+#: produced before the land surface consumes it, as on a newborn nest.
+NEW_PLACEMENT_CARRIERS_RECEIPT = {
+    "restored": False,
+    "new_placement": True,
+    "reason": ("no overlap: no carrier is carried; the rebuilt driver calls "
+               "radiation on its first step, before the land surface "
+               "consumes any carrier"),
+}
+
+
+def _donor_fill_counts(fill, new_dc) -> dict:
+    """A move's donor-fill counts, or the no-overlap statement."""
+    if fill is not None:
+        return dict(fill.counts)
+    cells = int(new_dc.run.nx) * int(new_dc.run.ny)
+    return {"strip_cells": cells, "overlap_cells": 0,
+            "land_donor_filled": 0, "water_donor_filled": 0,
+            "class_fallback_filled": 0,
+            "parent_interpolated": cells}
+
+
 class RealRelocationChildPreparer:
     """Physics rebuild + land-surface continuation for a relocated child.
 
@@ -2272,9 +2297,18 @@ class RealRelocationChildPreparer:
         plan = self._plan_override
         self._plan_override = None
         static = initialized.static_fields
-        staged = stage_relocation_continuation(captured, new_dc, static, plan=plan, parent_node=parent_node)
+        staged = stage_relocation_continuation(
+            captured, new_dc, static, plan=plan, parent_node=parent_node,
+            parent_land=lambda: self._parent_land(new_dc, parent_node, static))
         plan, statics_verdict, fill, moved = (
             staged.plan, staged.statics_verdict, staged.fill, staged.land)
+        # No overlap: a new placement.  The land state above is the
+        # parent's; no per-column continuation is restored, so the rebuilt
+        # driver keeps its own initialization as a newborn nest's does
+        # (new_placement_continuation), with the domain's clocks carried,
+        # and the accumulators follow the archive's rule for ground the
+        # nest has not held.
+        new_placement = staged.new_placement
 
         driver_seconds = self._rebuild_driver(
             initialized, new_dc, parent_node, moved)
@@ -2297,6 +2331,10 @@ class RealRelocationChildPreparer:
             plan, ring, parent_node, new_dc)
         shifted = shift_continuation(continuation_capture, plan, strip=strip,
                                      ring=ring)
+        if new_placement:
+            from gpuwm.core.physics_continuation import (
+                new_placement_continuation)
+            shifted = new_placement_continuation(shifted)
         new_state = getattr(initialized, "state", None)
         new_driver = getattr(new_state, "physics", None)
         from gpuwm.tc.receipt import restore_cost
@@ -2321,7 +2359,9 @@ class RealRelocationChildPreparer:
         # move.  Without this the first surface call after a move met a
         # ledger with no producer for GLW and refused (2026-08-24).
         carrier_capture = captured.get("carriers") or {}
-        if new_state is not None and new_driver is not None:
+        if new_placement:
+            carriers = NEW_PLACEMENT_CARRIERS_RECEIPT
+        elif new_state is not None and new_driver is not None:
             carriers = restore_carriers(
                 new_driver,
                 shift_carriers(carrier_capture.get("fields") or {}, plan,
@@ -2345,8 +2385,13 @@ class RealRelocationChildPreparer:
                 "within_one_ulp": statics_verdict.get(
                     "within_one_ulp", {}),
                 "pass": statics_verdict["pass"],
+                **({"reason": statics_verdict["reason"]}
+                   if new_placement else {}),
             },
-            "donor_fill": dict(fill.counts),
+            "donor_fill": _donor_fill_counts(fill, new_dc),
+            **({"new_placement": True,
+                "land_from_parent": staged.parent_land_receipt}
+               if new_placement else {}),
             "fields_moved": sorted(moved),
             "fields_absent": sorted(
                 set(surface_continuation_fields(new_dc.run))
@@ -2387,7 +2432,9 @@ class RealRelocationChildPreparer:
             prepare.precipitation_archive = {}
             return prepare
         staged = stage_relocation_continuation(
-            captured, new_dc, footprint.static_fields, plan=override, parent_node=parent_node)
+            captured, new_dc, footprint.static_fields, plan=override, parent_node=parent_node,
+            parent_land=lambda: self._parent_land(
+                new_dc, parent_node, footprint.static_fields))
         scalars = captured.get("scalar_carriers")
         if scalars is None:
             raise RelocationRefusal("window reconstruction requires canonical streamed scalar carriers")
@@ -2399,8 +2446,15 @@ class RealRelocationChildPreparer:
             staged.plan, ring, parent_node, new_dc)
         shifted = shift_continuation(continuation_capture, staged.plan,
                                      strip=strip, ring=ring)
+        if staged.new_placement:
+            from gpuwm.core.physics_continuation import (
+                new_placement_continuation)
+            shifted = new_placement_continuation(shifted)
         radiation = captured.get("carriers") or {}
-        radiative_fields = shift_carriers(radiation.get("fields") or {}, staged.plan, staged.fill)
+        # No overlap: no carrier is carried (there is no donor column); the
+        # rebuilt driver calls radiation on its first step, as a newborn.
+        radiative_fields = ({} if staged.new_placement else shift_carriers(
+            radiation.get("fields") or {}, staged.plan, staged.fill))
         lat, _ = footprint.grid.latlon_mass()
         center_lat = float(getattr(footprint.grid, "cen_lat", np.mean(lat)))
         cfg = new_dc.run
@@ -2431,11 +2485,16 @@ class RealRelocationChildPreparer:
             from gpuwm.tc.receipt import restore_cost
             restore_cost(driver, captured.get("tc_cost"))
             continuation = restore_continuation(state, driver, crop(shifted, window))
-            carriers = restore_carriers(driver, crop(radiative_fields, window), radiation.get("contract"))
+            carriers = (NEW_PLACEMENT_CARRIERS_RECEIPT if staged.new_placement
+                        else restore_carriers(driver, crop(radiative_fields, window),
+                                              radiation.get("contract")))
             set_carrier_scalars(state, scalars)
             self.last_receipt = {
                 "overlap_statics": staged.statics_verdict,
-                "donor_fill": dict(staged.fill.counts),
+                "donor_fill": _donor_fill_counts(staged.fill, new_dc),
+                **({"new_placement": True,
+                    "land_from_parent": staged.parent_land_receipt}
+                   if staged.new_placement else {}),
                 "fields_moved": sorted(staged.land),
                 "accumulators_reinitialized": False,
                 "physics_continuation": continuation,
@@ -2456,6 +2515,44 @@ class RealRelocationChildPreparer:
             exp=self.exp, data=self.data, model=self.model,
             initialized=initialized, child_dc=new_dc,
             parent_node=parent_node, land=moved, center_lat=center_lat)
+
+    def _landuse_attrs(self, new_dc, static) -> dict:
+        """The land-use identity the driver rebuild binds (case route)."""
+        del static
+        return GeogSelection.from_case_data(
+            self.data, domain_id=int(new_dc.grid_id)).landuse_global_attrs()
+
+    def _parent_land(self, new_dc, parent_node, static) -> dict:
+        """The child's land state interpolated from its live parent.
+
+        The newborn-nest operator
+        (:func:`gpuwm.ingest.nest_spawn_init.spawn_land_state_from_parent`),
+        used when a move shares no ground with the old footprint, so there
+        is no donor column to fill from.  The parent's land-use categories
+        are those it STANDS ON now: a parent that moved in this same event
+        (the mover, above a re-initialised descendant) carries its rebuilt
+        footprint's statics on the node, because its prepared-case record
+        is refreshed only after the whole subtree is rebuilt.
+        """
+        from gpuwm.core.nest_relocation import RelocationRefusal
+        from gpuwm.ingest.nest_spawn_init import spawn_land_state_from_parent
+
+        parent_static = getattr(parent_node, "_footprint_static_fields", None)
+        if parent_static is None:
+            parent_case = self.model._prepared_by_grid_id.get(
+                int(parent_node.cfg.grid_id))
+            parent_static = getattr(parent_case, "static_fields", None)
+        if parent_static is None:
+            raise RelocationRefusal(
+                f"d{int(new_dc.grid_id):02d} moved to a placement that shares "
+                f"no cell with its old one, and its parent "
+                f"d{int(parent_node.cfg.grid_id):02d} has no statics on "
+                "record; its land-use categories are the source mask of the "
+                "masked surface interpolator that fills a new placement")
+        return spawn_land_state_from_parent(
+            new_dc, parent_node, static_fields=static,
+            parent_static_fields=parent_static,
+            landuse_attrs=self._landuse_attrs(new_dc, static))
 
     @staticmethod
     def _recouple_moved_cumulus(node) -> None:
@@ -2713,6 +2810,13 @@ class PreparedTreeRelocationChildPreparer(RealRelocationChildPreparer):
         from gpuwm.core.radiation_composition import attach_modern_workspace
         attach_modern_workspace(radiation, self._radiation_workspace)
         return seconds
+
+    def _landuse_attrs(self, new_dc, static) -> dict:
+        """The native land-use identity of the footprint's own static."""
+        from gpuwm.native_wrf_contract import native_landuse_identity
+
+        del new_dc
+        return native_landuse_identity(static)
 
     def after_move(self, node) -> None:
         self._recouple_moved_cumulus(node)
@@ -2979,8 +3083,12 @@ def build_prepared_tree_descendant_regrounder(exp, *, model, corridors,
     (:func:`gpuwm.static.corridor.origin_in_frame_cells`).
     """
     from gpuwm.core.nest_relocation import (_DONOR_ALIGNMENT_FIELDS,
+                                            NEW_PLACEMENT_ALIGNMENT,
                                             RelocationRefusal,
                                             donor_alignment_check,
+                                            new_placement_initializer,
+                                            new_placement_receipt,
+                                            new_placement_transplant_receipt,
                                             relocatable_attrs,
                                             release_state_arrays,
                                             snapshot_state_to_host,
@@ -3085,12 +3193,21 @@ def build_prepared_tree_descendant_regrounder(exp, *, model, corridors,
         reconstruction = (factory(node, initializer=initializer, preparer=preparer)
                           if callable(factory) and getattr(node.state, "_streamed_domain", None) is not None
                           else None)
+        # The mover's step carried this descendant entirely off its old
+        # ground: a new placement of it (relocate_child's rule, one level
+        # down).  It is rebuilt from its own parent -- already standing on
+        # its new ground, parent-first -- with nothing of its state carried;
+        # the preparer sees the disjoint plan and fills its land state from
+        # that parent.
+        new_placement = bool(plan.disjoint and not restoring_checkpoint)
         if reconstruction is None:
-            source_state = snapshot_state_to_host(
+            source_state = (None if new_placement else snapshot_state_to_host(
                 node.state,
-                tuple(relocatable_attrs(node.state)) + _DONOR_ALIGNMENT_FIELDS)
+                tuple(relocatable_attrs(node.state)) + _DONOR_ALIGNMENT_FIELDS))
             release_state_arrays(node.state)
-            initialized = initializer(
+            build = (new_placement_initializer(initializer) if new_placement
+                     else initializer)
+            initialized = build(
                 node.cfg, node.parent,
                 scratch_arena=getattr(model, "_scratch_arena", None),
                 dycore_state_workspace=getattr(
@@ -3099,38 +3216,52 @@ def build_prepared_tree_descendant_regrounder(exp, *, model, corridors,
         else:
             source_state = reconstruction.capture_source(node)
             reconstruction.release_outgoing(node)
-            initialized = reconstruction.initialize(node.cfg, node.parent)
+            initialized = (reconstruction.initialize(node.cfg, node.parent,
+                                                     new_placement=True)
+                           if new_placement
+                           else reconstruction.initialize(node.cfg, node.parent))
 
         frame_width = int(
             getattr(initializer, "donor_alignment_frame_width", 0) or 0)
-        alignment = ({"pass": None, "reason": "checkpoint reconstruction; no state carried"}
-                     if restoring_checkpoint else donor_alignment_check(
-                         source_state=source_state, target_state=initialized.state,
-                         plan=plan, frame_width=frame_width))
-        if not restoring_checkpoint and not alignment["pass"]:
-            raise RelocationRefusal(
-                f"descendant d{grid_id:02d}'s re-grounded base state does "
-                f"not match its outgoing one on the overlap, so the two "
-                f"footprints do not share donor cells: {alignment}. The "
-                "ground displacement carried down from the mover is wrong, "
-                "or its corridor is anchored to a frame that moved.")
-        transplant = ({"checkpoint_reconstruction": True, "fields": {}}
-                      if restoring_checkpoint else transplant_overlap(
-                          source_state=source_state, target_state=initialized.state,
-                          plan=plan))
+        if restoring_checkpoint:
+            alignment = {"pass": None,
+                         "reason": "checkpoint reconstruction; no state carried"}
+        elif new_placement:
+            alignment = dict(NEW_PLACEMENT_ALIGNMENT)
+        else:
+            alignment = donor_alignment_check(
+                source_state=source_state, target_state=initialized.state,
+                plan=plan, frame_width=frame_width)
+            if not alignment["pass"]:
+                raise RelocationRefusal(
+                    f"descendant d{grid_id:02d}'s re-grounded base state does "
+                    f"not match its outgoing one on the overlap, so the two "
+                    f"footprints do not share donor cells: {alignment}. The "
+                    "ground displacement carried down from the mover is wrong, "
+                    "or its corridor is anchored to a frame that moved.")
+        if restoring_checkpoint:
+            transplant = {"checkpoint_reconstruction": True, "fields": {}}
+        elif new_placement:
+            transplant = new_placement_transplant_receipt()
+        else:
+            transplant = transplant_overlap(
+                source_state=source_state, target_state=initialized.state,
+                plan=plan)
         # The same two-point probe the mover gets; a descendant is the
         # control that made the mover's deficit legible in the first
         # place, so it has to be measurable the same way.
         from gpuwm.core.nest_relocation import (
             overlap_prognostic_mismatches, relocation_probe_enabled)
         probe = None
-        if not restoring_checkpoint and relocation_probe_enabled():
+        if (not restoring_checkpoint and not new_placement
+                and relocation_probe_enabled()):
             probe = {"after_transplant": overlap_prognostic_mismatches(
                 source_state, initialized.state, plan)}
         post_transplant = getattr(reconstruction if reconstruction is not None else initializer,
                                   "post_transplant", None)
         post_receipt = (
-            None if post_transplant is None or (restoring_checkpoint and reconstruction is None)
+            None if post_transplant is None
+            or ((restoring_checkpoint or new_placement) and reconstruction is None)
             else post_transplant(
                 source_state=source_state, target_state=initialized.state,
                 plan=plan))
@@ -3160,6 +3291,8 @@ def build_prepared_tree_descendant_regrounder(exp, *, model, corridors,
 
         node.grid = getattr(initialized, "grid", node.grid)
         node.state = initialized.state
+        node._footprint_static_fields = getattr(initialized, "static_fields",
+                                                None)
         if reconstruction is not None:
             reconstruction.commit(node)
         # THE POST-MOVE SEAM, which a descendant needs exactly as much as
@@ -3186,6 +3319,11 @@ def build_prepared_tree_descendant_regrounder(exp, *, model, corridors,
             "static_fields": CORRIDOR_REBUILT_STATICS,
             "donor_alignment": alignment,
             "transplant": transplant,
+            **({"new_placement": True,
+                "reinitialization": new_placement_receipt(
+                    plan, static_provenance=CORRIDOR_REBUILT_STATICS,
+                    delta_parent_cells=delta_parent_cells)}
+               if new_placement else {}),
             "prognostic_overlap_probe": probe,
             "rk_seeds_refreshed": len(rk_seeds),
             "post_transplant": post_receipt,
@@ -5643,10 +5781,12 @@ def integrate_prepared_case(
             interior_w_max = max(
                 interior_w_max, report["interior_w_max"])
             if not nan_free:
+                from gpuwm.vertical_step import stop_advice
                 raise RuntimeError(
                     "real-case integration produced a non-finite state at "
                     f"dynamics substep "
-                    f"{dynamics_substeps * outer_step + substep + 1}")
+                    f"{dynamics_substeps * outer_step + substep + 1}"
+                    + stop_advice(integration_cfg, state))
             # ``report["nan"]`` is decided by u_max/w_max/th_max alone, so
             # it cannot see a collapsed or folded model layer: geopotential
             # is not one of those three fields, and a mass cell whose live
@@ -5661,13 +5801,15 @@ def integrate_prepared_case(
             # the GEOMETRY is not, and the two want different sentences.
             step_cfl = report["cfl"]
             if step_cfl is not None and not math.isfinite(float(step_cfl)):
+                from gpuwm.vertical_step import stop_advice
                 raise RuntimeError(
                     "real-case integration produced a non-finite vertical "
                     "Courant number at dynamics substep "
                     f"{dynamics_substeps * outer_step + substep + 1}: a "
                     "model layer's live thickness is non-positive or "
                     "non-finite (a collapsed or folded geopotential "
-                    "column), which no field maximum can report")
+                    "column), which no field maximum can report"
+                    + stop_advice(integration_cfg, state))
         # Both of these are the DOMAIN's, and under a host store the domain
         # is not on ``state``: its call counts live on the sweep's carried
         # clock and its swdown maximum is in the store.

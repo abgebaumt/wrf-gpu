@@ -1399,6 +1399,18 @@ sources; these carry terms of their own:
     (ERA5, Hersbach et al. 2020, doi:10.1002/qj.3803). Neither the
     European Commission nor ECMWF is responsible for any use of this
     information.
+  * lake_depth.tar.bz2 (the optional CLM lake depth) is the Global Lake
+    Database (GLDB): Kourzeneva E., Asensio H., Martin E. and Faroux S.
+    (2012), "Global gridded dataset of lake coverage and lake depth for
+    use in numerical weather prediction and climate modelling", Tellus A
+    64, 15640, doi:10.3402/tellusa.v64i0.15640, which its authors publish
+    under CC BY (Choulga et al. 2019, Adv. Sci. Res. 16, 57); NCAR
+    distributes the WPS tiles and the mirror does not modify them.
+
+The dust door's archives are fetched from NCAR only and are not on the
+mirror: clayfrac_5m and sandfrac_5m are FAO-UNESCO Digital Soil Map of
+the World particle sizes (LeGrand et al. 2019, Geosci. Model Dev. 12,
+131; FAO's terms below), and NCAR states no producer or terms for erod.
 
 Held out of the default set and fetched from NCAR only when named:
 

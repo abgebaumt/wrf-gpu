@@ -1132,7 +1132,8 @@ def run_wrf_forecast(directory, outdir, *, run_seconds=None, restart=None,
         load_plan(analysis_plan)
     elif analysis is not None:
         from gpuwm.da.analysis_door import resolve as resolve_analysis
-        if request is not None:
+        # One member filed as a pool (--member-pool: members 1, no recipe) is one forecast from one analysis.
+        if request is not None and (request.members != 1 or request.recipe is not None):
             raise ValueError('--analysis starts one forecast from one analysis; a member roster runs one '
                              'process per member, each with its own bundle (the cycle driver does)')
         resolved = resolve_analysis(analysis, directory=Path(directory), outdir=Path(outdir),

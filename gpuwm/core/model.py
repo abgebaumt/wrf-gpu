@@ -740,6 +740,10 @@ def restart_identity_payload(exp) -> dict:
         # earlier fingerprint; on is another run.
         if not run.get("relax_theta_inflow_only"):
             run.pop("relax_theta_inflow_only", None)
+        # The isobaric ground floor (experimental, opt-in): off is every
+        # earlier fingerprint; on is another start and other boundaries.
+        if not run.get("vinterp_ground_floor"):
+            run.pop("vinterp_ground_floor", None)
         # The boundary hydrometeor envelope: 25 km is the constant every
         # earlier fingerprint served with; another value is another run.
         if run.get("lbc_hydrometeor_envelope_km", 25.0) == 25.0:
@@ -1193,8 +1197,13 @@ def experiment_fingerprint(exp, catalog) -> str:
     if mixed_edges:
         payload["mixed_microphysics_transitions"] = mixed_edges
     digest = _payload_digest(payload)
-    earlier = getattr(catalog, "install_bound_run_provenance", None)
-    earlier = earlier() if callable(earlier) else None
+    # Attribute access in a try, never reflection (the clock-module audit):
+    # a catalog that predates install-bound paths has no such method.
+    try:
+        install_bound = catalog.install_bound_run_provenance
+    except AttributeError:
+        install_bound = None
+    earlier = install_bound() if callable(install_bound) else None
     if earlier is not None:
         payload["input_catalog"] = _jsonable(earlier)
         _INSTALL_BOUND_FINGERPRINTS[digest] = frozenset(
@@ -1588,7 +1597,10 @@ def build_experiment(exp, case_data, *, ranks=None) -> ExperimentState:
                                   "after the perturbation instant",
                     })
             parent_prepared = prepared_by_id[parent.cfg.grid_id]
-            parent_store = getattr(parent_prepared, "streamed_store", None)
+            try:
+                parent_store = parent_prepared.streamed_store
+            except AttributeError:   # only a streamed parent carries one
+                parent_store = None
             parent_state = parent.state if parent_store is None else parent_store.template
             radiation_parent = parent_state.physics.radiation_callable
             if split_child:
@@ -2542,10 +2554,12 @@ def execute_experiment(
                 # Typed, so the nested health recovery sees the failure
                 # (jacobbieker/woof#115).
                 from gpuwm.core.health import StepStabilityError
+                from gpuwm.vertical_step import stop_advice
                 if report["nan"]:
                     raise StepStabilityError(
                         f"d{grid_id:02d} integration produced a non-finite state "
-                        f"at model step {clock.step_count + 1}",
+                        f"at model step {clock.step_count + 1}"
+                        + stop_advice(node.cfg.run, node.state),
                         grid_id=grid_id, step=clock.step_count + 1,
                         variable="u/w/theta'")
                 cfl = report["cfl"]
@@ -2553,7 +2567,8 @@ def execute_experiment(
                     raise StepStabilityError(
                         f"d{grid_id:02d} integration produced a non-finite "
                         f"vertical Courant number at model step {clock.step_count + 1}: "
-                        "a model layer's live thickness is non-positive or non-finite",
+                        "a model layer's live thickness is non-positive or non-finite"
+                        + stop_advice(node.cfg.run, node.state),
                         grid_id=grid_id, step=clock.step_count + 1,
                         variable="vertical Courant number")
             if step_ledger is not None:
@@ -2703,8 +2718,13 @@ def execute_experiment(
             from gpuwm.spectral_nudging import check_owners_at_seam
             check_owners_at_seam(node.state)
             from gpuwm.wrf_exact import ENABLED as wrf_exact
-            if wrf_exact and getattr(node.state, "_streamed_domain", None) is not None:
-                node.state._wrf_history_has_children = bool(node.children)
+            if wrf_exact:
+                try:
+                    streamed = node.state._streamed_domain
+                except AttributeError:   # a resident state has none
+                    streamed = None
+                if streamed is not None:
+                    node.state._wrf_history_has_children = bool(node.children)
             if wrf_exact and node.parent is not None:
                 # WRF writes a nest's frame at an instant it shares with its
                 # parent after the parent's next med_nest_force, whose

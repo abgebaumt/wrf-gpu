@@ -62,15 +62,14 @@ def test_every_row_has_a_source_outside_an_nco_version_folder():
         durable = [url for url in (row.url, *row.mirrors) if not _NCO_VERSION_FOLDER.search(url)]
         assert durable, f"{row.id}: every source is an NCO version folder: {(row.url, *row.mirrors)}"
     row = es.static_source_row("hrrr-conus-v4")
-    # The Hugging Face object is not published yet (it answers 404), so it
-    # sits last, behind NCO's folder and the release mirror.
+    # The geography mirror does not carry this file (its soil categories are
+    # HRRR's BNU-based texture, whose source states no licence; checked
+    # 2026-12-18), so the release asset is its one durable copy.
     assert row.url == (
         "https://www.nco.ncep.noaa.gov/pmb/codes/nwprod/hrrr.v4.1.21/fix/conus/hrrr_geo_em.d01.nc")
     assert row.mirrors == (
         "https://github.com/recastsystems/arwen/releases/download/v2.8.7/"
-        "hrrr-conus-v4-hrrr_geo_em.d01.nc",
-        "https://huggingface.co/datasets/deepguess/wps-geog-arwen/resolve/main/"
-        "hrrr-conus-v4-hrrr_geo_em.d01.nc")
+        "hrrr-conus-v4-hrrr_geo_em.d01.nc",)
 
 
 def test_fetch_takes_the_release_mirror_when_the_nco_folder_is_gone(tmp_path, monkeypatch):

@@ -3443,6 +3443,7 @@ tests/test_gfs_nsst_columns.py
 tests/test_gfs_photochem.py
 tests/test_gfs_radiation.py
 tests/test_gfs_radiation_inputs.py
+tests/test_gfs_aerosol_month_change_lock.py
 tests/test_gfs_radiation_release_kit.py
 tests/test_gfs_v17_host_fixes.py
 tests/test_gfs_v17_installed_paths.py
@@ -3491,6 +3492,14 @@ tests/test_gfs_v17_checkpoint_derivative_only.py
 # and the scheme metadata, and fails on a leaf or a reduction over columns
 # that nothing declares).
 tests/test_gfs_v17_rank_state.py
+# 3.0.18: gfs_v17's drag coordinate depends on no column of the start (CPU; a
+# one-column edit moves no level of it; a registered broadcast column is read
+# with no mesh-sized copy; a rank with nothing registered is refused by name).
+tests/test_gfs_v17_drag_sigma.py
+# 3.0.18: every CuPy module path gpuwm imports a name from exists in the
+# installed CuPy (CPU; a CU99 launch failure named a module CuPy does not have
+# instead of the driver's error, on CuPy 14.2 and 14.3).
+tests/test_cupy_import_paths.py
 # The import sweep's own tests.  The sweep exited 1 on every install
 # without PyTorch and no leg ran these; they run the whole sweep over a
 # chained refusal and over an installed layout.
@@ -3827,6 +3836,8 @@ tests/test_cam5_comparators.py
 tests/test_cam5_native_capture.py
 tests/test_cam_admission.py
 tests/test_cam_column_contract.py
+tests/test_cam_cloud_bands.py
+tests/test_cam_resonant_layer.py
 tests/test_cam_table_native.py
 tests/test_cam_transcription.py
 tests/test_cammgmp_contract.py
@@ -5084,6 +5095,48 @@ tests/test_rcon_start_numbers.py
 # 3.0.17: relax_theta_inflow_only (experimental, opt-in): off by default and absent from every identity,
 # refused under strict numerics, and read only by the composed one-pass kernel (lbc_state.cu stays WRF).
 tests/test_relax_theta_inflow_only.py
-# 3.0.17: the GPU extras keep CuPy below 14.3 (prevents a fresh install taking 14.3.0, which removed the
-# cache-key function gpuwm calls).
-tests/test_cupy_extras_cap.py
+# 3.0.18: `gpuwm run --wrfinput --analysis --member-pool` files one forecast as one pooled member.
+tests/test_member_pool_door.py
+# 3.0.18: runs deeper than 256 levels (refusal audit rows 25 and 26): the acoustic tier ladder, Thompson
+# fallout capacities and the generated units column workspace.
+tests/test_deep_columns.py
+# 3.0.18: CuPy 14.3 (prevents a fresh install that takes 14.3.0, which removed the cache-key function gpuwm read and
+# keys its cache by header group, from missing every shipped kernel image; the 3.0.17 cap is lifted).
+tests/test_kernel_cupy143.py
+# 3.0.18: the hex-global export line (prevents `gpuwm domain --source hex-global` printing a window the export
+# does not take, or one short of the root's footprint and its donor margin).
+tests/test_domain_hex_export_window.py
+# 3.0.18: the per-step progress beat (prevents the prepared tree runner fsyncing progress.json on the stepping thread at
+# every root step, 104.5 s of a 337.5 s 12 km + 3 km forecast loop behind the run's own history and restart writes).
+tests/test_progress_beat_not_fsynced.py
+# 3.0.18: SSiB prepares on a route that declares a soil mesh (prevents KeyError wrf_reference stopping every SSiB
+# preparation from GFS, ERA5 or any gridded source finer than its target; a user report).
+tests/test_ssib_soil_mesh_receipt.py
+# 3.0.18: the opt-in wind arrows and the barb spacing of a --bounds zoom (prevents a zoom into part of a large grid
+# drawing only a few barbs, and a map changing when no wind flag is given).
+tests/test_render_wind_arrows.py
+# 3.0.18: named profiles at preparation (prevents the export step refusing a run that is exactly a shipped profile
+# because the prepared identity left out one of its settings: mp40 aercu_opt, Grell-Devenyi cu_diag, mp38 tables).
+tests/test_named_profile_prepared_identity.py
+# 3.0.18: the fitted split cut (prevents a nest born beside its parents being refused, or stopped at its birth, while the
+# other card has the memory) at the cut rule and on the prepared-tree route.
+tests/test_split_cut_fits_parents.py
+tests/test_split_tree_admits_fitted_cut.py
+# 3.0.18: WeatherNext 2 as Earth-2 rows (prevents a fetched member feeding another member's run, a job without its rain
+# maps, and a map without its licence credit).
+tests/test_earth2_transformers_rows.py
+tests/test_earth2_completed_fetch_members.py
+tests/test_earth2_job_rain_maps.py
+tests/test_earth2_map_credit.py
+# 3.0.18: the first-use compile pool (prevents its processes taking more host memory than is free, and one that dies ending
+# the forecast).
+tests/test_compile_memory.py
+# 3.0.18: thin layers for the time step (prevents a file from `gpuwm domain` whose forecast a strong storm stops, and a
+# default 49-level file that changes).
+tests/test_vertical_step.py
+# 3.0.18: UDM rain with mass and no drop number (prevents NaN in REFL_10CM, with the cell's hail, graupel and snow echo
+# lost, and a kernel generation that drops the repair).
+tests/test_udm_refl_numberless_rain.py
+# 3.0.18: WDM6 and WDM7 rain with mass and no drop number (prevents the cell's snow and graupel echo being written
+# as -35 dBZ in the first frame of a start from HRRR).
+tests/test_wdm_refl_numberless_rain.py

@@ -1954,8 +1954,9 @@ license-files = ["LICENSE", "NOTICE", "licenses/LICENSE-rust-libm.txt", "license
 # project's own GPU extras (see pyproject.toml): a CuPy wheel carries the
 # compiler and no CUDA headers, so on a driver-only box every device call
 # dies with "Failed to find CUDA headers", and [ctk] -- a CuPy 14 extra --
-# is what supplies a matching toolkit as wheels.
-gpu = ["cupy-cuda12x[ctk]>=14.0,<14.3"]
+# is what supplies a matching toolkit as wheels.  The same requirement as
+# the parent's gpu-cu12 extra (tests/test_native_wrf_distribution.py).
+gpu = ["cupy-cuda12x[ctk]>=14.0"]
 geog = ["rasterio>=1.3", "pyproj>=3.6"]
 
 [project.scripts]

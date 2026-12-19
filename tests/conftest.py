@@ -1108,6 +1108,48 @@ def _reader_probe_answered_by_the_real_reader():
     yield
 
 
+def drop_kernel_handles() -> None:
+    """Empty this process's caches of loaded kernels, modules and PTX, in every gpuwm module already imported.
+
+    ``cuda_cache`` factories that hold device tables or per-stream scratch are kept: they hold no compiled code.
+    Plain ``lru_cache`` factories are taken by name, as the schemes name theirs (``_module``, ``_pd_fold_kernel``,
+    ``_scalar_smag_ptx``).  The disk caches key every image by its final options and need nothing.
+    """
+    named = re.compile(r"(?:^|_)(?:kernels?|modules?|ptx)(?:_|$)")
+    for name, module in list(sys.modules.items()):
+        if module is None or not name.startswith("gpuwm."):
+            continue
+        for value in list(vars(module).values()):
+            parameters = vars(value).get("cuda_cache_parameters") if callable(value) and hasattr(value, "__dict__") else None
+            if isinstance(parameters, dict):
+                if not parameters["stream"] and not parameters["ready"]:
+                    value.cache_clear()
+            elif isinstance(value, functools._lru_cache_wrapper) and named.search(value.__name__):
+                value.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def _kernels_of_another_numerics_mode_dropped(monkeypatch):
+    """A test that switched the kernel numerics leaves no kernel built in its mode to the next test.
+
+    A process runs one numerics mode (gpuwm.numerics), so the in-process handle caches do not carry the mode in
+    their key.  This battery is strict, and some files switch to fast through the private ``numerics._mode``.
+
+    THE BREAKAGE THIS PREVENTS (3.0.17 on an RTX 4090, 2026-12-18): tests/test_rk3_graph_gpu.py ran first in the
+    same process and left smag2d built with multiply-adds contracted.  The strict ensemble mixing tests then compared
+    that image with a strict one: all six moist-theta tests failed by one unit in the last place, and seven of nine
+    dry ones by one or two.  It read as a fault of the card; each file alone passed there.
+
+    It takes ``monkeypatch`` so that it ends before the switch is undone and can see it.
+    """
+    from gpuwm import numerics
+
+    before = numerics.peek()
+    yield
+    if numerics.peek() != before:
+        drop_kernel_handles()
+
+
 @pytest.fixture(autouse=True)
 def _launch_observer_slot_left_as_found():
     """A test that attaches a launch observer leaves the slot as it found it.

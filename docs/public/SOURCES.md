@@ -351,7 +351,10 @@ the table `gpuwm/authorities/earth2-models.v1.json`; adding a model whose
 output carries the same vocabulary is a row there.
 
 `gpuwm earth2` combines acquisition, track-based storm placement, preparation,
-simulation and native map rendering. Its `--dry-run --spec-out spec.json`
+simulation and native map rendering. The forecast writes a history frame every
+hour, on the regional grid and on a storm nest, and the maps are composite
+reflectivity, 10 m wind, MSLP and precipitation (each hour, each 6 hours and the
+total since the start), drawn from the whole history as one series. Its `--dry-run --spec-out spec.json`
 writes the canonical job contract; `gpuwm earth2 --spec spec.json --out DIR`
 runs that saved job. Runtime help lists the installed table rows.
 
@@ -449,6 +452,11 @@ The shared decoder accepts whole multiples of its minimum cadence.
 | `earth2-gencast-mini` | 12 h | earth2-pl13-q-netcdf-v1 | permissive |
 | `earth2-weathernext2` | 6 h | earth2-pl13-q-netcdf-v1 | permissive |
 | `earth2-weathernext2-mini` | 6 h | earth2-pl13-q-netcdf-v1 | permissive |
+| `earth2-weathernext2-model2` | 6 h | earth2-pl13-q-netcdf-v1 | permissive |
+| `earth2-weathernext2-model3` | 6 h | earth2-pl13-q-netcdf-v1 | permissive |
+| `earth2-weathernext2-model4` | 6 h | earth2-pl13-q-netcdf-v1 | permissive |
+| `earth2-weathernext-cyclones` | 6 h | earth2-pl13-q-netcdf-v1 | permissive |
+| `earth2-weathernext-cyclones-mini` | 6 h | earth2-pl13-q-netcdf-v1 | permissive |
 | `earth2-dlesym` | 6 h | unavailable, see model table needs | permissive |
 | `earth2-ace2` | 6 h | unavailable, see model table needs | permissive |
 | `earth2-ucast` | 12 h | earth2-pl13-q-netcdf-v1 | permissive |
@@ -545,8 +553,13 @@ licence checks still apply; a listed ID does not imply a measured forecast.
 | `earth2-aurora15-ensemble` | Aurora1p5Ensemble | `earth2-pl13-q-netcdf-v1` |
 | `earth2-aurora15-ensemble-6h` | Aurora1p5Ensemble_6h | `earth2-pl13-q-netcdf-v1` |
 | `earth2-gencast-mini` | GenCastMini | `earth2-pl13-q-netcdf-v1` |
-| `earth2-weathernext2` | WeatherNext2Cyclones | `earth2-pl13-q-netcdf-v1` |
-| `earth2-weathernext2-mini` | WeatherNext2CyclonesMini | `earth2-pl13-q-netcdf-v1` |
+| `earth2-weathernext2` | WeatherNext 2 | `earth2-pl13-q-netcdf-v1` |
+| `earth2-weathernext2-model2` | WeatherNext 2 (training run 2) | `earth2-pl13-q-netcdf-v1` |
+| `earth2-weathernext2-model3` | WeatherNext 2 (training run 3) | `earth2-pl13-q-netcdf-v1` |
+| `earth2-weathernext2-model4` | WeatherNext 2 (training run 4) | `earth2-pl13-q-netcdf-v1` |
+| `earth2-weathernext2-mini` | WeatherNext 2 Mini | `earth2-pl13-q-netcdf-v1` |
+| `earth2-weathernext-cyclones` | WeatherNext2Cyclones | `earth2-pl13-q-netcdf-v1` |
+| `earth2-weathernext-cyclones-mini` | WeatherNext2CyclonesMini | `earth2-pl13-q-netcdf-v1` |
 | `earth2-dlesym` | DLESyMLatLon | Not declared |
 | `earth2-ace2` | ACE2ERA5 | Not declared |
 | `earth2-ucast` | UCast | `earth2-pl13-q-netcdf-v1` |

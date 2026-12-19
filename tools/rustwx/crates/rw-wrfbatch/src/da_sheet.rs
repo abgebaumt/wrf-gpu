@@ -1818,7 +1818,7 @@ fn stamp_sheet(options: &Options, scratch: &Path) -> Result<Drawn, String> {
                                 show_extrema: false,
                                 pattern: Default::default(),
                                 major_every: None,
-                                major_width: None,
+                                major_width: None, rules: None,
                             })
                             .collect();
                         row.push(draw(&canvas, index, Panel {

@@ -317,6 +317,11 @@ test refuses any drift between the two.
 | `earth2-gencast-mini` | -- |
 | `earth2-weathernext2` | -- |
 | `earth2-weathernext2-mini` | -- |
+| `earth2-weathernext2-model2` | -- |
+| `earth2-weathernext2-model3` | -- |
+| `earth2-weathernext2-model4` | -- |
+| `earth2-weathernext-cyclones` | -- |
+| `earth2-weathernext-cyclones-mini` | -- |
 | `earth2-dlesym` | -- |
 | `earth2-ace2` | -- |
 | `earth2-ucast` | -- |

@@ -187,7 +187,20 @@ pub(crate) struct SnowfallMemo {
 }
 
 fn snowfall_key(window: &str) -> Option<PathBuf> {
+    if computed_values_sampled() {
+        return None;
+    }
     key_path("snowfall-windows", window, ".bin")
+}
+
+/// Whether files open as a column sample (`wrf_core::file::
+/// set_column_sample`, a listing's import).  Values computed from a sample
+/// are neither memoized nor answered from a memo: a memo is keyed by the
+/// source file, and a sampled plane saved there would replace the whole
+/// grid's for the next render of that file.  A file's fingerprint is of its
+/// bytes, which a sample does not change, and stays memoized.
+fn computed_values_sampled() -> bool {
+    wrf_core::file::column_sample_points().is_some()
 }
 
 fn planes_to_bytes(header: &str, previous: &[f32], accumulated: &[f32]) -> Vec<u8> {
@@ -266,6 +279,9 @@ fn frame_plane_key(stamp: &str, timeidx: usize, kind: &str) -> String {
 /// than 420 s at F024 against 140-170 s for the rest.  Each frame's own
 /// render saves its plane, so a replay reads two-dimensional memos.
 pub(crate) fn recall_frame_plane(path: &Path, timeidx: usize, kind: &str, cells: usize) -> Option<Vec<f32>> {
+    if computed_values_sampled() {
+        return None;
+    }
     let stamp = file_stamp(path)?;
     let key = frame_plane_key(&stamp, timeidx, kind);
     let bytes = std::fs::read(key_path("frame-planes", &key, ".bin")?).ok()?;
@@ -293,6 +309,9 @@ pub(crate) fn recall_frame_plane(path: &Path, timeidx: usize, kind: &str, cells:
 /// `stamp_before` is the file's stamp taken before it was read; nothing is
 /// written unless the file still carries it.
 pub(crate) fn remember_frame_plane(path: &Path, timeidx: usize, kind: &str, stamp_before: &str, values: &[f32]) {
+    if computed_values_sampled() {
+        return;
+    }
     let Some(stamp) = file_stamp(path) else { return };
     if stamp != stamp_before {
         return;

@@ -960,8 +960,14 @@ class RankedRun(multigpu.MultiGPUDomain):
         key = "radiation/o33d_grid"
         if key in self._home:
             return {}
-        held = [None if getattr(tile, "physics", None) is None
-                else restart.radiation_o33d_carrier(tile.physics) for tile in self.tiles]
+        # Read on the slab's own card and stream: a field just restored waits in
+        # host memory and is uploaded here, and an upload on the default stream
+        # can still be running when the compute stream copies it out.
+        held = []
+        for tile, dev, stream in zip(self.tiles, self.devices, self.compute_streams):
+            with cp.cuda.Device(dev), stream:
+                held.append(None if getattr(tile, "physics", None) is None
+                            else restart.radiation_o33d_carrier(tile.physics))
         if all(field is None for field in held):
             return {}
         if any(field is None for field in held):

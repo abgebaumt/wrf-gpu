@@ -53,6 +53,13 @@ pub fn display_units(raw: &str) -> String {
     }
 }
 
+/// [`display_units`] for the colour bar of a fixed canvas (a postage stamp), which draws in the fixed face: the
+/// display spelling when that face draws it, else the lane's own.
+pub fn fixed_display_units(raw: &str) -> String {
+    let display = display_units(raw);
+    if text::fixed_font_covers(&display) { display } else { raw.trim().to_string() }
+}
+
 /// U+2212 for a negative tick when the chrome font has it: a hyphen is
 /// shorter than a plus and reads as a dash beside a number.
 pub fn signed_label(label: &str) -> String {
@@ -480,8 +487,14 @@ pub fn wrapped_plan_header(plan: &CanvasPlan, header: &PlanHeaderText) -> Wrappe
     } else if text::text_width_px(title, plan.title_px, true) <= width {
         (plan.title_px, vec![title.to_string()])
     } else {
-        let words: Vec<&str> = title.split(' ').filter(|word| !word.is_empty()).collect();
-        (plan.title_px, pack_tokens(&words, " ", width, plan.title_px, true, &mut cut))
+        // Wrapped at its " | " pieces first, and at the spaces of a piece only when that piece is wider than a line, so
+        // a piece a line holds ("Valid 12/18 18Z", "80 m above ground") is never split. A title with no " | " is one
+        // piece, wrapped at its spaces as before.
+        // THE BREAKAGE THIS CLOSES (3.0.18 header lane, 17 Dec 2026): on a 480 px wide hub-height map the title
+        // "Wind shear exponent ... | 80 m-100 m above ground | Valid 12/18 18Z | F000" was wrapped at its spaces
+        // alone, and the valid time broke across two lines as "Valid 12/18" / "18Z | F000".
+        let pieces: Vec<&str> = title.split(" | ").map(str::trim).filter(|piece| !piece.is_empty()).collect();
+        (plan.title_px, pack_tokens(&pieces, " | ", width, plan.title_px, true, &mut cut))
     };
     let size = plan.meta_px;
     let bold_w = |text: &str| text::text_width_px(text, size, true);
@@ -958,6 +971,71 @@ mod wrapped_header_tests {
             }
             assert!(wrapped_header_height(&plan, &wrapped) >= plan.header.h || !plan_header_cuts(&plan, &header));
         }
+    }
+
+    #[test]
+    fn a_wrapped_title_keeps_each_piece_a_line_holds_on_one_line() {
+        // A hub-height title carries its height, valid time and lead as " | " pieces. On a narrow map each piece a
+        // line holds stays whole on one line; only a piece wider than a line is wrapped at its spaces. 3.0.17 broke
+        // "Valid 12/18 18Z" across two lines on a 480 px wide map (aspect 140 / 480).
+        let title = "Wind shear exponent between adjacent requested heights (1) | 80 m-100 m above ground \
+                     | Valid 12/18 18Z | F000";
+        let header = PlanHeaderText::compose(
+            Some(title),
+            Some("1"),
+            Some("Init 12/18 18Z | F000 | WOOF-NAM · log speed ratio / log AGL height ratio"),
+            None,
+            Some("Source label · Init GFS 2026-12-17 18Z"),
+        );
+        assert_eq!(header.title, title);
+        let mut narrow = 0;
+        for aspect in [140.0 / 480.0, 0.2, 0.4, 0.6] {
+            let plan = LayoutTable::builtin().plan_map(aspect, SizeClass::Standard, 1.0);
+            let wrapped = wrapped_plan_header(&plan, &header);
+            if wrapped.title_lines.len() < 2 {
+                continue;
+            }
+            narrow += 1;
+            assert!(!wrapped.cut, "{aspect}: {wrapped:?}");
+            for piece in title.split(" | ") {
+                if text::text_width_px(piece, wrapped.title_px, true) <= plan.header.w {
+                    assert!(
+                        wrapped.title_lines.iter().any(|line| line.contains(piece)),
+                        "{aspect}: {piece:?} is split across {:?}",
+                        wrapped.title_lines
+                    );
+                }
+            }
+            for line in &wrapped.title_lines {
+                assert!(text::text_width_px(line, wrapped.title_px, true) <= plan.header.w, "{aspect}: {line}");
+                assert!(!line.starts_with('|') && !line.ends_with('|'), "{aspect}: {line:?}");
+            }
+        }
+        assert!(narrow > 0, "no aspect wrapped the title");
+        // A title with no " | " wraps at its spaces exactly as before.
+        let plain = PlanHeaderText::compose(
+            Some("Composite Reflectivity / UH (Core zoom 3-4.7 km) incl. parameterised convection"),
+            Some("dBZ"),
+            None,
+            None,
+            None,
+        );
+        let plan = LayoutTable::builtin().plan_map(0.2, SizeClass::Standard, 1.0);
+        let wrapped = wrapped_plan_header(&plan, &plain);
+        let words: Vec<&str> = plain.title.split(' ').collect();
+        let mut cut = false;
+        assert_eq!(wrapped.title_lines, pack_tokens(&words, " ", plan.header.w.max(1), plan.title_px, true, &mut cut));
+    }
+
+    #[test]
+    fn a_rate_names_its_units_in_the_display_spelling() {
+        assert_eq!(display_units("mm h-1"), "mm/h");
+        // The fixed face (a postage stamp's colour bar) draws the display spellings too.
+        for (raw, display) in [("degF", "°F"), ("m2 s-2", "m²/s²"), ("mm h-1", "mm/h"), ("m s-1", "m/s"), ("kt", "kt")] {
+            assert_eq!(fixed_display_units(raw), display);
+        }
+        let header = PlanHeaderText::compose(Some("Ensemble max freezing rain rate (mm h-1)"), Some("mm h-1"), None, None, None);
+        assert_eq!(header.title, "Ensemble max freezing rain rate (mm/h)");
     }
 
     #[test]

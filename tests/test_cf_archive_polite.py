@@ -240,5 +240,33 @@ def test_a_refused_file_asks_again_before_any_new_file_starts(tmp_path):
     assert order[-2:] == ["/f2.nc", "/f2.nc"], order  # its second ask came next, and nothing after it
     assert order.count("/f2.nc") == 2 and len(set(order)) <= 5, order
 
+
+def test_a_refusal_is_held_before_its_turn_is_freed(tmp_path, monkeypatch):
+    # The 3.0.18 cut's Windows partition on a loaded node: the refused file freed its turn first and wrote the hold
+    # after it. That write took longer than the hold, so the other worker asked for every remaining file meanwhile.
+    # The write is slow here on any machine; from the refusal on, only the refused file may be asked.
+    written = cf._json
+
+    def slow(path, document):
+        if path.name.endswith(".cooldown.json"):
+            time.sleep(1.5)
+        return written(path, document)
+
+    monkeypatch.setattr(cf, "_json", slow)
+    refuse = lambda n, path: (429, {}, 0) if "f2." in path else (200, {}, 0.05)
+    with Server(refuse) as server:
+        items = [server.url(f"/f{i}.nc") for i in range(13)]
+
+        def transfer(url, stop):
+            cf._fetch(url, tmp_path / url.rsplit("/", 1)[-1], policy(backoff_seconds=[0.3], wait_budget_seconds=20),
+                      stop=stop)
+            return url
+
+        with pytest.raises(RuntimeError, match="HTTP 429"):
+            cf.transfer_all(items, transfer, 2)
+        order = [path for _, path, _ in server.requests]
+    assert order[order.index("/f2.nc"):] == ["/f2.nc", "/f2.nc"], order
+
+
 def test_transfer_all_keeps_order_when_everything_arrives():
     assert cf.transfer_all(list(range(6)), lambda item, stop: item * 2, 3) == [0, 2, 4, 6, 8, 10]

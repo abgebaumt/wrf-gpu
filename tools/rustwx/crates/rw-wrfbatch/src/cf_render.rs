@@ -483,7 +483,7 @@ fn run(mut args: Args) -> Result<(), String> {
                 show_extrema: false,
                 pattern: Default::default(),
                 major_every: None,
-                major_width: None,
+                major_width: None, rules: None,
             });
         }
     }

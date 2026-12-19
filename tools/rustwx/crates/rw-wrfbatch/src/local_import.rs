@@ -3771,9 +3771,15 @@ pub(crate) fn read_raw_wrf_mass_grid_fields_where(
 ) -> Result<Vec<RawField2D>, ImportError> {
     let mut seen = HashSet::<String>::new();
     let mut raw = Vec::new();
+    // netcrust's index carries the file's whole grid; on a column sample
+    // `nx`/`ny` are the sample's and each plane read below is sampled.
+    let (grid_nx, grid_ny) = match src.wrf.and_then(WrfFile::column_sample) {
+        Some(sample) => (sample.full_nx, sample.full_ny),
+        None => (nx, ny),
+    };
     for var in src.nc.variables()? {
         let wrf_name = var.name();
-        if !is_raw_wrf_mass_grid_variable(&var, nx, ny) || !raw_wrf_variable_allowed(wrf_name) {
+        if !is_raw_wrf_mass_grid_variable(&var, grid_nx, grid_ny) || !raw_wrf_variable_allowed(wrf_name) {
             continue;
         }
         let name = format!("wrf_{}", sanitize_store_var_name(wrf_name));
@@ -4027,7 +4033,13 @@ fn read_first_2d(src: &PlaneSource, name: &str) -> Result<Option<Plane2D>, Impor
     // by-name fallback can still resolve them.
     if let (Some(wrf), Some(var)) = (src.wrf, src.nc.variable(name)) {
         let dims = var.dimensions();
-        let shape = var.shape();
+        // The record as wrf-core returns it: on a column sample
+        // (`wrf_core::file::ColumnSample`) its horizontal dimensions are
+        // the sample's, which netcrust's index of the file does not know.
+        let shape: Vec<usize> = match wrf.column_sample() {
+            Some(sample) => sample.sample_shape(&var.shape()),
+            None => var.shape().to_vec(),
+        };
         if dims.len() >= 3 && shape.len() == dims.len() && is_time_dimension(dims[0].name()) {
             let expected = shape[1..]
                 .iter()
@@ -4054,7 +4066,18 @@ fn read_first_2d(src: &PlaneSource, name: &str) -> Result<Option<Plane2D>, Impor
             }
         }
     }
-    read_first_2d_netcrust(src.nc, name, src.time_index)
+    let plane = read_first_2d_netcrust(src.nc, name, src.time_index)?;
+    // netcrust reads the whole grid; a column sample's plane is the sample's.
+    Ok(match (plane, src.wrf.and_then(WrfFile::column_sample)) {
+        (Some(plane), Some(sample)) => Some(match sample.sample_planes(&plane.values, plane.ny, plane.nx) {
+            Some(values) => {
+                let sampled = sample.sample_shape(&[plane.ny, plane.nx]);
+                Plane2D { ny: sampled[0], nx: sampled[1], values }
+            }
+            None => plane,
+        }),
+        (plane, _) => plane,
+    })
 }
 
 /// Legacy netcrust plane read — the pre-fast-path implementation, kept intact

@@ -260,15 +260,34 @@ def test_native_initializer_preserves_scalar_or_seeds_it_from_qke(tmp_path, monk
     assert driver.fields["qke_adv"] is state.qke_adv
 
 
+def _strict_native_check(tmp_path, *args):
+    """tools/mynn_tkeadvect_check.py in its own GPUWM_WRF_EXACT=1 process.
+
+    Word equality with native WRF is a strict-numerics claim: the default
+    numerics move about 3,800 of the stock column's 45,864 words (most by a
+    few ULP; a near-zero tendency can change sign) and about 1,200 of the
+    RK stage's 28,224 words by up to 2 ULP.  A process fixes its numerics
+    mode once, so each comparison runs in a process that starts strict.
+    """
+    import json
+    out = tmp_path / "receipt.json"
+    run = subprocess.run(
+        [sys.executable, "-m", "tools.mynn_tkeadvect_check", *args, "--out", str(out)],
+        cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True,
+        env={**os.environ, "GPUWM_WRF_EXACT": "1"})
+    assert run.returncode == 0, run.stdout + run.stderr
+    return json.loads(out.read_text(encoding="utf-8"))
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("fork,length", ((False, 1), (False, 2), (True, 1), (True, 2)))
-def test_active_driver_is_word_exact_to_the_independent_oracle(fork, length):
+def test_active_driver_is_word_exact_to_the_independent_oracle(tmp_path, fork, length):
     root = os.environ.get("MYNN_TKEADVECT_ORACLES")
     if not root:
         pytest.skip("build the stock and fork oracles and set MYNN_TKEADVECT_ORACLES")
-    from tools.mynn_tkeadvect_check import oracle
     csv = Path(root) / ("oracle-fork" if fork else "oracle-stock") / f"active-{length}.csv"
-    result = oracle(csv, fork, length)
+    result = _strict_native_check(tmp_path, "--csv", str(csv), "--mixlength", str(length),
+                                  *(("--fork",) if fork else ()))
     assert result["words"] > 30000
     assert result["different_words"] == result["max_ulp"] == 0
 
@@ -278,8 +297,8 @@ def test_one_rk_stage_is_strict_wrf_and_detects_a_one_ulp_change(tmp_path):
     root = os.environ.get("MYNN_TKEADVECT_ORACLES")
     if not root:
         pytest.skip("build the scalar oracle and set MYNN_TKEADVECT_ORACLES")
-    from tools.mynn_tkeadvect_check import transport
-    result = transport(Path(root) / "oracle-advect/run", tmp_path, full_rk=True)
+    result = _strict_native_check(tmp_path, "--advect-exe", str(Path(root) / "oracle-advect/run"),
+                                  "--scratch", str(tmp_path / "scratch"), "--full-rk")
     assert len(result["rk_stages"]) == 3
     assert all(stage["different_words"] == stage["max_ulp"] == 0 for stage in result["rk_stages"])
     assert result["strict"]["different_words"] == result["strict"]["max_ulp"] == 0

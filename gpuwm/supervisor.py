@@ -3511,6 +3511,11 @@ def register_cli(subparsers: argparse._SubParsersAction,
         # copies of that trajectory under a command line asking for a
         # time-lagged or multi-model ensemble.
         add_recipe_arguments(run)
+        # EXPERIMENTAL, read only by the --wrfinput branch of the run door (cli.py), which refuses it elsewhere.
+        run.add_argument(
+            "--member-pool", action="store_true", default=None,
+            help="EXPERIMENTAL, with --wrfinput: run this one forecast as a one-member ensemble that keeps its "
+                 "collector fields as a member pool (OUT/member-pool/) for gpuwm ensemble-products")
     run.add_argument(
         "--no-supervise", action="store_true",
         help="run the experiment in this process (escape hatch; disables "

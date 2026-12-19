@@ -204,7 +204,10 @@ _PACKAGED_PROFILES = MappingProxyType({
     # A173 moved the mapping and normalization digests: DWD posts every
     # field hourly to f078 (listed 2026-10-01 00Z), so both now declare the
     # publisher's 1 h spacing and take its whole multiples; 3 h stays the
-    # default (the registry row and the route's default_cadence).
+    # default (the registry row and the route's default_cadence).  18 Dec
+    # 2026 moved the normalization digest again: the document declares its
+    # wind pairs (``vectors``) and drops the 88-degree and 180-degree window
+    # envelope, which only the scalar wind average needed.
     "icon-global-grib2-v1": _profile(
         "rw-wps-icon-global-grib2",
         source_format="grib2",
@@ -214,7 +217,7 @@ _PACKAGED_PROFILES = MappingProxyType({
         data_role="icon_global_invariant_surface",
         provenance_role="icon_global_invariant_surface_provenance",
         input_normalizer="icon-gdt101-pressure-v1",
-        normalization="d1fc9b43d7c4815cbb1f09e0a456a68097310718643a66b9b887001cc0106e07",
+        normalization="41ba4e0488cd3d4071adc7d17238eb3eb48bff6e5dd8f0924ead2086eb77a52e",
     ),
     # DWD's 2.2 km ICON-D2 on its native R19B07 mesh (542,040 cells), the
     # same GDT-101 normalization with its own mesh, ladder and cadence rows.
@@ -706,7 +709,7 @@ _PACKAGED_PROFILES = MappingProxyType({
         source_format="netcdf",
         mapping="814639a651cb44d861489c46c583921ccccccfac51a06cd1a3c390b8ef4441b2",
         composition="8b88da8dd45e6d2067babdd3706df8b3c11321fcc5d7ea02a479360b3564871b",
-        provenance="ab7aa121392c15667befc84351431431c49604055705e711e70d5f3e89b1a7cb",
+        provenance="1024199610ba6fb1a37162907fc83ba8ff164baff8c84cb90c04709a68e54d84",
         data_role="physical_analysis_surface_data",
         provenance_role="physical_analysis_surface_provenance",
         contributing_mappings={
@@ -750,14 +753,27 @@ _PACKAGED_PROFILES = MappingProxyType({
         "rw-wps-earth2-pl13-q-ifs-netcdf",
         source_format="netcdf",
         mapping="3880baab923f8ca07bbb059795a086142fd76f26a5258e9e96f2b241061ef8d6",
-        composition="4ceec22d014ece8c8dc663e1f977ccc7ca193223ae225371ed033e71a84fac8b",
-        provenance="72e860df39577f20a196ee02b48ecd0ca5c802522af4f1ab3bc7b4aee8bd03cc",
+        composition="a0a8a80ac1fba9b2f667e9af7f429ec94942323e86fe19e362d20f77f765d1fc",
+        provenance="9d7c77993758783d5744787c51645862bcd40f175a250503fb5a43b29a9f35b8",
         data_role="physical_analysis_surface_data",
         provenance_role="physical_analysis_surface_provenance",
         contributing_mappings={
             "physical_analysis_surface_mapping": {
                 "file": "rw-wps-earth2-ifs-donor.mapping.json",
-                "sha256": "ac39bd4c9a59a5bc2e7fded1863d70c8bcb4e163367c6b187f62ca8bbc5cbb04",
+                "sha256": "4ab9f09a7197013518f485bc613fd8cd49a826647b91de98f2bfd1e1289fcee3",
+            },
+            # Sea ice: ECMWF open data publishes no concentration; the IFS
+            # donor's fetch route takes the same cycle's GFS analysis ICEC
+            # (role seaice_data), bound to the nearest 0.25-degree cell.
+            "seaice_mapping": {
+                "file": "rw-wps-earth2-gdas-donor.mapping.json",
+                "sha256": "e24542b3a9747c37614451d29eb4047b5f17f6068e3e63c299a2cc5367d8d8a1",
+            },
+        },
+        contributing_provenances={
+            "seaice_provenance": {
+                "file": "rw-wps-gfs-analysis-seaice.provenance.json",
+                "sha256": "2ced4ae3b2d6f8974fd9a259b97bf18483f972b41e66ff1b112b297468b0af64",
             },
         },
     ),
@@ -780,14 +796,27 @@ _PACKAGED_PROFILES = MappingProxyType({
         "rw-wps-earth2-sparse-r-ifs-netcdf",
         source_format="netcdf",
         mapping="baf137c563208c250ee9f7aa13d9fdc1519830e668dd47afa4a65c17a8fddbfc",
-        composition="9fd1eae2df0c6ec3da2c4dfe51228816ab0450ca50f5e52b00bfcd22b4fcfa92",
-        provenance="cbb4079023cbb7e35a8eb17c0b9814ec76e132d37c0e62b7c85afae8ce3d53d6",
+        composition="ac5a6139533525064059bbf8c933b149f93b1e42b053c0ea972b017ca0e59c5f",
+        provenance="6c9f338b2ddd3656b2ab64f9b2ca79abd335523c7a0e2ebc3e30e36c002f2d9e",
         data_role="physical_analysis_surface_data",
         provenance_role="physical_analysis_surface_provenance",
         contributing_mappings={
             "physical_analysis_surface_mapping": {
                 "file": "rw-wps-earth2-ifs-donor.mapping.json",
-                "sha256": "ac39bd4c9a59a5bc2e7fded1863d70c8bcb4e163367c6b187f62ca8bbc5cbb04",
+                "sha256": "4ab9f09a7197013518f485bc613fd8cd49a826647b91de98f2bfd1e1289fcee3",
+            },
+            # Sea ice: ECMWF open data publishes no concentration; the IFS
+            # donor's fetch route takes the same cycle's GFS analysis ICEC
+            # (role seaice_data), bound to the nearest 0.25-degree cell.
+            "seaice_mapping": {
+                "file": "rw-wps-earth2-gdas-donor.mapping.json",
+                "sha256": "e24542b3a9747c37614451d29eb4047b5f17f6068e3e63c299a2cc5367d8d8a1",
+            },
+        },
+        contributing_provenances={
+            "seaice_provenance": {
+                "file": "rw-wps-gfs-analysis-seaice.provenance.json",
+                "sha256": "2ced4ae3b2d6f8974fd9a259b97bf18483f972b41e66ff1b112b297468b0af64",
             },
         },
     ),
@@ -825,14 +854,27 @@ _PACKAGED_PROFILES = MappingProxyType({
         "rw-wps-earth2-pl13-rh-ifs-netcdf",
         source_format="netcdf",
         mapping="129661c93e1ba1017ca3030db89551b8d7144b4dd4d1fbd5a4fd6eacb55c5685",
-        composition="4ceec22d014ece8c8dc663e1f977ccc7ca193223ae225371ed033e71a84fac8b",
-        provenance="1dd4542a617245af8640da504f5a9a31d2d10bc72fbd9834aeaa71923e36c67e",
+        composition="a0a8a80ac1fba9b2f667e9af7f429ec94942323e86fe19e362d20f77f765d1fc",
+        provenance="66369e2d6ee1750f8d09b0ca9e64ec02d63952a026931088a13ac330e5024688",
         data_role="physical_analysis_surface_data",
         provenance_role="physical_analysis_surface_provenance",
         contributing_mappings={
             "physical_analysis_surface_mapping": {
                 "file": "rw-wps-earth2-ifs-donor.mapping.json",
-                "sha256": "ac39bd4c9a59a5bc2e7fded1863d70c8bcb4e163367c6b187f62ca8bbc5cbb04",
+                "sha256": "4ab9f09a7197013518f485bc613fd8cd49a826647b91de98f2bfd1e1289fcee3",
+            },
+            # Sea ice: ECMWF open data publishes no concentration; the IFS
+            # donor's fetch route takes the same cycle's GFS analysis ICEC
+            # (role seaice_data), bound to the nearest 0.25-degree cell.
+            "seaice_mapping": {
+                "file": "rw-wps-earth2-gdas-donor.mapping.json",
+                "sha256": "e24542b3a9747c37614451d29eb4047b5f17f6068e3e63c299a2cc5367d8d8a1",
+            },
+        },
+        contributing_provenances={
+            "seaice_provenance": {
+                "file": "rw-wps-gfs-analysis-seaice.provenance.json",
+                "sha256": "2ced4ae3b2d6f8974fd9a259b97bf18483f972b41e66ff1b112b297468b0af64",
             },
         },
     ),

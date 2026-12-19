@@ -35,6 +35,25 @@ round-off. A file the mirror cannot remake is refused by name. While the twin is
 its first failure hands over at once (no 15 min of retries), and once it has failed this machine goes straight to the
 mirror for ``SUBSET_DOWN_SECONDS``.
 
+The mirror's relay. THE BREAKAGE THIS PREVENTS (17 Dec 2026, a 20CRv3 start of 2015-12-31T15 on a rented card):
+with PSL down the start went to NCAR, which served 10 of the 11 files and failed
+anl_mean_2015_HGT_pres.nc on every try on both hosts ("NetCDF: HDF error", "Unknown file format"), so the start failed
+on all three routes after 802 s. netCDF-C's byte-range reader gives each HTTP request a fixed 100 s and asks for every
+piece of HDF5 metadata separately; NCAR's data.gdex host at times sends nothing for over 100 s (a home machine, the same file
+and box: "Operation timed out after 100001 milliseconds with 0 bytes received"), and its thredds host answers 429. One
+such answer failed the whole read, and the next try began again from nothing. Now netCDF-C reads through a relay on
+127.0.0.1 in the reading process: it asks NCAR for each chunk's bytes as netCDF-C asks them and for the metadata in
+whole blocks (``block_bytes``, 1 MiB), one request at a time over one kept-alive connection per host, gives
+each answer the read timeout (``GPUWM_CF_ARCHIVE_READ_S``), asks a failed block again of the next root (``range_tries``)
+and rests a root that answers 429 or 503, and keeps every block it got, so a read netCDF-C gave up on is read again
+from where it stopped.
+
+NCAR's fill value. THE BREAKAGE THIS PREVENTS (17 Dec 2026, the same cell read through the relay and compared with PSL's
+own answers): NCAR's NetCDF gives every variable cfgrib's ``_FillValue`` 9999, and netCDF4 read a 250 hPa height of
+exactly 9999 m as missing, so the budget interpolation left that point out: 4 points of PSL's grid at 15Z and 13 at
+21Z were off by up to 8.3 m, in pairs of opposite sign across the point. 20CRv3 has no missing point in the fields the
+mirror remakes, so the mirror reads every value as a value.
+
 The shared store. THE BREAKAGE THIS PREVENTS (same day): each order fetched its slices from PSL again on its own box,
 so a slow file cost card time on every box. With ``GPUWM_CF_ARCHIVE_STORE=s3://bucket/prefix/`` set (boto3 and the
 machine's own role), every answer this machine's cache holds is also kept there under the same key, and a file is
@@ -239,6 +258,11 @@ class _HostTurn:
                     stream.close()
                     raise
                 if taken:
+                    if cooldown_left(self.host, self.clock) > 0 or (not self.retry and _retries(self.host) > 0):
+                        # The turn's last holder was refused between the checks above and this take.
+                        fetch_guard._unlock(stream)
+                        stream.close()
+                        break
                     self.stream = stream
                     return self
                 stream.close()
@@ -430,6 +454,15 @@ def _download(url: str, destination: Path, policy: dict | None = None, *, deadli
                     except Exception as error:
                         if twin and _hands_over(error):
                             mark_service_down(url, f"{service}: {error}", clock)  # before the turn is freed
+                        if isinstance(error, HTTPError) and error.code in REFUSED:
+                            # Also before the turn is freed: the hold, and this file's place ahead of new requests.
+                            # Set after it, a slow write of the hold let the other worker ask for file after file.
+                            wait = retry_after_seconds(error) or backoff[min(refusals, len(backoff) - 1)]
+                            refusals += 1
+                            if not retrying and not (twin and error.code == 503):
+                                _retry_pending(host, 1)
+                                retrying = True
+                            mark_cooldown(host, wait, error.code, clock)
                         raise
                 temporary.replace(destination)
                 return
@@ -444,9 +477,6 @@ def _download(url: str, destination: Path, policy: dict | None = None, *, deadli
                 last = error
                 error.close()
                 if error.code in REFUSED:
-                    wait = retry_after_seconds(error) or backoff[min(refusals, len(backoff) - 1)]
-                    refusals += 1
-                    mark_cooldown(host, wait, error.code, clock)
                     if twin and error.code == 503:
                         handover = True  # the twin waits out the same cooldown before it asks
                         break
@@ -454,9 +484,6 @@ def _download(url: str, destination: Path, policy: dict | None = None, *, deadli
                         break
                     print(f"fetch: {service} answered HTTP {error.code}; this machine asks it again in "
                           f"{wait / 60:.1f} min", file=sys.stderr)
-                    if not retrying:
-                        _retry_pending(host, 1)
-                        retrying = True
                     continue  # the next turn waits out the cooldown, with every other process of this machine
                 if error.code not in TRANSIENT:
                     break
@@ -928,45 +955,269 @@ def _twin_download(url: str, variable: str, destination: Path, policy: dict, *,
 # --------------------------------------------------------------------------- the mirror (module notes)
 
 _MIRROR_READER = r"""
-import json, sys
+import http.client, http.server, json, os, sys, threading, time, urllib.error, urllib.parse, urllib.request
 import numpy as np
-import netCDF4
 spec = json.loads(sys.argv[1])
-data = netCDF4.Dataset(spec["url"] + "#mode=bytes")
-variable = data.variables[spec["variable"]]
-dims = list(variable.dimensions)
-if dims[0] != "time" or dims[-2:] != ["latitude", "longitude"]:
-    raise SystemExit(f"{spec['variable']} has dimensions {dims}, not time, [level,] latitude, longitude")
-units = data.variables["time"].units
-if not units.startswith("hours since 1800-01-01"):
-    raise SystemExit(f"its time is in {units!r}, not hours since 1800-01-01")
-times = np.asarray(data.variables["time"][:], dtype="f8")
-wanted = np.asarray(spec["times"], dtype="f8")
-at = [int(np.flatnonzero(np.abs(times - value) < 1e-6)[0]) if (np.abs(times - value) < 1e-6).any() else -1
-      for value in wanted]
-if min(at) < 0:
-    raise SystemExit(f"it has no analysis at hours {[float(v) for v, i in zip(wanted, at) if i < 0]} since 1800")
-lat = np.asarray(data.variables["latitude"][:], dtype="f8")
-lon = np.asarray(data.variables["longitude"][:], dtype="f8")
-south, north = spec["lat"]
-rows = np.flatnonzero((lat >= south) & (lat <= north))
-west, east = spec["lon"]
-if east - west >= 360.0 - 1e-9:
-    columns = np.arange(len(lon))
-else:
-    west, east = west % 360.0, east % 360.0
-    inside = (lon >= west) & (lon <= east) if west <= east else (lon >= west) | (lon <= east)
-    columns = np.flatnonzero(inside)
-    if west > east:
-        columns = np.arange(len(lon))  # across the seam: the whole ring, cut in the caller
-first, last = min(at), max(at)
-block = variable[(slice(first, last + 1),) + (slice(None),) * (len(dims) - 3)
-                 + (slice(rows[0], rows[-1] + 1), slice(columns[0], columns[-1] + 1))]
-block = np.ma.filled(np.ma.asarray(block, dtype="f4"), np.nan)[[i - first for i in at]]
-levels = np.asarray(data.variables[dims[1]][:], dtype="f8") if len(dims) == 4 else np.zeros(0)
-np.savez(spec["out"], values=block, lat=lat[rows[0]:rows[-1] + 1], lon=lon[columns[0]:columns[-1] + 1],
-         levels=levels, ring=np.asarray(len(columns) == len(lon)))
-print(json.dumps({"shape": list(block.shape), "levels": levels.tolist()}))
+# netCDF-C reads through this process's own relay on 127.0.0.1, never through a proxy
+os.environ["no_proxy"] = os.environ["NO_PROXY"] = ",".join(
+    [part for part in (os.environ.get("no_proxy") or os.environ.get("NO_PROXY") or "").split(",") if part]
+    + ["127.0.0.1", "localhost"])
+import netCDF4
+
+BLOCK, urls, folder, wait = int(spec["block"]), list(spec["urls"]), spec["blocks"], float(spec["timeout"])
+EXACT = min(BLOCK, 1 << 16)
+deadline = float(spec["deadline"])
+os.makedirs(folder, exist_ok=True)
+state = {"size": None, "busy": 0, "requests": 0, "bytes": 0, "again": 0, "seconds": 0.0, "slowest": 0.0}
+count, upstream = threading.Lock(), threading.Lock()
+rest = {}
+
+
+connections = {}
+
+
+def answer(url, method, headers):
+    # (status, headers, body) of one request: one kept-alive connection per host (urllib, which follows the
+    # environment's proxy, when a proxy serves the host); the body only of a 206 or a HEAD
+    parts = urllib.parse.urlsplit(url)
+    if urllib.request.getproxies().get(parts.scheme) and not urllib.request.proxy_bypass(parts.hostname or ""):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers, method=method),
+                                        timeout=wait) as got:
+                return got.status, got.headers, got.read() if got.status == 206 else b""
+        except urllib.error.HTTPError as error:
+            return error.code, error.headers, b""
+    key = (parts.scheme, parts.netloc)
+    for fresh in (key not in connections, True):
+        if fresh:
+            old = connections.pop(key, None)
+            if old is not None:
+                old.close()
+            kind = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+            connections[key] = kind(parts.netloc, timeout=wait)
+        connection = connections[key]
+        try:
+            connection.request(method, parts.path + (f"?{parts.query}" if parts.query else ""), headers=headers)
+            got = connection.getresponse()
+            whole = got.status == 206 or method == "HEAD"  # any other body is left unread: the connection goes
+            body = got.read() if whole else b""
+        except (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError):
+            connections.pop(key, None).close()
+            if fresh:
+                raise
+            continue  # a kept-alive connection the host had closed: once more on a new one
+        except Exception:
+            connections.pop(key, None).close()
+            raise
+        if got.will_close or not whole:
+            connections.pop(key, None).close()
+        return got.status, got.headers, body
+
+
+def ask(first=None, last=None):
+    # One answer from the mirror's roots: the file's length (HEAD) or bytes first..last, each read given ``wait``
+    # seconds; a root that answers 429 or 503 rests for its Retry-After, a failed ask goes to the next root.
+    errors = []
+    for attempt in range(int(spec["range_tries"])):
+        url = urls[attempt % len(urls)]
+        if rest.get(url, 0.0) > time.time():
+            url = min(urls, key=lambda u: rest.get(u, 0.0))
+        pause = rest.get(url, 0.0) - time.time()
+        if pause > 0:
+            if time.time() + pause > deadline:
+                break
+            time.sleep(pause)
+        headers = {"User-Agent": spec["agent"]}
+        if first is not None:
+            headers["Range"] = f"bytes={first}-{last}"
+        state["requests"] += 1
+        began = time.time()
+        try:
+            status, said, body = answer(url, "GET" if first is not None else "HEAD", headers)
+            took = time.time() - began
+            state["seconds"] += took
+            state["slowest"] = max(state["slowest"], took)
+            got = said.get("Content-Range") or ""
+            if first is None and status == 200:
+                return int(said["Content-Length"])
+            if first is not None and status == 206 and got.startswith(f"bytes {first}-{last}/"):
+                if len(body) != last - first + 1:
+                    raise OSError(f"sent {len(body)} of bytes {first}-{last}")
+                state["bytes"] += len(body)
+                return body
+            if status in (429, 503):
+                after = (said.get("Retry-After") or "").strip()
+                rest[url] = time.time() + (min(float(after), 300.0) if after.isdigit() else 30.0)
+            errors.append(f"{url}: HTTP {status}" + (f" {got!r}, not bytes {first}-{last}" if first is not None else ""))
+        except Exception as error:  # noqa: BLE001 - each failed ask is said and asked again
+            errors.append(f"{url}: {type(error).__name__}: {error}")
+        state["again"] += 1
+        print(f"relay: {errors[-1]}; asking again", file=sys.stderr, flush=True)
+        if time.time() + 2.0 * (attempt + 1) > deadline:
+            break
+        time.sleep(2.0 * (attempt + 1))
+    raise OSError("; ".join(errors[-2:]) or "no time left")
+
+
+def size():
+    if state["size"] is None:
+        state["size"] = ask()
+    return state["size"]
+
+
+def read(first, last):
+    # bytes first..last: a chunk's bytes (EXACT or more) asked as netCDF-C asks them and kept under their range;
+    # smaller reads (the file's metadata) from whole blocks; all kept by this child (or an earlier one for this
+    # file), the mirror asked only for what is missing, one request at a time
+    if last - first + 1 >= EXACT:
+        path = os.path.join(folder, f"{first}-{last}")
+        with upstream:
+            if not os.path.exists(path):
+                body = ask(first, last)
+                with open(path + ".part", "wb") as out:
+                    out.write(body)
+                os.replace(path + ".part", path)
+        with open(path, "rb") as stream:
+            return stream.read()
+    low, high = first // BLOCK, last // BLOCK
+    with upstream:
+        missing = [b for b in range(low, high + 1) if not os.path.exists(os.path.join(folder, str(b)))]
+        while missing:
+            run = [missing.pop(0)]
+            while missing and missing[0] == run[-1] + 1 and len(run) < 8:
+                run.append(missing.pop(0))
+            body = ask(run[0] * BLOCK, min((run[-1] + 1) * BLOCK, size()) - 1)
+            for index, b in enumerate(run):
+                path = os.path.join(folder, str(b))
+                with open(path + ".part", "wb") as out:
+                    out.write(body[index * BLOCK:(index + 1) * BLOCK])
+                os.replace(path + ".part", path)
+    pieces = []
+    for b in range(low, high + 1):
+        with open(os.path.join(folder, str(b)), "rb") as stream:
+            pieces.append(stream.read())
+    return b"".join(pieces)[first - low * BLOCK:last - low * BLOCK + 1]
+
+
+class Relay(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True  # netCDF-C asks hundreds of small reads: no 40 ms wait on each
+
+    def log_message(self, *args):
+        pass
+
+    def _answer(self, ranged):
+        with count:
+            state["busy"] += 1
+        try:
+            try:
+                total = size()
+                if ranged:
+                    first, _, last = self.headers["Range"].split("=", 1)[1].partition("-")
+                    first, last = int(first), min(int(last) if last else total - 1, total - 1)
+                    body = read(first, last)
+            except Exception:  # noqa: BLE001 - netCDF-C sees a failed read; the caller asks the file again
+                self.send_response(502)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(206 if ranged else 200)
+            if ranged:
+                self.send_header("Content-Range", f"bytes {first}-{last}/{total}")
+            self.send_header("Content-Length", str(len(body) if ranged else total))
+            self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
+            if ranged:
+                self.wfile.write(body)
+        except OSError:
+            pass  # netCDF-C gave up on this answer (its own 100 s); what was fetched stays in the blocks
+        finally:
+            with count:
+                state["busy"] -= 1
+
+    def do_HEAD(self):
+        self._answer(False)
+
+    def do_GET(self):
+        if "Range" in self.headers:
+            self._answer(True)
+            return
+        self.send_response(400)  # the relay answers byte ranges only, never a whole file
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Relay)
+server.daemon_threads = True
+threading.Thread(target=server.serve_forever, daemon=True).start()
+local = f"http://127.0.0.1:{server.server_address[1]}/{urls[0].rsplit('/', 1)[-1]}#mode=bytes"
+
+
+def box():
+    data = netCDF4.Dataset(local)
+    try:
+        variable = data.variables[spec["variable"]]
+        # NCAR's NetCDF gives every variable cfgrib's _FillValue 9999 although 20CRv3 has no missing point: a 250 hPa
+        # height of exactly 9999 m is a value, not a gap (module notes)
+        variable.set_auto_mask(False)
+        dims = list(variable.dimensions)
+        if dims[0] != "time" or dims[-2:] != ["latitude", "longitude"]:
+            raise SystemExit(f"{spec['variable']} has dimensions {dims}, not time, [level,] latitude, longitude")
+        units = data.variables["time"].units
+        if not units.startswith("hours since 1800-01-01"):
+            raise SystemExit(f"its time is in {units!r}, not hours since 1800-01-01")
+        times = np.asarray(data.variables["time"][:], dtype="f8")
+        wanted = np.asarray(spec["times"], dtype="f8")
+        at = [int(np.flatnonzero(np.abs(times - value) < 1e-6)[0]) if (np.abs(times - value) < 1e-6).any() else -1
+              for value in wanted]
+        if min(at) < 0:
+            raise SystemExit(f"it has no analysis at hours {[float(v) for v, i in zip(wanted, at) if i < 0]} since 1800")
+        lat = np.asarray(data.variables["latitude"][:], dtype="f8")
+        lon = np.asarray(data.variables["longitude"][:], dtype="f8")
+        south, north = spec["lat"]
+        rows = np.flatnonzero((lat >= south) & (lat <= north))
+        west, east = spec["lon"]
+        if east - west >= 360.0 - 1e-9:
+            columns = np.arange(len(lon))
+        else:
+            west, east = west % 360.0, east % 360.0
+            inside = (lon >= west) & (lon <= east) if west <= east else (lon >= west) | (lon <= east)
+            columns = np.flatnonzero(inside)
+            if west > east:
+                columns = np.arange(len(lon))  # across the seam: the whole ring, cut in the caller
+        first, last = min(at), max(at)
+        block = variable[(slice(first, last + 1),) + (slice(None),) * (len(dims) - 3)
+                         + (slice(rows[0], rows[-1] + 1), slice(columns[0], columns[-1] + 1))]
+        block = np.ma.filled(np.ma.asarray(block, dtype="f4"), np.nan)[[i - first for i in at]]
+        levels = np.asarray(data.variables[dims[1]][:], dtype="f8") if len(dims) == 4 else np.zeros(0)
+        return block, lat[rows[0]:rows[-1] + 1], lon[columns[0]:columns[-1] + 1], levels, len(columns) == len(lon)
+    finally:
+        try:
+            data.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+rounds, held = 0, -1
+while True:
+    rounds += 1
+    try:
+        block, lat, lon, levels, ring = box()
+        break
+    except Exception as error:  # noqa: BLE001 - a read netCDF-C gave up on: wait for the relay, then read again
+        while state["busy"] and time.time() < deadline:
+            time.sleep(0.5)
+        now = len([name for name in os.listdir(folder) if not name.endswith(".part")])
+        if now <= held or time.time() >= deadline:
+            raise SystemExit(f"{type(error).__name__}: {error} (read {rounds} times; {state['again']} asks of the "
+                             "mirror repeated)")
+        held = now
+        print(f"relay: read {rounds} stopped ({error}); reading again from the {now} blocks held", file=sys.stderr,
+              flush=True)
+np.savez(spec["out"], values=block, lat=lat, lon=lon, levels=levels, ring=np.asarray(ring))
+print(json.dumps({"shape": list(block.shape), "levels": levels.tolist(), "reads": rounds,
+                  "requests": state["requests"], "bytes": state["bytes"], "asked_again": state["again"],
+                  "asking_seconds": round(state["seconds"], 1), "slowest_ask_seconds": round(state["slowest"], 1)}))
 """
 
 
@@ -1079,46 +1330,63 @@ def _budget(values, lat, lon, ring: bool, target_lat, target_lon, interpolation:
 
 def _mirror_read(table: dict, file: str, spec: dict, destination: Path, policy: dict, *,
                  stop: threading.Event | None, deadline: float, clock=time.time, sleeper=time.sleep) -> dict:
-    """One box of a mirror file, read by HTTP byte range in a child process (netCDF4 ``#mode=bytes``), tried on each
-    of the mirror's roots in turn; a try that fails or outlasts its time is tried again after a pause."""
+    """One box of a mirror file, read in a child process by netCDF4 (``#mode=bytes``) through the child's own relay
+    on 127.0.0.1 (module notes): the relay asks the mirror's roots for a chunk's bytes as netCDF-C asks them and for
+    the file's metadata in whole blocks, over one kept-alive connection per host, gives each answer the read
+    timeout (not netCDF-C's fixed 100 s), rests a root that answers 429 or 503 and asks the next, and keeps every
+    block it got, so a read netCDF-C gave up on is read again from where it stopped. A child that still fails is
+    tried again with the next root first, from the blocks already held."""
     import numpy as np
     errors = []
     roots = table["roots"]
     tries = int(table.get("tries", 4))
-    for attempt in range(tries):
-        if stop is not None and stop.is_set():
-            raise Abandoned("another file of this acquisition was refused")
-        root = roots[attempt % len(roots)]
-        url = f"{root.rstrip('/')}/{file}"
-        host = urlsplit(url).hostname or "mirror"
-        left = deadline - clock()
-        if left <= 0:
-            break
-        piece = destination.with_name(f".{destination.name}.mirror{attempt}.npz")
-        limit = min(left, 3 * _read_timeout() + 300)
-        try:
-            with _HostTurn(host, int(table.get("max_concurrent", 1)), deadline, stop, clock, sleeper):
-                try:
-                    done = subprocess.run([sys.executable, "-c", _MIRROR_READER,
-                                           json.dumps(dict(spec, url=url, out=str(piece.resolve())))],
-                                          capture_output=True, text=True, timeout=limit, cwd=str(destination.parent))
-                    ok, said = done.returncode == 0 and piece.is_file(), (done.stderr or done.stdout).strip()
-                except subprocess.TimeoutExpired:
-                    ok, said = False, f"no answer within {limit:.0f} s"
-        except _OutOfTime:
-            errors.append(f"{host}: no turn within the wait budget")
-            break
-        if ok:
+    blocks = destination.with_name(f".{destination.name}.mirror-blocks")
+    try:
+        for attempt in range(tries):
+            if stop is not None and stop.is_set():
+                raise Abandoned("another file of this acquisition was refused")
+            order = roots[attempt % len(roots):] + roots[:attempt % len(roots)]
+            urls = [f"{root.rstrip('/')}/{file}" for root in order]
+            host = urlsplit(urls[0]).hostname or "mirror"
+            left = deadline - clock()
+            if left <= 0:
+                break
+            piece = destination.with_name(f".{destination.name}.mirror{attempt}.npz")
             try:
-                with np.load(piece) as loaded:
-                    return {name: loaded[name] for name in loaded.files} | {"url": url}
-            finally:
-                piece.unlink(missing_ok=True)
-        piece.unlink(missing_ok=True)
-        errors.append(f"{url}: {said.splitlines()[-1][:300] if said else 'no answer'}")
-        print(f"fetch: {table['name']} failed a read ({errors[-1]}); trying again", file=sys.stderr)
-        if attempt + 1 < tries and clock() + 30 * (attempt + 1) < deadline:
-            sleeper(30 * (attempt + 1))
+                with _HostTurn(host, int(table.get("max_concurrent", 1)), deadline, stop, clock, sleeper):
+                    left = deadline - clock()
+                    child = dict(spec, urls=urls, out=str(piece.resolve()), blocks=str(blocks.resolve()),
+                                 timeout=_read_timeout(), agent=_user_agent(), deadline=time.time() + left - 10,
+                                 block=int(table.get("block_bytes", 1 << 20)),
+                                 range_tries=int(table.get("range_tries", 6)))
+                    try:
+                        done = subprocess.run([sys.executable, "-c", _MIRROR_READER, json.dumps(child)],
+                                              capture_output=True, text=True, timeout=max(left, 1.0),
+                                              cwd=str(destination.parent))
+                        ok, said = done.returncode == 0 and piece.is_file(), (done.stderr or done.stdout).strip()
+                        tally = done.stdout.strip().splitlines()[-1:] if ok else []
+                    except subprocess.TimeoutExpired:
+                        ok, said = False, f"no answer within {left:.0f} s"
+            except _OutOfTime:
+                errors.append(f"{host}: no turn within the wait budget")
+                break
+            if ok:
+                try:
+                    try:
+                        relay = json.loads(tally[0]) if tally else {}
+                    except ValueError:
+                        relay = {}
+                    with np.load(piece) as loaded:
+                        return {name: loaded[name] for name in loaded.files} | {"url": urls[0], "relay": relay}
+                finally:
+                    piece.unlink(missing_ok=True)
+            piece.unlink(missing_ok=True)
+            errors.append(f"{urls[0]}: {said.splitlines()[-1][:300] if said else 'no answer'}")
+            print(f"fetch: {table['name']} failed a read ({errors[-1]}); trying again", file=sys.stderr)
+            if attempt + 1 < tries and clock() + 30 * (attempt + 1) < deadline:
+                sleeper(30 * (attempt + 1))
+    finally:
+        shutil.rmtree(blocks, ignore_errors=True)
     raise RuntimeError(f"{table['name']} failed every try: " + "; ".join(errors[-3:]))
 
 
@@ -1217,7 +1485,7 @@ def _mirror_download(url: str, plan: dict, destination: Path, policy: dict, *,
         for varid, vector in written:
             writer.write_var(varid, np.ascontiguousarray(vector))
     temporary.replace(destination)
-    return {"served_by": "mirror", "mirror": table["name"], "read": read["url"],
+    return {"served_by": "mirror", "mirror": table["name"], "read": read["url"], "relay": read.get("relay", {}),
             "interpolation": table["interpolation"]["method"], "round_off": table["round_off"]}
 
 
@@ -1237,7 +1505,8 @@ def _mirror_invariant(url: str, plan: dict, destination: Path, policy: dict, *, 
         raise RuntimeError("; ".join(errors))
     try:
         import netCDF4
-        with netCDF4.Dataset(str(piece)) as source:
+        from gpuwm.io.netcdf_serialization import netcdf4_session
+        with netcdf4_session(), netCDF4.Dataset(str(piece)) as source:
             source.set_auto_mask(False)
             grid = np.asarray(source.variables[field["source_variable"]][:], dtype="f8").reshape(
                 source.variables["latitude"].shape + source.variables["longitude"].shape)

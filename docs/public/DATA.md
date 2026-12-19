@@ -951,6 +951,14 @@ Two hosts serve byte-identical archives:
   you asked for; it is the fallback when per-dataset tarballs are
   unavailable.
 
+The mirror carries every pinned archive except those the licence check
+keeps off it: the FAO-UNESCO and BNU soil tiles and `soiltemp_1deg`
+(next sections), and the dust door's `clayfrac_5m`, `sandfrac_5m`
+(FAO-derived) and `erod` (no stated producer or terms). Those rows name
+NCAR as their only source. For every other archive, a mirror that
+refuses or stops is followed by NCAR for the same pin, and NCAR being
+unreachable does not stop a fetch.
+
 **Integrity, accurately stated.** NCAR publishes no checksums for these
 archives. The pins gpuwm enforces were computed from a TLS download
 from UCAR on 2026-07-29 (sizes independently confirmed against the

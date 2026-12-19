@@ -162,7 +162,10 @@ ROUTE_TABLE_SHA256 = (
     # refusal is gone, its last run is dated, and a window may not cross a
     # change of the model's terrain) and its NCEI door is two dated doors at
     # NCEI's present address.
-    "6380aa781ffdf26a6b2062b1fda515b6a45b4d7cd68454c5303deb92b9f17305"
+    # Moved by feat/wn2-arwen: every ecmwf-open-data oper-fc row and the
+    # ecmwf-ens member row also take sd, the snow water equivalent the Earth-2
+    # IFS donor binds.
+    "723b963419b106276f3a620cb90b7d63bbd043c9ee5347b71eb38559583684ee"
 )
 
 #: Sources whose acquisition predates the route table and keeps its own

@@ -754,6 +754,9 @@ def strip_registry_documentation(node: object) -> object:
             if (key == "compatible_previous_forbidden_settings" and isinstance(value, list)
                     and all(isinstance(previous, Mapping) for previous in value)):
                 continue
+            if (key == "compatible_previous_vertical_level_bounds" and isinstance(value, list)
+                    and all(isinstance(previous, list) for previous in value)):
+                continue
             if (key in REGISTRY_EVIDENCE_RECORDS
                     and isinstance(value, Mapping)):
                 continue

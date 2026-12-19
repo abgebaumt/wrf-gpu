@@ -3140,6 +3140,42 @@ def export_prepared_wrf_namelists(
     )
 
 
+def prepared_profile_selection(
+        physics_profile: str,
+        run_document: Mapping[str, object],
+        *,
+        expert_acknowledgements: Sequence[str] = (),
+        acknowledgement_provenance: Mapping[str, object] | None = None,
+) -> dict[str, object]:
+    """The named-profile selection receipt from a prepared cache's own run identity.
+
+    ``run_document`` is the cache's ``identity.domain_config.run``, which
+    leaves out keys at their default and keys no selected scheme reads.  It
+    is read back through :func:`gpuwm.experiment.public_run_settings`, so a
+    profile value the identity left out compares as recorded, and the
+    receipt equals the one the front door computed from the full run config
+    (the GFS door compares the two byte for byte).  Before, every left-out
+    key read as ``None`` and three shipped profiles were refused at
+    preparation on a run that is exactly the profile (WOOF issue 3).
+    """
+
+    from gpuwm.experiment import public_run_settings
+    from gpuwm.physics_compat import (
+        single_domain_runtime_switches,
+        validate_single_domain_physics_profile,
+    )
+
+    try:
+        switches = single_domain_runtime_switches(physics_profile)
+    except ValueError:
+        # Not a shipped profile: the validator refuses it in its own words.
+        switches = {}
+    return validate_single_domain_physics_profile(
+        physics_profile, config=public_run_settings(run_document, switches),
+        expert_acknowledgements=tuple(expert_acknowledgements),
+        acknowledgement_provenance=acknowledgement_provenance)
+
+
 def export_prepared_wrf(prepared_cache, static_cache, geometry_receipt,
                         output_dir, *, valid_time: datetime,
                         boundary_interval_seconds: int = 3600,
@@ -3184,12 +3220,8 @@ def export_prepared_wrf(prepared_cache, static_cache, geometry_receipt,
     cfg = identity["domain_config"]["run"]
     physics_selection = None
     if physics_profile is not None:
-        from gpuwm.physics_compat import (
-            validate_single_domain_physics_profile,
-        )
-
-        physics_selection = validate_single_domain_physics_profile(
-            physics_profile, config=cfg,
+        physics_selection = prepared_profile_selection(
+            physics_profile, cfg,
             expert_acknowledgements=tuple(expert_acknowledgements),
             acknowledgement_provenance=acknowledgement_provenance)
     elif experiment_config_suite:

@@ -341,3 +341,100 @@ def test_the_read_timeout_is_a_setting(monkeypatch):
     monkeypatch.setenv(cf.READ_ENV, "soon")
     with pytest.raises(ValueError, match=cf.READ_ENV):
         cf._read_timeout()
+
+
+class RudeNcar(Ncar):
+    """NCAR as it answered on 17 Dec 2026: the first byte-range request for each file gets HTTP 429 (Retry-After 1),
+    and the first range asked of one file after that stalls past the read timeout and drops."""
+
+    def __init__(self, files: dict[str, bytes], stall_s: float):
+        super().__init__(files)
+        self.refused, self.stalled, self.lock = set(), set(), threading.Lock()
+        owner, polite = self, self.httpd.RequestHandlerClass
+
+        class Rude(polite):
+            def do_GET(self):
+                path = urlsplit(self.path).path
+                if self.headers.get("Range") and path in owner.files:
+                    with owner.lock:
+                        refuse = path not in owner.refused
+                        owner.refused.add(path)
+                        stall = not refuse and not owner.stalled
+                        if stall:
+                            owner.stalled.add(path)
+                    if refuse:
+                        owner.requests.append(("GET 429", self.path, self.headers.get("Range")))
+                        self.send_response(429)
+                        self.send_header("Retry-After", "1")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    if stall:
+                        owner.requests.append(("GET stalled", self.path, self.headers.get("Range")))
+                        time.sleep(stall_s)
+                        self.close_connection = True
+                        return
+                return polite.do_GET(self)
+
+        self.httpd.RequestHandlerClass = Rude
+
+
+def test_ncar_answering_429_and_a_stalled_range_still_feeds_the_start(tmp_path, archive, monkeypatch, capsys):
+    """THE BREAKAGE THIS PREVENTS (17 Dec 2026): with PSL down a 20CRv3 start went to NCAR, whose hosts answered one
+    request with nothing for over 100 s and others with HTTP 429; netCDF-C's byte-range reader failed the whole file on
+    one such answer and every try began again from nothing, so the start failed after 802 s. The relay waits out a 429,
+    asks a stalled range again, and the start is remade from NCAR as if every answer had come at once."""
+    from scipy.io import netcdf_file
+    monkeypatch.setenv(cf.READ_ENV, "2")
+    mirror = json.loads((Path(cf.__file__).with_name("authorities") / "20crv3-rda-mirror.v1.json").read_text())
+    with ColdThredds(ncss="timeout", file="timeout") as psl, \
+            RudeNcar(_ncar_files(mirror, tmp_path / "ncar"), stall_s=5.0) as ncar:
+        archive(psl.base)
+        _with_mirror(tmp_path, ncar.base)
+        manifest = _missouri(tmp_path / "inputs")
+    served = {entry["path"]: entry.get("served", {}).get("served_by") for entry in manifest["files"]}
+    assert len([name for name, by in served.items() if by == "mirror"]) == 13
+    # every file NCAR served by byte range was first refused with a 429, and one range stalled past the timeout
+    assert "/anl/anl_mean_2015_HGT_pres.nc" in ncar.refused and len(ncar.refused) >= 10 and len(ncar.stalled) == 1
+    with netcdf_file(tmp_path / "inputs" / "air.2015.nc", "r", mmap=False) as nc:
+        expected = np.stack([np.stack([_field("prs/air", np.arange(33, 45), np.arange(261, 278), k, t)
+                                       for k in range(28)]) for t in range(3)])
+        assert np.abs(nc.variables["air"].data.astype("f8") - expected).max() < 2e-3
+
+
+def test_a_value_of_exactly_9999_is_a_value(tmp_path, archive, monkeypatch):
+    """THE BREAKAGE THIS PREVENTS (17 Dec 2026, the relay's first start compared with PSL's own answers): NCAR's NetCDF
+    gives every variable cfgrib's _FillValue 9999, and the reader masked a 250 hPa height of exactly 9999 m, so the
+    budget interpolation left that point out and its 1 degree neighbours came out several metres off. 20CRv3 has no
+    missing point in the fields the mirror remakes: every value is a value."""
+    from scipy.io import netcdf_file
+    module = sys.modules[__name__]
+    plain = module._field
+    lat_index = int(np.argmin(np.abs(GAUSS - 38.0)))
+    lon_index = int(np.argmin(np.abs(RING - 268.0)))
+
+    def spiked(name, lat, lon, level_index, time_index):
+        values = plain(name, lat, lon, level_index, time_index)
+        if name == "prs/hgt" and level_index == 0 and time_index == 0:
+            rows = np.flatnonzero(np.isclose(lat, GAUSS[lat_index]))
+            columns = np.flatnonzero(np.isclose(lon, RING[lon_index]))
+            if rows.size and columns.size:
+                values[rows[0], columns[0]] = 9999.0
+        return values
+
+    monkeypatch.setattr(module, "_field", spiked)
+    mirror = json.loads((Path(cf.__file__).with_name("authorities") / "20crv3-rda-mirror.v1.json").read_text())
+    with ColdThredds(ncss="timeout", file="timeout") as psl, Ncar(_ncar_files(mirror, tmp_path / "ncar")) as ncar:
+        archive(psl.base)
+        _with_mirror(tmp_path, ncar.base)
+        _missouri(tmp_path / "inputs")
+    with netcdf_file(tmp_path / "inputs" / "hgt.2015.nc", "r", mmap=False) as nc:
+        hgt = nc.variables["hgt"].data[0, 0].astype("f8")  # 15Z, the first level
+        lats = nc.variables["lat"].data.astype("f8")
+        lons = nc.variables["lon"].data.astype("f8")
+    row = int(np.argmin(np.abs(lats - GAUSS[lat_index])))
+    column = int(np.argmin(np.abs(lons - RING[lon_index])))
+    linear = plain("prs/hgt", lats[row:row + 1], lons[column:column + 1], 0, 0)[0, 0]
+    # The spike (9999 m among values near 300 m) is in the budget interpolation: the nearest 1 degree point rises by
+    # metres or more. Masked, it stays on the linear field.
+    assert hgt[row, column] - linear > 50.0, (hgt[row, column], linear)

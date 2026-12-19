@@ -931,6 +931,8 @@ def check_advisories(exp, config_path=None, *, machine=None,
     advisories.extend(spawn_reservation_advisories(exp))
     advisories.extend(anisotropic_w_mixing_advisories(exp))
     advisories.extend(nest_step_growth_advisories(exp))
+    from gpuwm.vertical_step import thin_layer_advisories
+    advisories.extend(thin_layer_advisories(exp))
     advisories.append(streaming_advisory(exp, machine=machine,
                                          envelope=streamed,
                                          tree_road=tree_road,
@@ -4932,26 +4934,31 @@ def kernel_local_frame_bytes(
     # Full-column statement generations compile to one of these three
     # capacities, not to nz. All three are driver readings on V12,
     # sm_120 / NVRTC 12.8.93, tools/thompson_generation_oracle/frame.py.
+    # Above 256 levels the three generated units keep their column arrays
+    # in a device workspace (gpuwm.core.column_workspace, 3.0.18): the frame
+    # is what is left on the stack, priced from GENERATED_WORKSPACE_FRAMES,
+    # and the workspace itself is priced in generated_column_workspace_bytes.
+    from gpuwm.core import column_workspace as _cw
+    generated: dict[str, list[int]] = {}
     for dc in exp.domains:
+        capacity = _cw.capacity(int(dc.run.nz))
         if "thompson_column" in domain_kernel_modules(dc, prices_refl=prices_refl):
-            capacity = next((k for k in (64, 128, 256) if int(dc.run.nz) <= k), None)
-            if capacity is None:
-                raise ValueError("generated Thompson column capacity is 256 levels; a larger column would overwrite private working arrays")
-            frame = {64: 50016, 128: 100000, 256: 199968}[capacity]
-            frames["thompson_column"] = max(frames.get("thompson_column", 0), frame)
-    for dc in exp.domains:
+            generated.setdefault("thompson_column", []).append(
+                {64: 50016, 128: 100000, 256: 199968}[capacity]
+                if capacity <= 256 else GENERATED_WORKSPACE_FRAMES["thompson_column"])
         if int(dc.run.mp_physics) == 27:
-            capacity = next((k for k in (64, 128, 256) if int(dc.run.nz) <= k), None)
-            if capacity is None:
-                raise ValueError("UDM private column arrays support at most 256 levels")
-            frames["udm"] = max(frames.get("udm", 0), 38896 * (capacity // 64))
+            generated.setdefault("udm", []).append(
+                38896 * (capacity // 64) if capacity <= 256
+                else GENERATED_WORKSPACE_FRAMES["udm"])
         if int(dc.run.mp_physics) == 29:
-            capacity = next((k for k in (64, 128, 256) if int(dc.run.nz) <= k), None)
-            if capacity is None:
-                raise ValueError("RCON column workspace capacity is 256 levels")
             # Actual driver readings: sm_120, NVRTC 13.4.92, rcon-frames.json.
-            frame = {64: 65136, 128: 130224, 256: 260400}[capacity]
-            frames["rcon"] = max(frames.get("rcon", 0), frame)
+            generated.setdefault("rcon", []).append(
+                {64: 65136, 128: 130224, 256: 260400}[capacity]
+                if capacity <= 256 else GENERATED_WORKSPACE_FRAMES["rcon"])
+    for unit, unit_frames in generated.items():
+        # The launching domains' own frames, not the module's 64-level row:
+        # a workspace-route domain keeps only its fixed scratch on the stack.
+        frames[unit] = max(unit_frames)
     # Price only domains that launch the hail variant. A deeper non-hail
     # sibling must not raise the hail tier, and a shallow non-hail row must
     # never overwrite its wider hail frame.
@@ -4965,7 +4972,48 @@ def kernel_local_frame_bytes(
         shallow = max(int(dc.run.nz) for dc in launching) <= THOMPSON_SHALLOW_LEVELS
         frames[module] = max(
             frames.get(module, 0), shallow_frame if shallow else deep_frame)
+    # Thompson fallout deeper than 256 levels compiles the 256 symbols at a
+    # deeper capacity (gpuwm.core.thompson_deep), priced per launching
+    # domain at its own capacity and arithmetic variant.
+    from gpuwm.core import thompson_deep as _thompson_deep
+    for dc in exp.domains:
+        nz = int(dc.run.nz)
+        if nz <= _thompson_deep.SHIPPED_CAPACITY:
+            continue
+        modules = domain_kernel_modules(dc, prices_refl=prices_refl)
+        mp = int(dc.run.mp_physics)
+        for module in ("thompson", "thompson_aerosol_sed"):
+            if module not in modules:
+                continue
+            variant = ("hail" if mp == 38 else
+                       "wrf39" if (module == "thompson_aerosol_sed"
+                                   and getattr(dc.run, "thompson_version", "") == "wrf_39_noaa")
+                       else "plain")
+            frames[module] = max(frames.get(module, 0), thompson_deep_frame_bytes(
+                module, _thompson_deep.capacity(nz), variant))
     return frames
+
+
+#: The fallout frame at the shipped 256 capacity, per unit and arithmetic
+#: variant (the rows above).  Every fallout array is sized by the capacity,
+#: so the frame scales with it exactly: driver readings on the RTX 5090
+#: (sm_120, NVRTC 13.4.92, 17 Dec 2026) at 384, 512, 768 and 1024 are
+#: 256-row x capacity / 256 on every route (ordinary, algebraic-power,
+#: binary32, WRF 3.9 fork, hail image), read back by
+#: tests/test_deep_columns_gpu.py.
+THOMPSON_DEEP_BASE_FRAMES = {
+    ("thompson", "plain"): 11264,
+    ("thompson_aerosol_sed", "plain"): 9216,
+    ("thompson_aerosol_sed", "wrf39"): 11264,
+    ("thompson_aerosol_sed", "hail"): 12288,
+}
+
+
+def thompson_deep_frame_bytes(module: str, capacity: int,
+                              variant: str = "plain") -> int:
+    """Per-thread fallout frame of ``module`` compiled at ``capacity`` levels."""
+    base = THOMPSON_DEEP_BASE_FRAMES[(module, "plain" if module == "thompson" else variant)]
+    return base * int(capacity) // 256
 
 
 def selects_noahmp(exp: ExperimentConfig) -> bool:
@@ -5135,7 +5183,45 @@ def column_workspace_bytes(
             + mrf_column_workspace_bytes(exp, profile=profile)
             + gbmpbl_column_workspace_bytes(exp, profile=profile)
             + gfs_pbl_column_workspace_bytes(exp, profile=profile)
-            + keps_column_workspace_bytes(exp, profile=profile))
+            + keps_column_workspace_bytes(exp, profile=profile)
+            + generated_column_workspace_bytes(exp))
+
+
+#: Local frames of the three generated column units on the workspace route
+#: (deeper than 256 levels), where only their fixed-size scratch stays on
+#: the stack.  Driver readings, RTX 5070 Ti, sm_120, NVRTC 13.4.92, 17 Dec
+#: 2026, read back by tests/test_deep_columns_gpu.py.
+GENERATED_WORKSPACE_FRAMES = {
+    "thompson_column": 64,
+    "udm": 344,
+    "rcon": 128,
+}
+
+
+def generated_column_workspace_bytes(exp: ExperimentConfig) -> int:
+    """Device bytes of the generated units' column workspace, or zero.
+
+    Only a domain deeper than 256 levels running the generated Thompson
+    column, UDM or RCON allocates one (gpuwm.core.column_workspace): one
+    chunk of columns at a time, sized near its 2 GiB budget.  The domains
+    run one at a time, so the widest chunk prices it.
+    """
+    from gpuwm.core import column_workspace as cw
+    from gpuwm.thompson_generations import CLASSIC_GENERATIONS
+    worst = 0
+    for dc in exp.domains:
+        nz = int(dc.run.nz)
+        if not cw.uses_workspace(nz):
+            continue
+        mp = int(dc.run.mp_physics)
+        generation = (CLASSIC_GENERATIONS.get(getattr(dc.run, "thompson_version", "wrf_461"))
+                      if mp == 8 else None)
+        unit = ("udm" if mp == 27 else "rcon" if mp == 29 else
+                "thompson_column" if generation is not None and generation.backend == "column"
+                else None)
+        if unit is not None:
+            worst = max(worst, cw.workspace_bytes(unit, nz, int(dc.run.nx) * int(dc.run.ny)))
+    return int(worst)
 
 
 def kfcup_column_workspace_bytes(exp, *, profile=None):
@@ -9463,6 +9549,33 @@ SCRATCH_SLOT_LIFETIME_AUDIT = (
         "gpuwm/core/mynn_pbl_scratch.py:MYNN_PBL_INDEX_SLOTS",
         "int32 one-based level indices and the validity words; the shared "
         "arena admits float32 only",
+    ),
+    # The generated WRF 4.7.1 and 4.8.0 MYNN columns (bl_mynn_version "wrf_471"
+    # and "wrf_480"; gpuwm.core.mynn471_gpu / mynn480_gpu.scratch_shapes)
+    # replace the split solver's workspace with three slots each.  Without
+    # this row every multi-domain run on either generation stopped in its
+    # memory estimate before the first step (KeyError: scratch slot
+    # 'mynn480_f32' has no lifetime audit row; recastsystems/arwen#13): one
+    # domain builds no arena, so single-domain runs and the native replays
+    # never met it.  The i32 slab is a float32 slot the driver reinterprets
+    # (same width), so the float32-only arena holds it.  Card proof:
+    # tests/test_mynn_pbl_scratch.py::
+    # test_generated_columns_write_every_shared_word_they_read.
+    ScratchSlotLifetime(
+        ("mynn471_f32", "mynn471_i32", "mynn471_work",
+         "mynn480_f32", "mynn480_i32", "mynn480_work"),
+        "write_before_read",
+        "gpuwm/core/mynn471_gpu.py:pack_inputs,driver; "
+        "gpuwm/core/mynn480_gpu.py:driver; gpuwm/core/mynn_pbl_runtime.py:"
+        "mynn_pbl_step; gpuwm/io/restart.py:classify_scratch_slot (rebuild)",
+        "pack_inputs writes the arguments of the f32/i32 slabs before each "
+        "column launch, except those the schema lists as "
+        "initialised_by_column, which the column clears itself before any "
+        "read; the work bytes are the column's private arrays, written "
+        "before they are read inside the launch, and the wrapper copies "
+        "every output out of the slabs in the same column piece; a larger "
+        "domain's NaN-poisoned leftovers under a smaller domain's prefix "
+        "leave its tendencies and carried fields word for word",
     ),
     ScratchSlotLifetime(
         ("nest_parent_field", "nest_child_field"), "write_before_read",
@@ -15350,11 +15463,15 @@ def _check_main(args) -> int:
             except (OSError, ValueError, RuntimeError, TypeError, AttributeError) as error:
                 required = {"status": "unavailable", "reason": str(error),
                             "budget_bytes": None, "memory_verdict": "unavailable"}
+            # Read off the file alone, so it is told without a card as well.
+            from gpuwm.vertical_step import thin_layer_advisories
+            thin_layers = thin_layer_advisories(exp)
             if args.json:
                 print(json.dumps({"config": check_subject(args),
                                   "gpu_readiness": readiness,
                                   "required_memory": required,
                                   "cpu_planning": planning,
+                                  **({"advisories": thin_layers} if thin_layers else {}),
                                   "output_disk": output_disk}, indent=2, allow_nan=False))
             else:
                 label = "FAILED" if checked.status == "missing" else "UNVERIFIED"
@@ -15363,6 +15480,8 @@ def _check_main(args) -> int:
                       "for configured history and checkpoints; "
                       "source downloads and preparation excluded.")
                 print(f"  Next: {checked.action or 'gpuwm doctor --explain'}")
+                for advisory in thin_layers:
+                    print(f"Note: {advisory}")
                 if required["status"] == "estimated":
                     # The card beside the figure: the one read in this
                     # machine, its kernels not compiled, or the reference
@@ -15530,11 +15649,14 @@ def _check_main(args) -> int:
         if len(exp.domains) > 1:
             # A split tree: each grid on the cards it runs on, the pricing
             # the `gpuwm go` gate and the tree runner use.
-            from gpuwm.core.devices_memory import estimate_devices_tree
-            estimate = estimate_devices_tree(
-                exp, forcing_intervals=forcing_intervals,
-                forcing_interval_seconds=forcing_interval, vram_gib=card_total_gib,
-                profile=profile, source=priced_boundary_source, profiles=profiles)
+            from gpuwm.core.devices_memory import estimate_devices_tree, fit_tree_cut
+            pricing = dict(forcing_intervals=forcing_intervals,
+                           forcing_interval_seconds=forcing_interval, vram_gib=card_total_gib,
+                           profile=profile, source=priced_boundary_source, profiles=profiles)
+            estimate = estimate_devices_tree(exp, **pricing)
+            # No [devices] shares and the even cut over a card: priced at
+            # the cut the run's own admission and its birth take.
+            split_exp, estimate = fit_tree_cut(exp, estimate, budgets, **pricing)
         else:
             estimate = estimate_devices(
                 exp, forcing_intervals=forcing_intervals,
@@ -15584,7 +15706,8 @@ def _check_main(args) -> int:
                 gate["fit_advice"] = advice
                 gate["verdict"] += "\n" + advice
         from gpuwm.core.devices import describe_split
-        sentence = "go: " + describe_split(exp, halo=estimate["halo"])
+        sentence = "go: " + describe_split(
+            split_exp if len(exp.domains) > 1 else exp, halo=estimate["halo"])
         if args.json:
             print(json.dumps({**gate, "plan": sentence,
                               "output_disk": output_disk,

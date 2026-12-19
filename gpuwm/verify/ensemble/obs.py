@@ -294,6 +294,7 @@ def mrms(lattice, valids, product, tolerance_s, work: Path):
 def glm(lattice, valids, satellite, work: Path):
     """Flash counts per lattice cell in the hour ending at each valid time (GOES GLM L2 LCFA flash centroids)."""
     import netCDF4
+    from gpuwm.io.netcdf_serialization import netcdf4_session
     lat0, lat1, lon0, lon1 = lattice.box(0.2)
     rows = []
     files_seen = 0
@@ -327,7 +328,7 @@ def glm(lattice, valids, satellite, work: Path):
             files_seen += 1
             if not data:
                 continue
-            with netCDF4.Dataset("glm", memory=data) as d:
+            with netcdf4_session(), netCDF4.Dataset("glm", memory=data) as d:
                 la = np.asarray(d.variables["flash_lat"][:], np.float64)
                 lo = np.asarray(d.variables["flash_lon"][:], np.float64)
             keep = (la >= lat0) & (la <= lat1) & (lo >= lon0) & (lo <= lon1)

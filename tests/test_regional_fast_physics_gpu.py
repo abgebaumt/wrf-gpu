@@ -629,9 +629,9 @@ def test_fast_thompson_aerosol_stays_near_ordinary_and_uses_column_fallout(monke
     seen_sed_kernels = []
     orig_ak = sed.aerosol_kernel
 
-    def spy_ak(module, name):
+    def spy_ak(module, name, *deep):
         seen_sed_kernels.append(name)
-        return orig_ak(module, name)
+        return orig_ak(module, name, *deep)
 
     monkeypatch.setattr(sed, "aerosol_kernel", spy_ak)
     s_fast, cfg_fast = _mp28_state_and_cfg()

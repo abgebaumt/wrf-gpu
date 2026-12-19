@@ -465,7 +465,14 @@
 +            dqc[idx] = (sqc2[idx] - sqc[idx]) * inv_delt;
 +            dqi[idx] = (sqi2[idx] - sqi[idx]) * inv_delt;
 +            dqs[idx] = 0.0f;
++#if defined(MYNN_FILL_HEAT_ONCE)
++            // Correct-mode MY3 (NCAR/MYNN-EDMF e4476911): theta before the
++            // repair, which adds the heat of its own fill to dth, once.
++            const real inv_ex = 1.0f / exner[idx];
++            dth[idx] = (thl[idx] + (xlvcp * inv_ex) * sqc2[idx] + (xlscp * inv_ex) * sqi2[idx] - th[idx]) * inv_delt;
++#else
 +            dth[idx] = 0.0f;
++#endif
 +        }
 +        mynn_moisture_check_column(
 +            delt, delp + base, exner + base, sqv2 + base, sqc2 + base,
@@ -475,8 +482,10 @@
 +            const int idx = base + k;
 +            const real oz = ozone[idx];
 +            dozone[idx] = (oz < 0.0f) ? (-0.99f * oz * inv_delt) : 0.0f;
++#if !defined(MYNN_FILL_HEAT_ONCE)
 +            const real inv_ex = 1.0f / exner[idx];
 +            dth[idx] = (thl[idx] + (xlvcp * inv_ex) * sqc2[idx] + (xlscp * inv_ex) * sqi2[idx] - th[idx]) * inv_delt;
++#endif
 +        }
 +        return;
 +    }

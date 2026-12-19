@@ -2856,7 +2856,7 @@ fn with_panel_request<T>(
             show_extrema: false,
             pattern: Default::default(),
             major_every: None,
-            major_width: None,
+            major_width: None, rules: None,
         }]
     };
     let fill = match coverage {

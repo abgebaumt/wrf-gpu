@@ -475,7 +475,10 @@ def test_devices_table_relay_preserves_ids():
     flags = devices_flags("single", options=options)
     assert flags[0] == "--devices-table"
     assert DeviceOptions.from_mapping(json.loads(flags[1])) == options
-    assert devices_flags("single", options=DEVICES_OFF) == []
+    assert devices_flags("single", options=None) == []
+    # A one-card table the user gave replaces the case file's split.
+    for layout in ("single", "tree"):
+        assert devices_flags(layout, options=DEVICES_OFF) == ["--devices-table", '{"count": 1}']
     # The tree runner takes the same table (and reads its domains key).
     tree = DeviceOptions(count=2, ids=(0, 0), domains=(1,))
     flags = devices_flags("tree", options=tree)
@@ -1382,7 +1385,11 @@ def test_a_split_tree_that_does_not_fit_is_refused_by_name(rank_api, monkeypatch
         def __enter__(self): return self
         def __exit__(self, *args): return False
     runtime = SimpleNamespace(is_hip=False, getDeviceCount=lambda: 2,
-                              memGetInfo=lambda: (1 * GIB, 12 * GIB))
+                              memGetInfo=lambda: (1 * GIB, 12 * GIB),
+                              getDeviceProperties=lambda _: {
+                                  "name": b"test", "multiProcessorCount": 60,
+                                  "maxThreadsPerMultiProcessor": 2048},
+                              deviceGetLimit=lambda _: 1024)
     monkeypatch.setitem(sys.modules, "cupy", SimpleNamespace(
         cuda=SimpleNamespace(Device=Device, runtime=runtime)))
     monkeypatch.setattr(device_probe, "cuda_device_identity", lambda dev: None)

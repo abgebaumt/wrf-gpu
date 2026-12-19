@@ -299,8 +299,15 @@ CUDA_DEFINES_PIN = {
 #: moved: the storm32 case (mp_physics=8, 32 x 32 x 35, 1 and 6 steps) ends in
 #: the same bytes as the released 3.0.6 wheel in all 18 prognostic fields
 #: (gpuwm adjoint-test G1, RTX 5090).  Previously 9d07c169.
+#: RE-FROZEN 2026-12-17 (3.0.18, refusal audit row 26): the fallout
+#: launchers admit columns deeper than 256 levels, taking the same ``*_256``
+#: symbols compiled at a deeper capacity (gpuwm.core.thompson_deep); at 256
+#: levels or fewer every launch is the same kernel with the same arguments
+#: (the launch inventory below is unchanged) and no answer moved:
+#: tests/test_deep_columns_gpu.py reads the same words through either
+#: capacity.  __all__ is unchanged.  Previously 9474f118.
 THOMPSON_PY_SHA256 = (
-    '9474f11884ef4ec8b0007c6cb6572cc2aa6240f805227c4a12fb43af6f5c03a8')
+    '803cf07f4630d6e549fc98198ee8436730440dee8e56279b47c5018efb423bda')
 
 #: ``gpuwm/core/thompson.py::__all__`` verbatim, in declaration order.
 #: mp=28 launchers live in the new ``thompson_aerosol_*.py`` modules; not
@@ -1131,8 +1138,18 @@ FROZEN_MODULE_DIGESTS = {
         # compute_89 and compute_120 under both loader option sets
         # (tools/kernel_ptx_identity/receipts/mynn-column-mass-my2-default.json).
         # Previously c13ee57a/1c66fd27.
-        '29715094a651f3cbffc5d90c57143fece47a20889fe6d72397df34db9f106854',
-        'fcd2342fb3534231ee14ccda734a4817a69039f9de5b7bb3c7c31429759e76d9'),
+        # MY3 (3.0.18, WOOF issue 6): the tendency kernel builds
+        # theta before the moisture repair, which adds its fill's heat once
+        # (NCAR/MYNN-EDMF e4476911), under MYNN_FILL_HEAT_ONCE only (correct
+        # mode).  Without the define every entry compiles to the PTX it had
+        # at cut3018/e-prep 8b5085588a, at compute_89 and compute_120, for
+        # the wrf_461, gsd_41 (with and without MYNN_COLUMN_MASS), v6.1, fast
+        # and ArWen+ forms; with it only mynn_tendencies_columns (and ArWen+'s
+        # repair fallback) moves
+        # (tools/kernel_ptx_identity/receipts/mynn-fill-heat-once-my3-default.json).
+        # Reading: tests/test_mynn_fill_heat_once.py.  Previously 29715094/fcd2342f.
+        'eb64bd554f761c95e05b7a9f0a8643e3134c075cd4974dafad45f96109807431',
+        'be6497c7a130b11789f9e13edcf089cc13d40eff485dd52241598011ab3f8337'),
     'mynn_surface': (
         # Re-pinned by the cat6 fix, 2026-11-02: 51bb93111ee (export hygiene)
         # rewrote comments only in glibc_flt32.cuh, flt32_expf_fma.cuh, kf.cu,

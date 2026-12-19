@@ -178,12 +178,17 @@ class StreamedChildReconstruction:
         gc.collect()
         return {"tile_owner_closed": True, "state": released}
 
-    def initialize(self, new_dc, parent_node):
+    def initialize(self, new_dc, parent_node, *, new_placement=False):
         import cupy as cp
+        from gpuwm.core.nest_relocation import new_placement_initializer
         from gpuwm.ingest.reconstruction_store import ReconstructionReservation, store_from_reconstruction
         parent = canonical_parent_node(parent_node)
         footprint = self.initializer.prepare_footprint(new_dc, parent)
         prepare = self.preparer.prepare_windows(new_dc, parent, footprint)
+        # A move with no overlap builds each slab by the initializer's
+        # nest-birth form (relocate_child's new placement).
+        build = (new_placement_initializer(self.initializer) if new_placement
+                 else self.initializer)
         if self.reservation is None:
             self.reservation = ReconstructionReservation(self.device_budget_bytes)
         decision = self.stream.decision
@@ -191,7 +196,7 @@ class StreamedChildReconstruction:
         rows = (max(1, min(int(new_dc.run.ny), cells//int(new_dc.run.nx)))
                 if self.rows_per_slab is None else int(self.rows_per_slab))
         self.bundle = store_from_reconstruction(
-            lambda dc, node, **kw: self.initializer(dc, node, footprint=footprint, **kw),
+            lambda dc, node, **kw: build(dc, node, footprint=footprint, **kw),
             new_dc, parent, rows_per_slab=rows,
             device_budget_bytes=self.device_budget_bytes, host_budget_bytes=self.host_budget_bytes,
             prepare=prepare, reservation=self.reservation)

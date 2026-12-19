@@ -134,7 +134,8 @@ MOVED = {
     # reads it, so moving it means running that PBL.  ML1 (the BouLac length
     # sign) is read by the same PBL and is echoed with it.
     "mynn_fixes_v61": (dict(bl_pbl_physics=5, sf_sfclay_physics=5),
-                       {"mynn_fixes_v61", "mynn_boulac_down_sign"}),
+                       {"mynn_fixes_v61", "mynn_boulac_down_sign",
+                        "mynn_fill_heat_once"}),
     # ML1's second key (3.0.3): on by default, echoed only where the BouLac
     # (8) or k-epsilon (17) PBL reads it.
     "pbl_boulac_down_sign": (dict(bl_pbl_physics=8, sf_sfclay_physics=1),
@@ -144,7 +145,12 @@ MOVED = {
     "mynn_column_mass": (dict(bl_pbl_physics=5, sf_sfclay_physics=5,
                               bl_mynn_version="gsd_41"),
                          {"mynn_column_mass", "mynn_boulac_down_sign",
-                          "bl_mynn_version"}),
+                          "mynn_fill_heat_once", "bl_mynn_version"}),
+    # MY3 (3.0.18): on by default, echoed only under a MYNN generation that
+    # reads it (wrf_461 and gsd_41), with the other keys that PBL reads.
+    "mynn_fill_heat_once": (dict(bl_pbl_physics=5, sf_sfclay_physics=5),
+                            {"mynn_fixes_v61", "mynn_boulac_down_sign",
+                             "mynn_fill_heat_once"}),
     "cycling": (dict(bl_mynn_version="gsd_41", cycling=True),
                 {"bl_mynn_version", "cycling"}),
     "diff_6th_form": (dict(diff_6th_form="noaa_wrf39", diff_6th_factor2=0.04),
@@ -190,6 +196,8 @@ DEFAULT_OFF = frozenset({
     "rain_mix6_off",
     # Theta relaxed on inflow cells only (experimental): off is absent.
     "relax_theta_inflow_only",
+    # The isobaric ground floor (experimental), off as in every earlier header.
+    "vinterp_ground_floor",
     # 3.0.2: the boundary hydrometeor envelope at 25 km, the constant every
     # earlier run served with, is absent as in a header written before the
     # key (checkpoint_identity).
@@ -339,6 +347,8 @@ DEFAULT_OFF = frozenset({
     "pbl_boulac_down_sign",
     # 3.0.16 MY2 (MYNN column water): read by MYNN only, so absent here.
     "mynn_column_mass",
+    # 3.0.18 MY3 (MYNN repair fill heat): read by MYNN only, so absent here.
+    "mynn_fill_heat_once",
     # 2.9.7 tc/nest: the nest accumulation archive is echoed only on a nested
     # domain with the archive on (restart._drop_inert_nest_archive); this
     # fixture is not nested, so it is absent, as in a 2.9.6 header.

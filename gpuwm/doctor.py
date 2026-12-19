@@ -1206,6 +1206,54 @@ def _cupy_import_failure_remedy(evidence: str,
     ]), headers_action
 
 
+#: Reads the kernel compiler's identity (gpuwm.kernel_aot.compiler_identity) out of process: the NVRTC library is
+#: loaded, no device is touched and nothing compiles.
+_KERNEL_COMPILER_PROBE = r"""
+import json
+try:
+    import cupy
+except Exception as error:
+    print(json.dumps({"cupy": repr(error)}))
+    raise SystemExit
+try:
+    from gpuwm.kernel_aot import compiler_identity
+    identity = compiler_identity()
+except Exception as error:
+    print(json.dumps({"error": f"{type(error).__name__}: {error}", "cupy_version": str(cupy.__version__)}))
+    raise SystemExit
+print(json.dumps({"identity": {key: identity.get(key) for key in ("cupy_package", "nvrtc_package", "cache_key")}}))
+"""
+
+
+def _kernel_compiler_check() -> Check:
+    """Can gpuwm name the kernel compiler this install has (gpuwm.kernel_aot.compiler_identity)?
+
+    THE BREAKAGE THIS NAMES (17 Dec 2026): CuPy 14.3.0 removed the private function gpuwm read CuPy's header key
+    from.  A fresh install that took it could not name its compiler, used none of the prebuilt kernel images and
+    compiled every kernel at its first run (start state 153 s on an RTX 5090); only a warning deep in the run said
+    why.  The identity is what the images are matched by, so an install where it cannot be read fails here by name.
+    """
+    name = "kernel compiler identity"
+    result = _json_probe(_KERNEL_COMPILER_PROBE)
+    if "cupy" in result:
+        return Check(name, "info", f"not judged -- kernels compile through cupy, which is unavailable here "
+                     f"({_short(str(result['cupy']), 96)})", brief="needs cupy", blocking=False)
+    identity = result.get("identity")
+    if isinstance(identity, dict):
+        words = ", ".join(str(identity[key]) for key in ("cupy_package", "nvrtc_package") if identity.get(key))
+        return Check(name, "verified", f"read out of process ({words}; CuPy header key {identity.get('cache_key')}); "
+                     "the prebuilt kernel images are matched by it", brief=words or "read")
+    error = result.get("error") or result.get("probe") or "no answer"
+    return Check(
+        name, "missing",
+        f"gpuwm cannot name this install's kernel compiler (CuPy {result.get('cupy_version', '?')}): "
+        f"{_short(str(error), 160)}. No prebuilt kernel image matches without it, so every kernel compiles at "
+        "the first run",
+        "# install a CuPy this gpuwm release names its images for, or the gpuwm release that knows this one\n"
+        "pip install --upgrade gpuwm",
+        action="pip install --upgrade gpuwm", brief=_short(str(error), 64), severity=SEVERITY_BROKEN)
+
+
 def _cuda_headers_check(*, reuse_bound=False) -> Check:
     """Can CuPy compile and run here, and which measured stage failed?
 
@@ -7581,6 +7629,7 @@ def _collect_checks(sources: tuple[str, ...] | None = None,
     # three fail in: a wheel that will not load, then a wheel that
     # loads but cannot compile, then a compile that cannot factor.
     checks.append(_cuda_headers_check())
+    checks.append(_kernel_compiler_check())
     checks.append(_matrix_eigensolver_check())
     # Beside the extras, because they are the same question asked of a
     # different feature: can this install actually run the thing its

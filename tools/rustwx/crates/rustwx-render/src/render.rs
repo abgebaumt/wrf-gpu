@@ -2366,7 +2366,8 @@ fn overlay_frame_padding_px(opts: &RenderOpts, layout: &Layout) -> u32 {
     for contour in &opts.contours {
         let line_width = contour
             .width
-            .max(contour.major_width.unwrap_or(contour.width));
+            .max(contour.major_width.unwrap_or(contour.width))
+            .saturating_add(contour.rules.map_or(0, |rules| rules.casing_px.saturating_mul(2)));
         let label_padding = if contour.labels {
             text::regular_line_height(1).saturating_add(8)
         } else {
@@ -2477,6 +2478,12 @@ fn scale_render_opts_for_supersample(opts: &RenderOpts, factor: u32) -> RenderOp
         contour.major_width = contour
             .major_width
             .map(|width| width.max(1).saturating_mul(factor));
+        if let Some(rules) = contour.rules.as_mut() {
+            rules.casing_px = rules.casing_px.saturating_mul(factor);
+            rules.min_ring_px = rules.min_ring_px.saturating_mul(factor);
+            rules.wide_widths = (rules.wide_widths.0.saturating_mul(factor), rules.wide_widths.1.saturating_mul(factor));
+            rules.min_gap_px = rules.min_gap_px.saturating_mul(factor);
+        }
     }
     for barb in &mut scaled.barbs {
         barb.width = barb.width.max(1).saturating_mul(factor);
@@ -3581,14 +3588,32 @@ fn maybe_place_contour_label(
     if !label_state.can_try_at(center) {
         return;
     }
+    if place_contour_label_at(layout, overlay.color, &text::format_tick(level), false, center, label_placer, clip_mask) {
+        label_state.record(center);
+    }
+}
 
-    let label = text::format_tick(level);
+/// Hold a contour's label with its middle at `center` (map pixels), where its
+/// whole box is on the map, inside the clip and clear of the labels already
+/// held; whether it was.  `as_drawn` measures the box in the bold face it is
+/// drawn in, halo included: the regular face's narrower box lets a label run
+/// over the map's frame.
+fn place_contour_label_at(
+    layout: &Layout,
+    color: Rgba,
+    label: &str,
+    as_drawn: bool,
+    center: (f64, f64),
+    label_placer: &mut ContourLabelPlacer,
+    clip_mask: Option<&RgbaImage>,
+) -> bool {
     let label_scale = contour_label_scale(layout);
     let label_size_factor = contour_label_size_factor(layout);
-    let label_w = text::text_width_with_factor(&label, label_scale, label_size_factor) as i32;
+    let label_w = measure_text_width_with_factor(label, label_scale, label_size_factor, as_drawn) as i32;
+    let edge = if as_drawn { contour_label_halo_width(layout) as i32 } else { 0 };
     let label_h = text::regular_line_height_with_factor(label_scale, label_size_factor) as i32;
     if label_w <= 0 || label_h <= 0 {
-        return;
+        return false;
     }
 
     let tx = (layout.map_x as f64 + center.0) as i32 - label_w / 2;
@@ -3600,10 +3625,10 @@ fn maybe_place_contour_label(
         max_y: ty.saturating_add(label_h),
     };
     let map_rect = LabelRect {
-        min_x: layout.map_x as i32 + 2,
-        max_x: layout.map_x as i32 + layout.map_w as i32 - 3,
-        min_y: layout.map_y as i32 + 2,
-        max_y: layout.map_y as i32 + layout.map_h as i32 - 3,
+        min_x: layout.map_x as i32 + 2 + edge,
+        max_x: layout.map_x as i32 + layout.map_w as i32 - 3 - edge,
+        min_y: layout.map_y as i32 + 2 + edge,
+        max_y: layout.map_y as i32 + layout.map_h as i32 - 3 - edge,
     };
     if rect.min_x < map_rect.min_x
         || rect.max_x > map_rect.max_x
@@ -3612,15 +3637,12 @@ fn maybe_place_contour_label(
         || !label_rect_inside_clip_mask(layout, rect, contour_label_halo_width(layout), clip_mask)
         || !label_placer.can_place(rect)
     {
-        return;
+        return false;
     }
 
-    let label_color = Rgba {
-        a: 255,
-        ..overlay.color
-    };
+    let label_color = Rgba { a: 255, ..color };
     label_placer.push(DeferredContourLabel {
-        text: label,
+        text: label.to_string(),
         x: tx,
         y: ty,
         color: label_color,
@@ -3630,7 +3652,7 @@ fn maybe_place_contour_label(
         size_factor: label_size_factor,
         bold: true,
     });
-    label_state.record(center);
+    true
 }
 
 /// The shortest segment a contour label may sit on.  Two pixels keeps a
@@ -3708,11 +3730,17 @@ fn contour_label_halo_width(layout: &Layout) -> u32 {
 }
 
 fn contour_level_width(overlay: &ContourOverlay, level_index: usize) -> u32 {
-    let is_major = overlay
-        .major_every
+    contour_level_width_every(overlay, overlay.major_every, level_index)
+}
+
+fn contour_level_is_major(major_every: Option<usize>, level_index: usize) -> bool {
+    major_every
         .filter(|every| *every > 0)
-        .is_some_and(|every| level_index % every == 0);
-    if is_major {
+        .is_some_and(|every| level_index % every == 0)
+}
+
+fn contour_level_width_every(overlay: &ContourOverlay, major_every: Option<usize>, level_index: usize) -> u32 {
+    if contour_level_is_major(major_every, level_index) {
         overlay
             .major_width
             .unwrap_or_else(|| overlay.width.saturating_add(1))
@@ -3722,6 +3750,19 @@ fn contour_level_width(overlay: &ContourOverlay, level_index: usize) -> u32 {
     }
 }
 
+/// The map box's pixels on the canvas (left, top, right, bottom; all four drawn).
+fn map_box(layout: &Layout) -> (i32, i32, i32, i32) {
+    (
+        layout.map_x as i32,
+        layout.map_y as i32,
+        (layout.map_x + layout.map_w) as i32 - 1,
+        (layout.map_y + layout.map_h) as i32 - 1,
+    )
+}
+
+/// One contour piece, kept inside `clip` (`map_box`). THE BREAKAGE THIS PREVENTS (19 Dec 2026): on a zoomed map
+/// (`--bounds`) the grid cells at the edge reach past the view, and the isobars of every sea-level pressure and 2 m
+/// temperature map ran up to a cell's width over the frame into the margin and the colour bar.
 fn draw_contour_stroke(
     img: &mut RgbaImage,
     x0: f64,
@@ -3731,9 +3772,10 @@ fn draw_contour_stroke(
     color: Rgba,
     width: u32,
     pattern: crate::request::ContourLinePattern,
+    clip: (i32, i32, i32, i32),
 ) {
     if !matches!(pattern, crate::request::ContourLinePattern::Dashed) {
-        draw::draw_line_aa_width(img, x0, y0, x1, y1, color, width);
+        draw::draw_line_aa_width_in(img, (x0, y0), (x1, y1), color, width, clip);
         return;
     }
 
@@ -3749,21 +3791,20 @@ fn draw_contour_stroke(
     let phase = (x0 * dx + y0 * dy).rem_euclid(period);
     let mut offset = if phase < dash {
         let end = (dash - phase).min(len);
-        draw::draw_line_aa_width(img, x0, y0, x0 + dx * end, y0 + dy * end, color, width);
+        draw::draw_line_aa_width_in(img, (x0, y0), (x0 + dx * end, y0 + dy * end), color, width, clip);
         end + gap
     } else {
         period - phase
     };
     while offset < len {
         let end = (offset + dash).min(len);
-        draw::draw_line_aa_width(
+        draw::draw_line_aa_width_in(
             img,
-            x0 + dx * offset,
-            y0 + dy * offset,
-            x0 + dx * end,
-            y0 + dy * end,
+            (x0 + dx * offset, y0 + dy * offset),
+            (x0 + dx * end, y0 + dy * end),
             color,
             width,
+            clip,
         );
         offset += period;
     }
@@ -3802,6 +3843,7 @@ fn draw_contour_segments(
             overlay.color,
             contour_level_width(overlay, level_index),
             overlay.pattern,
+            map_box(layout),
         );
         maybe_place_contour_label(
             layout,
@@ -3824,7 +3866,17 @@ fn build_contour_buckets(
     pixel_points: Option<&[Option<(f32, f32)>]>,
     cell_step: usize,
 ) -> Vec<Vec<u32>> {
-    let n_levels = overlay.levels.len();
+    build_contour_buckets_at(overlay, &overlay.levels, pixel_points, cell_step)
+}
+
+/// The grid cells each of `levels` (sorted, finite) crosses.
+fn build_contour_buckets_at(
+    overlay: &ContourOverlay,
+    levels: &[f64],
+    pixel_points: Option<&[Option<(f32, f32)>]>,
+    cell_step: usize,
+) -> Vec<Vec<u32>> {
+    let n_levels = levels.len();
     let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); n_levels];
     if n_levels == 0 {
         return buckets;
@@ -3867,8 +3919,8 @@ fn build_contour_buckets(
                     continue;
                 };
 
-                let lo = lower_bound(&overlay.levels, min_v);
-                let hi = upper_bound(&overlay.levels, max_v);
+                let lo = lower_bound(levels, min_v);
+                let hi = upper_bound(levels, max_v);
                 if lo >= hi {
                     continue;
                 }
@@ -4023,6 +4075,9 @@ fn draw_contours(
 
     let cell_step = contour_render_cell_step(overlay, layout);
     if levels_are_sorted_finite(&overlay.levels) && overlay.data.len() <= u32::MAX as usize {
+        if let Some(rules) = overlay.rules {
+            return draw_ruled_contours(img, layout, overlay, rules, pixel_points, clip_mask, label_placer, cell_step);
+        }
         draw_contours_bucketed(
             img,
             layout,
@@ -4042,6 +4097,437 @@ fn draw_contours(
             label_placer,
             cell_step,
         )
+    }
+}
+
+/// A level counts as a line in view when what is seen of it is at least this
+/// share of the map's shorter side: a line that only nicks a corner is not one.
+const CONTOUR_IN_VIEW_SHARE: f64 = 0.1;
+
+/// One piece of a contour line in view, its ends in map pixels.
+struct ContourPiece {
+    level_index: usize,
+    a: (f64, f64),
+    b: (f64, f64),
+    cell_extent_px: f64,
+}
+
+impl ContourPiece {
+    fn center(&self) -> (f64, f64) {
+        ((self.a.0 + self.b.0) * 0.5, (self.a.1 + self.b.1) * 0.5)
+    }
+
+    fn length(&self) -> f64 {
+        (self.b.0 - self.a.0).hypot(self.b.1 - self.a.1)
+    }
+}
+
+/// The kilometres of ground the map's shorter side shows, from the middle value of `spans_km` per pixel: the grid and
+/// the view alone, so the same for every hour of a run.
+fn view_short_side_km(layout: &Layout, overlay: &ContourOverlay, pixel_points: Option<&[Option<(f32, f32)>]>) -> Option<f64> {
+    let (w, h) = (layout.map_w as f64, layout.map_h as f64);
+    let at = |k: usize| match pixel_points {
+        Some(points) => points[k].map(|p| (f64::from(p.0), f64::from(p.1))),
+        None => Some(grid_to_pixel((k % overlay.nx) as f64, (k / overlay.nx) as f64, overlay.nx, overlay.ny, layout)),
+    };
+    let mut scales: Vec<f64> = overlay
+        .spans_km
+        .iter()
+        .filter_map(|&(a, b, km)| {
+            let (a, b) = (at(a)?, at(b)?);
+            let px = point_distance(a, b);
+            (px > 0.0 && a.0 >= 0.0 && a.1 >= 0.0 && a.0 <= w && a.1 <= h).then_some(km / px)
+        })
+        .collect();
+    scales.sort_by(f64::total_cmp);
+    scales.get(scales.len() / 2).map(|km_per_px| km_per_px * w.min(h))
+}
+
+/// The levels a map draws under `rules`, their major spacing, and whether it is a wide map. The field is not read.
+fn ruled_levels(
+    layout: &Layout,
+    overlay: &ContourOverlay,
+    rules: crate::request::ContourRules,
+    pixel_points: Option<&[Option<(f32, f32)>]>,
+) -> (Vec<f64>, Option<usize>, bool) {
+    let view_km = view_short_side_km(layout, overlay, pixel_points);
+    let wide = rules.wide_from_km > 0 && view_km.is_some_and(|km| km >= f64::from(rules.wide_from_km));
+    let mut levels = overlay.levels.clone();
+    let mut major_every = overlay.major_every;
+    if wide {
+        levels = levels.into_iter().step_by(rules.wide_every.max(1)).collect();
+    }
+    for below in rules.halve_below_km {
+        if view_km.is_some_and(|km| km < f64::from(below)) {
+            levels = halved_levels(&levels);
+            // A halved level sits between two of the layer's own: the same lines stay the major ones.
+            major_every = Some(major_every.filter(|every| *every > 0).unwrap_or(1).saturating_mul(2));
+        }
+    }
+    (levels, major_every, wide)
+}
+
+/// Where the lines of four levels or more stand closer than `gap_px`, keep every second level's, or every fourth's, up
+/// to every sixteenth's. The closeness is the ink of the neighbourhood, about ten gaps across, so a line stops where
+/// its neighbours crowd it; a line neither breaks for a few pixels nor leaves a few behind.
+fn thin_packed_lines(layout: &Layout, pieces: &mut Vec<ContourPiece>, gap_px: f64) {
+    if !(gap_px > 0.0) || pieces.is_empty() {
+        return;
+    }
+    let side = 2.0 * gap_px;
+    let (nx, ny) = (
+        (layout.map_w as f64 / side).ceil().max(1.0) as usize,
+        (layout.map_h as f64 / side).ceil().max(1.0) as usize,
+    );
+    let block = |p: (f64, f64)| (((p.0 / side).max(0.0) as usize).min(nx - 1), ((p.1 / side).max(0.0) as usize).min(ny - 1));
+    let mut ink = vec![0.0f64; nx * ny];
+    let mut levels = vec![0u128; nx * ny];
+    for piece in pieces.iter() {
+        let (i, j) = block(piece.center());
+        ink[j * nx + i] += piece.length();
+        levels[j * nx + i] |= 1u128 << (piece.level_index % 128);
+    }
+    // Lines per pixel about each block, where enough levels meet to crowd each other.
+    const WEIGHTS: [f64; 5] = [1.0, 4.0, 6.0, 4.0, 1.0];
+    let mut close = vec![0.0f64; nx * ny];
+    for j in 0..ny {
+        for i in 0..nx {
+            let (mut length, mut weight, mut seen) = (0.0, 0.0, 0u128);
+            for jj in j.saturating_sub(2)..=(j + 2).min(ny - 1) {
+                for ii in i.saturating_sub(2)..=(i + 2).min(nx - 1) {
+                    let w = WEIGHTS[jj + 2 - j] * WEIGHTS[ii + 2 - i];
+                    length += w * ink[jj * nx + ii];
+                    weight += w;
+                    seen |= levels[jj * nx + ii];
+                }
+            }
+            if seen.count_ones() >= 4 {
+                close[j * nx + i] = length / (weight * side * side);
+            }
+        }
+    }
+    let at = |p: (f64, f64)| {
+        let (x, y) = ((p.0 / side - 0.5).clamp(0.0, (nx - 1) as f64), (p.1 / side - 0.5).clamp(0.0, (ny - 1) as f64));
+        let (i, j) = (x as usize, y as usize);
+        let (fx, fy) = (x - i as f64, y - j as f64);
+        let (i1, j1) = ((i + 1).min(nx - 1), (j + 1).min(ny - 1));
+        (close[j * nx + i] * (1.0 - fx) + close[j * nx + i1] * fx) * (1.0 - fy)
+            + (close[j1 * nx + i] * (1.0 - fx) + close[j1 * nx + i1] * fx) * fy
+    };
+    let mut kept: Vec<bool> = pieces
+        .iter()
+        .map(|piece| {
+            let lines_per_px = at(piece.center());
+            let mut every = 1usize;
+            while every < 16 && lines_per_px * gap_px > every as f64 {
+                every *= 2;
+            }
+            piece.level_index % every == 0
+        })
+        .collect();
+    if kept.iter().all(|kept| *kept) {
+        return;
+    }
+    flip_short_runs(pieces, &mut kept, 10.0 * gap_px);
+    let mut kept = kept.into_iter();
+    pieces.retain(|_| kept.next().unwrap_or(true));
+}
+
+/// Keep each dropped run of a line shorter than `least_px` between kept ones, then drop each kept run as short that
+/// touches a dropped one.
+fn flip_short_runs(pieces: &[ContourPiece], kept: &mut [bool], least_px: f64) {
+    fn root(parent: &mut [usize], mut k: usize) -> usize {
+        while parent[k] != k {
+            parent[k] = parent[parent[k]];
+            k = parent[k];
+        }
+        k
+    }
+    // Two cells give the crossing of their shared edge to a rounding error.
+    let end = |level: usize, p: (f64, f64)| (level, (p.0 * 8.0).round() as i64, (p.1 * 8.0).round() as i64);
+    for run_of in [false, true] {
+        let mut parent: Vec<usize> = (0..pieces.len()).collect();
+        let mut first: HashMap<(usize, i64, i64), usize> = HashMap::new();
+        let mut others: std::collections::HashSet<(usize, i64, i64)> = std::collections::HashSet::new();
+        for (k, piece) in pieces.iter().enumerate() {
+            for p in [piece.a, piece.b] {
+                let key = end(piece.level_index, p);
+                if kept[k] != run_of {
+                    others.insert(key);
+                } else if let Some(&other) = first.get(&key) {
+                    let (a, b) = (root(&mut parent, other), root(&mut parent, k));
+                    parent[a] = b;
+                } else {
+                    first.insert(key, k);
+                }
+            }
+        }
+        let mut length = vec![0.0f64; pieces.len()];
+        let mut touches = vec![false; pieces.len()];
+        for (k, piece) in pieces.iter().enumerate().filter(|(k, _)| kept[*k] == run_of) {
+            let run = root(&mut parent, k);
+            length[run] += piece.length();
+            touches[run] |= [piece.a, piece.b].iter().any(|p| others.contains(&end(piece.level_index, *p)));
+        }
+        let short: Vec<usize> = (0..pieces.len())
+            .filter(|k| kept[*k] == run_of)
+            .filter(|k| {
+                let run = root(&mut parent, *k);
+                touches[run] && length[run] < least_px
+            })
+            .collect();
+        for k in short {
+            kept[k] = !run_of;
+        }
+    }
+}
+
+/// Which of a level's crossed cells (grid indices, ascending) belong to a closed ring smaller than `least_px` both
+/// ways. One that reaches the grid's edge is no ring.
+fn small_ring_cells(overlay: &ContourOverlay, cells: &[u32], boxes: &[Option<[f64; 4]>], cell_step: usize, least_px: f64) -> Vec<bool> {
+    fn root(parent: &mut [usize], mut k: usize) -> usize {
+        while parent[k] != k {
+            parent[k] = parent[parent[k]];
+            k = parent[k];
+        }
+        k
+    }
+    let nx = overlay.nx;
+    let mut parent: Vec<usize> = (0..cells.len()).collect();
+    for (k, &cell) in cells.iter().enumerate() {
+        // A line goes from cell to cell across a shared side: the one to the left and the one a row before.
+        let cell = cell as usize;
+        let left = (cell % nx >= cell_step).then(|| cell - cell_step);
+        for before in [left, cell.checked_sub(cell_step * nx)].into_iter().flatten() {
+            if let Ok(other) = cells[..k].binary_search(&(before as u32)) {
+                let (a, b) = (root(&mut parent, k), root(&mut parent, other));
+                parent[a] = b;
+            }
+        }
+    }
+    let mut spans = vec![[f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY]; cells.len()];
+    let mut open = vec![false; cells.len()];
+    for (k, &cell) in cells.iter().enumerate() {
+        let r = root(&mut parent, k);
+        let (i, j) = (cell as usize % nx, cell as usize / nx);
+        open[r] |= i == 0 || j == 0 || i + 2 * cell_step >= nx || j + 2 * cell_step >= overlay.ny;
+        if let Some(b) = boxes[k] {
+            spans[r] = [spans[r][0].min(b[0]), spans[r][1].min(b[1]), spans[r][2].max(b[2]), spans[r][3].max(b[3])];
+        }
+    }
+    (0..cells.len())
+        .map(|k| {
+            let r = root(&mut parent, k);
+            !open[r] && spans[r][2] - spans[r][0] < least_px && spans[r][3] - spans[r][1] < least_px
+        })
+        .collect()
+}
+
+/// The pieces of `levels`' lines that are in view, level by level, without the rings too small to read.
+fn contour_pieces_in_view(
+    layout: &Layout,
+    overlay: &ContourOverlay,
+    levels: &[f64],
+    least_ring_px: f64,
+    pixel_points: Option<&[Option<(f32, f32)>]>,
+    clip_mask: Option<&RgbaImage>,
+    cell_step: usize,
+) -> Vec<ContourPiece> {
+    let (w, h) = (layout.map_w as f64, layout.map_h as f64);
+    let on_map = |p: (f64, f64)| p.0 >= 0.0 && p.1 >= 0.0 && p.0 <= w && p.1 <= h;
+    let mut pieces = Vec::new();
+    let buckets = build_contour_buckets_at(overlay, levels, pixel_points, cell_step);
+    for (level_index, (&level, cells)) in levels.iter().zip(&buckets).enumerate() {
+        let crossings: Vec<_> = cells
+            .iter()
+            .map(|&base| contour_cell_intersections(layout, overlay, pixel_points, base as usize, cell_step, level))
+            .collect();
+        let boxes: Vec<Option<[f64; 4]>> = crossings
+            .iter()
+            .map(|crossing| {
+                crossing.as_ref().map(|(pts, count, _)| {
+                    pts[..*count].iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |b, p| {
+                        [b[0].min(p.0), b[1].min(p.1), b[2].max(p.0), b[3].max(p.1)]
+                    })
+                })
+            })
+            .collect();
+        let small = small_ring_cells(overlay, cells, &boxes, cell_step, least_ring_px);
+        for (crossing, small) in crossings.into_iter().zip(small) {
+            let Some((pts, count, cell_extent_px)) = crossing.filter(|_| !small) else {
+                continue;
+            };
+            let ends: &[(usize, usize)] = if count == 4 { &[(0, 1), (2, 3)] } else { &[(0, 1)] };
+            for &(i, j) in ends {
+                let (a, b) = (pts[i], pts[j]);
+                if (on_map(a) || on_map(b))
+                    && clip_mask.is_none_or(|mask| segment_intersects_mask(mask, a.0, a.1, b.0, b.1))
+                {
+                    pieces.push(ContourPiece { level_index, a, b, cell_extent_px });
+                }
+            }
+        }
+    }
+    pieces
+}
+
+/// How many levels show as a line among `pieces` ([`CONTOUR_IN_VIEW_SHARE`]).
+fn contour_lines_in_view(layout: &Layout, levels: usize, pieces: &[ContourPiece]) -> usize {
+    let mut seen = vec![0.0f64; levels];
+    for piece in pieces {
+        seen[piece.level_index] += piece.length();
+    }
+    let least = CONTOUR_IN_VIEW_SHARE * layout.map_w.min(layout.map_h) as f64;
+    seen.into_iter().filter(|length| *length >= least).count()
+}
+
+/// Draw a contour layer that has [`crate::request::ContourRules`]: the
+/// interval the view gives, every line's casing under every line, and the
+/// labels.
+#[allow(clippy::too_many_arguments)]
+fn draw_ruled_contours(
+    img: &mut RgbaImage,
+    layout: &Layout,
+    overlay: &ContourOverlay,
+    rules: crate::request::ContourRules,
+    pixel_points: Option<&[Option<(f32, f32)>]>,
+    clip_mask: Option<&RgbaImage>,
+    label_placer: &mut ContourLabelPlacer,
+    cell_step: usize,
+) -> ContourDrawTiming {
+    let start = Instant::now();
+    let (levels, major_every, wide) = ruled_levels(layout, overlay, rules, pixel_points);
+    let least_ring_px = f64::from(rules.min_ring_px);
+    let mut pieces = contour_pieces_in_view(layout, overlay, &levels, least_ring_px, pixel_points, clip_mask, cell_step);
+    if !wide {
+        thin_packed_lines(layout, &mut pieces, f64::from(rules.min_gap_px));
+    }
+    let lines = contour_lines_in_view(layout, levels.len(), &pieces);
+    let mut timing = ContourDrawTiming::default();
+    timing.bucket_ms = start.elapsed().as_millis();
+    timing.segment_count = pieces.len() as u64;
+
+    let map = map_box(layout);
+    let mut stroke = |piece: &ContourPiece, color: Rgba, width: u32| {
+        let (ox, oy) = (layout.map_x as f64, layout.map_y as f64);
+        draw::draw_line_aa_width_in(
+            img,
+            (ox + piece.a.0, oy + piece.a.1),
+            (ox + piece.b.0, oy + piece.b.1),
+            color,
+            width,
+            map,
+        );
+    };
+    let width_of = |major_every: Option<usize>, level_index: usize| {
+        match (wide, contour_level_is_major(major_every, level_index)) {
+            (false, _) => contour_level_width_every(overlay, major_every, level_index),
+            (true, false) => rules.wide_widths.0.max(1),
+            (true, true) => rules.wide_widths.1.max(1),
+        }
+    };
+    // Every casing before every line: a line is never cut by its neighbour's casing.
+    if rules.casing_px > 0 && !wide {
+        let casing = Rgba { a: 255, ..layout.halo };
+        for piece in &pieces {
+            let width = width_of(major_every, piece.level_index);
+            stroke(piece, casing, width.saturating_add(rules.casing_px.saturating_mul(2)));
+        }
+    }
+    let ink = Rgba { a: 255, ..overlay.color };
+    for piece in &pieces {
+        stroke(piece, ink, width_of(major_every, piece.level_index));
+    }
+
+    if overlay.labels {
+        let label_every = if lines <= rules.label_all_up_to { 1 } else { major_every.unwrap_or(1).max(1) };
+        place_ruled_labels(layout, overlay.color, &levels, label_every, rules, &mut pieces, label_placer, clip_mask);
+    }
+    timing
+}
+
+/// `levels` with a level halfway between each two.
+fn halved_levels(levels: &[f64]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(levels.len().saturating_mul(2));
+    for (index, &level) in levels.iter().enumerate() {
+        if index > 0 {
+            out.push((levels[index - 1] + level) * 0.5);
+        }
+        out.push(level);
+    }
+    out
+}
+
+/// The labels of a layer drawn under rules: each labelled level's first label
+/// near the middle of what is seen of its line, further ones (as many and as
+/// far apart as [`mark_rules`] gives) toward its ends.  Where none of that
+/// finds room, one label is set as near to a line as it fits.
+#[allow(clippy::too_many_arguments)]
+fn place_ruled_labels(
+    layout: &Layout,
+    color: Rgba,
+    levels: &[f64],
+    label_every: usize,
+    rules: crate::request::ContourRules,
+    pieces: &mut [ContourPiece],
+    label_placer: &mut ContourLabelPlacer,
+    clip_mask: Option<&RgbaImage>,
+) {
+    const ALONG: [f64; 3] = [0.5, 1.0 / 6.0, 5.0 / 6.0];
+    // As one set, so that a quarter step says 80.25 and not 80.2.
+    let texts = text::format_tick_labels(levels);
+    let mut placed = 0usize;
+    for level_pieces in pieces.chunk_by_mut(|a, b| a.level_index == b.level_index) {
+        let level_index = level_pieces[0].level_index;
+        if level_index % label_every != 0 {
+            continue;
+        }
+        // Along the line as the map shows it: across for a line that runs mostly across, down for one that runs down.
+        let span = |axis: fn((f64, f64)) -> f64| {
+            let (lo, hi) = level_pieces
+                .iter()
+                .map(|piece| axis(piece.center()))
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
+            hi - lo
+        };
+        let axis: fn((f64, f64)) -> f64 = if span(|p| p.0) >= span(|p| p.1) { |p| p.0 } else { |p| p.1 };
+        level_pieces.sort_by(|a, b| axis(a.center()).total_cmp(&axis(b.center())));
+        let count = level_pieces.len();
+        let mut state = ContourLevelLabelState::new(true, layout);
+        for along in ALONG {
+            let from = ((count as f64 * along) as usize).min(count - 1);
+            // Outward from that place, a sixth of the line each way.
+            let found = (0..=count / 6 + 1)
+                .flat_map(|step| [from.checked_sub(step), from.checked_add(step).filter(|at| *at < count)])
+                .flatten()
+                .find(|at| {
+                    let piece = &level_pieces[*at];
+                    let center = piece.center();
+                    piece.length() > contour_label_min_segment_px(piece.cell_extent_px)
+                        && state.can_try_at(center)
+                        && place_contour_label_at(layout, color, &texts[level_index], true, center, label_placer, clip_mask)
+                });
+            if let Some(at) = found {
+                state.record(level_pieces[at].center());
+                placed += 1;
+            }
+        }
+    }
+    if placed > 0 || !rules.always_label || pieces.is_empty() {
+        return;
+    }
+    // No label fitted on a line: the least move toward the middle of the map that gives one room.
+    let middle = (layout.map_w as f64 * 0.5, layout.map_h as f64 * 0.5);
+    let every = (pieces.len() / 200).max(1);
+    for step in 0..=20 {
+        let move_by = step as f64 / 20.0;
+        for piece in pieces.iter().step_by(every) {
+            let at = piece.center();
+            let center = (at.0 + (middle.0 - at.0) * move_by, at.1 + (middle.1 - at.1) * move_by);
+            if place_contour_label_at(layout, color, &texts[piece.level_index], true, center, label_placer, clip_mask) {
+                return;
+            }
+        }
     }
 }
 
@@ -4997,14 +5483,15 @@ fn draw_barbs(
                     Some(vector) => vector, None => continue,
                 }
             } else { (overlay.u[idx] as f64, overlay.v[idx] as f64) };
+            let southern = overlay.latitude_deg.as_ref().and_then(|lat| lat.get(idx)).is_some_and(|lat| *lat < 0.0);
             // The whole glyph, not only its anchor, inside the drawn domain: the anchor test above
             // let a shaft and its feathers cross the edge of the masked or projected domain.
             if [clip_mask, footprint_mask].into_iter().flatten().any(|mask| {
-                !barb_glyph_inside_mask(mask, local_x, local_y, u, v, overlay.length_px, overlay.direction_arrows)
+                !barb_glyph_inside_mask(mask, local_x, local_y, u, v, overlay.length_px, overlay.direction_arrows, southern)
             }) {
                 continue;
             }
-            draw_wind_barb_with_halo(img, overlay, x, y, u, v);
+            draw_wind_barb_with_halo(img, overlay, x, y, u, v, southern);
         }
     }
 }
@@ -5073,6 +5560,7 @@ fn draw_wind_barb_with_halo(
     y: f64,
     u: f64,
     v: f64,
+    southern: bool,
 ) {
     if overlay.direction_arrows {
         let speed = u.hypot(v);
@@ -5097,7 +5585,7 @@ fn draw_wind_barb_with_halo(
         return;
     }
     if overlay.halo_color.a > 0 && overlay.halo_width > 0 {
-        draw::draw_wind_barb(
+        draw::draw_wind_barb_sided(
             img,
             x,
             y,
@@ -5108,9 +5596,10 @@ fn draw_wind_barb_with_halo(
             overlay
                 .width
                 .saturating_add(overlay.halo_width.saturating_mul(2)),
+            southern,
         );
     }
-    draw::draw_wind_barb(
+    draw::draw_wind_barb_sided(
         img,
         x,
         y,
@@ -5119,13 +5608,15 @@ fn draw_wind_barb_with_halo(
         overlay.color,
         overlay.length_px,
         overlay.width,
+        southern,
     );
 }
 
 /// Whether a barb (or direction arrow) anchored at map-local (x, y) lies wholly inside `mask`.
-/// Samples the outline of the region `draw::draw_wind_barb` can paint: the shaft from the anchor to
-/// the tail, the feathers and pennants on the counterclockwise side out to 0.40 of the shaft and up
-/// to a quarter shaft past the tail.  A calm point is its 2 px dot; an arrow is its centred shaft.
+/// Samples the outline of the region `draw::draw_wind_barb_sided` can paint: the shaft from the anchor
+/// to the tail, the feathers and pennants on their side (counterclockwise, or clockwise south of the
+/// equator) out to 0.40 of the shaft and up to a quarter shaft past the tail.  A calm point is its 2 px
+/// dot; an arrow is its centred shaft.
 fn barb_glyph_inside_mask(
     mask: &RgbaImage,
     x: f64,
@@ -5134,6 +5625,7 @@ fn barb_glyph_inside_mask(
     v: f64,
     length_px: f64,
     direction_arrows: bool,
+    southern: bool,
 ) -> bool {
     let speed = u.hypot(v);
     if !speed.is_finite() {
@@ -5164,9 +5656,9 @@ fn barb_glyph_inside_mask(
             .iter()
             .all(|&(ox, oy)| mask_contains_local_pixel(mask, x + ox, y + oy));
     }
-    // draw::draw_wind_barb's frame: tail direction t and the feathered side p
+    // draw::draw_wind_barb_sided's frame: tail direction t and the feathered side p
     let (tx, ty) = (-u / speed, v / speed);
-    let (px_, py_) = (-ty, tx);
+    let (px_, py_) = if southern { (ty, -tx) } else { (-ty, tx) };
     let reach = length * 1.25;
     let height = length * 0.40;
     let mut corners = Vec::with_capacity(12);
@@ -5572,14 +6064,26 @@ fn draw_variable_layers(
             _ => None,
         }
     };
+    let mut quiver_keys = Vec::new();
     for barb in &opts.barbs {
         // A layer with points that hold no wind (off a limited-area mesh) keeps its glyphs inside
         // its own data; a layer valid everywhere draws exactly as before.
         let data_mask = barb_data_mask(layout, barb, projected_pixels);
         let footprint = data_mask.as_ref().or(barb_footprint_mask.as_ref());
-        draw_barbs(img, layout, barb, projected_pixels, draw_clip_mask, footprint);
+        if barb.quiver.is_some() {
+            quiver_keys.extend(quiver::draw_quivers(
+                img,
+                layout,
+                barb,
+                projected_pixels,
+                draw_clip_mask,
+                footprint,
+            ));
+        } else {
+            draw_barbs(img, layout, barb, projected_pixels, draw_clip_mask, footprint);
+        }
     }
-    let barb_ms = streamline_ms.saturating_add(barb_start.elapsed().as_millis());
+    let mut barb_ms = streamline_ms.saturating_add(barb_start.elapsed().as_millis());
 
     // Contour labels and H/L extrema go on top of the barbs: a barb drawn
     // after them covered isobar values on MSLP / 10 m wind maps (2.9.6 R10
@@ -5627,6 +6131,12 @@ fn draw_variable_layers(
         draw_domain_clip_mask_outline(img, layout, mask, opts, effective_domain_frame_rect);
     }
     let outside_frame_clear_ms = outside_frame_clear_start.elapsed().as_millis();
+    // The arrows' keys go on the finished map, where the clear outside the domain cannot take them.
+    if !quiver_keys.is_empty() {
+        let key_start = Instant::now();
+        quiver::draw_quiver_keys(img, layout, effective_domain_frame_rect, &quiver_keys);
+        barb_ms = barb_ms.saturating_add(key_start.elapsed().as_millis());
+    }
 
     VariableLayerTiming {
         rasterize_ms,
@@ -7121,6 +7631,8 @@ fn reset_projected_pixel_cache_for_tests() {
 fn projected_pixel_cache_miss_count_for_tests() -> usize {
     PROJECTED_PIXEL_CACHE_MISSES.with(Cell::get)
 }
+
+mod quiver;
 
 #[cfg(test)]
 mod tests;

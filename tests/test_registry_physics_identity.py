@@ -1703,4 +1703,11 @@ def test_the_registry_parts_that_moved_since_the_last_release_are_accounted_for(
         {"registry_sha256": DOCUMENT_3015})
     now = registry_module.registry_physics_parts()
     assert sorted(part for part in before if before[part] != now.get(part)) == [
+        # 3.0.18 raised these column ceilings from 256 to 1,024 levels
+        # (vertical_bounds_were_widened; tests/test_deep_columns.py).
+        "components.microphysics.options.rcon-mp29",
+        "components.microphysics.options.thompson-aerosol-mp28",
+        "components.microphysics.options.thompson-graupel-hail-mp38",
+        "components.microphysics.options.thompson-mp8",
+        "components.microphysics.options.udm-mp27",
         "parameters.time_step_sound"]

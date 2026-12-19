@@ -8981,10 +8981,16 @@ def _translate_namelists_read(wps: dict, inp: dict, *, wps_path: Path,
         for key, value in source_defaults.items())
 
     # Validate the emitted TOML through the schema loader: every
-    # section-A rule binds at import time.
+    # section-A rule binds at import time.  Inside a process that runs a
+    # [physics_params] set (a route reading back the namelists it wrote
+    # for its run) the check reads the TOML with that set, which a namelist
+    # cannot spell; without it the check declared no set beside the bound
+    # one and refused the run (gpuwm.physics_params.with_bound_set).  The
+    # emitted text is unchanged.
+    from gpuwm.physics_params import with_bound_set
     if static_landcover is None:
         build_experiment(
-            tomllib.loads(text),
+            with_bound_set(tomllib.loads(text)),
             source=f"import of {wps_path.name} + {input_path.name}")
     else:
         # The [static] table is the one-file case schema's, validated by
@@ -8992,7 +8998,7 @@ def _translate_namelists_read(wps: dict, inp: dict, *, wps_path: Path,
         # on the way past, exactly as every config file door does.
         from gpuwm.experiment import build_experiment_from_config_tables
         build_experiment_from_config_tables(
-            tomllib.loads(text),
+            with_bound_set(tomllib.loads(text)),
             source=f"import of {wps_path.name} + {input_path.name}",
             base_dir=Path(wps_path).parent)
     # Every consumed key lands in exactly one report section: keys

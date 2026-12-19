@@ -3,8 +3,8 @@ import hashlib
 import json
 from pathlib import Path
 
-SOURCE_EXTENSION_SHA = '6fc8011ac53cd29ab9e1853918ce6eec0acdab5f07032b7a5d8e54b44358bb35'
-DIFFUSION_CACHE_EXTENSION_SHA = "fccde31a74c2dcc0c9e2a045000f94712eb41556796cc1a53d93dfef3f259952"
+SOURCE_EXTENSION_SHA = 'ef479b16fba59c48117cda8f15b7fb68930df4e812c62bf053abac289c7ddc8a'
+DIFFUSION_CACHE_EXTENSION_SHA = "071484224b066b7ed3084585a1db2adc25043c9c09797bf85ed1b71c8e4f736c"
 
 PROOF_SHAS = {
     # Recaptured for the 3.0.0 fix batch after a comment-only glibc_flt32.cuh edit moved smag2d's
@@ -284,7 +284,11 @@ def _source_extension(root, name, before, after, schema=None):
         # and dycore.py: base 745ad008de (the tip of the previous seal) against af085969d8 (3.0.17 candidate
         # 39128a515a plus the registry history), RTX 5090, NVRTC 13.4, GPUWM_NUMERICS=strict, zero differing words
         # in all three families; dycore.py re-earned as a moved source; no pin changes. Previously 130b7a65cc.
-        assert replay["base"] == "745ad008de500eddf524d02dc17c7802686bf557"
+        # Re-measured for 3.0.18 after the opt-in ground-floor tier (4d85f43213) and the tiers above 256 levels
+        # (833e166e5b) moved the loader and acoustic.py, and CuPy 14.3 support (6debea146c) moved nvrtc_ptx_cache.py:
+        # base af085969d8 (the tip of the previous seal) against 55ceebf568, compute 12.0 card, NVRTC 13.4, GPUWM_NUMERICS=strict, zero differing words in all
+        # three families; both re-earned as moved sources; no pin changes. Previously 745ad008de.
+        assert replay["base"] == "af085969d8ede2574060c921b5e2d1a38fae33ba"
         assert replay["measurements"] == measured["measurements"]
         assert replay["numerics"] == "strict"
         assert replay["generator"] == "tools/assembled_legacy_replay.py"

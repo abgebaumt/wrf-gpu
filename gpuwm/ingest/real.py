@@ -516,6 +516,12 @@ def source_column_assembly(pressure, cfg, *, source_levels=None,
             f"source_levels must be None, 'isobaric' or 'model', got {source_levels!r}")
     mode = _physics_mode_of(cfg)
     model_assembly = model_levels and mode != "exact"
+    # vinterp_ground_floor (experimental, opt-in): an isobaric source's
+    # below-ground levels stay out of an above-ground target's stencil.  A
+    # model-level source places no level below its ground, so it is read on
+    # isobaric columns only, and never in exact mode.
+    ground_floor = (bool(getattr(cfg, "vinterp_ground_floor", False))
+                    and not model_levels and mode != "exact")
     options = MODEL_LEVEL_COLUMN_ASSEMBLY if model_assembly else WRF_COLUMN_ASSEMBLY
     if model_assembly:
         policy = ("model-level source: every level above the surface is "
@@ -536,6 +542,7 @@ def source_column_assembly(pressure, cfg, *, source_levels=None,
         "physics_mode": mode,
         "force_sfc_in_vinterp": int(options["force_sfc_in_vinterp"]),
         "zap_close_levels_pa": float(options["zap_close_levels"]),
+        **({"ground_floor": True} if ground_floor else {}),
         **({"lowest_level_gap_fraction": lowest_level_gap_fraction(
             pressure, surface_pressure)}
            if model_assembly and surface_pressure is not None else {}),
@@ -576,6 +583,10 @@ class _AssembledVerticalPlan:
 def _assembled_plan(plan, assembly):
     """``plan`` itself under real.exe's assembly (every plan's default)."""
     options = column_assembly_options(assembly)
+    if assembly is not None and assembly.get("ground_floor"):
+        # vinterp_ground_floor rides the plan beside the two assembly
+        # keywords, so every field of the column takes it alike.
+        options["ground_floor"] = True
     if plan is None or options == WRF_COLUMN_ASSEMBLY:
         return plan
     return _AssembledVerticalPlan(plan, options)

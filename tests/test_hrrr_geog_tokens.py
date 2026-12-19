@@ -65,7 +65,7 @@ def test_hrrr_datasets_are_fetchable_for_the_wrf_door():
         row = geog_assets.archive_for(name)
         assert geog_assets.GEOG_CONSUMER_WRF in row.optional_for, name
         assert not row.fetch_by_default and row.required_by == ()
-        assert row.available_sources == ("ncar",)
+        assert row.available_sources == geog_assets.GEOG_SOURCES
     lai = geog_assets.archive_for("lai_modis_30s")
     assert (lai.archive_bytes, lai.archive_sha256) == (
         749633975,

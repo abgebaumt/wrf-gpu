@@ -1668,6 +1668,15 @@ class RunConfig:
     # each source's arithmetic.
     mynn_column_mass: bool = _config_field(
         default=_correct_mode.CORRECT_KEYS_DEFAULT, kw_only=True)
+    # MY3 (3.0.18): MYNN's moisture repair heats its layer once.  Read on
+    # bl_pbl_physics = 5 with bl_mynn_version "wrf_461" or "gsd_41".  WRF
+    # 4.6.1 adds the latent heat of a fill to thl and then builds theta from
+    # that thl and the filled cloud water and ice, which carry it again; on,
+    # theta is built before the repair and the repair adds its heat once, as
+    # NCAR/MYNN-EDMF e4476911 (v6.1.0) does (kernels/mynn_pbl.cu,
+    # MYNN_FILL_HEAT_ONCE; WOOF issue 6).  Off is WRF's arithmetic.
+    mynn_fill_heat_once: bool = _config_field(
+        default=_correct_mode.CORRECT_KEYS_DEFAULT, kw_only=True)
     # WRF's Pollard and three-dimensional PWP oceans. New PWP controls
     # are keyword-only so the existing positional constructor is stable.
     sf_ocean_physics: int = 0
@@ -2540,6 +2549,25 @@ class RunConfig:
     #: (fed every step by its parent) is untouched.  False is WRF's zone,
     #: byte for byte.  No comparison against observations yet.
     relax_theta_inflow_only: bool = _config_field(default=False, kw_only=True)
+    #: Experimental, opt-in (not WRF): on a source on isobaric levels, a
+    #: level the source places below the ground never enters the quadratic
+    #: stencil of a model level above the ground.  real.exe averages two
+    #: overlapping parabolas there (lagrange_order = 2 above the lowest four
+    #: levels, use_levels_below_ground = .true.), and where the ground lies
+    #: between isobaric levels one of them runs through the source's
+    #: below-ground extrapolation, the 2 m value and the first level above.
+    #: Under a night inversion that parabola sags under both: with IFS open
+    #: data (1000/925/850 hPa near the ground) on high ground the start's and
+    #: every boundary frame's levels 5-10 (~50-400 m) came out 1.0-1.9 K
+    #: colder than real.exe's own straight line and HRRR's analysis.  On, the
+    #: upper parabola is used alone there, as real.exe does wherever the
+    #: lower one does not fit; the lowest four levels, targets below the
+    #: ground and model-level sources are unchanged.  Read by real
+    #: initialization (start and boundary frames) on the CUDA vertical
+    #: operator; refused on the CPU preparation route and under strict
+    #: numerics.  Appended last, keyword-only, absent from every identity at
+    #: its default.
+    vinterp_ground_floor: bool = _config_field(default=False, kw_only=True)
 
 @dataclass(frozen=True)
 class _DfiBackwardRunConfig(RunConfig):
@@ -2585,7 +2613,8 @@ CORRECT_MODE_RESTART_BREAK_NOTICE = (
     "wsm5_conservative_surface, wsm7_conservative_surface, "
     "ntiedtke_dry_mass_coupling, hydrometeor_handover_numbers, "
     "noahmp_melt_reset_esat, mynn_fixes_v61, "
-    "mynn_boulac_down_sign, pbl_boulac_down_sign, mynn_column_mass); otherwise "
+    "mynn_boulac_down_sign, pbl_boulac_down_sign, mynn_column_mass, "
+    "mynn_fill_heat_once); otherwise "
     "restart from t = 0.")
 
 #: The same accuracy for the 2.8.9 WRF-folder default (D8): a fixed-step
@@ -9271,6 +9300,11 @@ def validate_run_config(cfg: RunConfig, *, native_fire_ideal: bool = False) -> R
         raise ConfigurationRefused(
             "mynn_column_mass must be true or false: it selects MYNN "
             "transport that keeps the column's water or the source's own.")
+    if type(cfg.mynn_fill_heat_once) is not bool:
+        raise ConfigurationRefused(
+            "mynn_fill_heat_once must be true or false: it selects a MYNN "
+            "moisture repair that heats its layer once or WRF's, which heats "
+            "it twice.")
     if type(cfg.mynn_fixes_v61) is not bool:
         raise ConfigurationRefused(
             "mynn_fixes_v61 must be true or false: it selects the upstream "
@@ -10273,6 +10307,21 @@ def validate_run_config(cfg: RunConfig, *, native_fire_ideal: bool = False) -> R
         raise ConfigurationRefused(
             f"Experimental rain_mix6_off must be a boolean, got {cfg.rain_mix6_off!r}.")
     validate_relax_theta_inflow_only(cfg)
+    if not isinstance(cfg.vinterp_ground_floor, bool):
+        raise ConfigurationRefused(
+            "Experimental vinterp_ground_floor must be a boolean, got "
+            f"{cfg.vinterp_ground_floor!r}.")
+    if cfg.vinterp_ground_floor:
+        from gpuwm import correct_mode as _ground_floor_modes
+        from gpuwm.numerics import is_strict as _ground_floor_strict
+        if _ground_floor_strict() or _ground_floor_modes.STRICT:
+            # Breakage: a strict proof of real.exe's initial state that
+            # placed its analysis with another stencil under its label.
+            raise ConfigurationRefused(
+                "vinterp_ground_floor = true changes how the analysis is "
+                "placed on the model levels, and strict numerics is the "
+                "proof of real.exe's own placement.  Set it false, or run "
+                "with fast numerics.")
     if not isinstance(cfg.moist_mix6_off, bool):
         raise ConfigurationRefused(
             "moist_mix6_off must be a boolean (WRF v4.6.1 declares it "

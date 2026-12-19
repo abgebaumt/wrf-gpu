@@ -686,12 +686,22 @@ def wdm6_radar_words(hail_opt: int = 0) -> tuple[np.ndarray, np.ndarray]:
     return fw, dw
 
 
+def wdm6_rain_number_floor() -> np.float32:
+    """The last float word of the WDM6/WDM7 radar kernel: the rain number at
+    or below which rain has none and takes the scheme's own, its ``nrmin``
+    (module_mp_wdm6.F, module_mp_wdm7.F: 1.e-2).  A start from HRRR holds
+    cells of rain with nr = 0, and the first frame is diagnosed on them.
+    Strict numerics sends -inf, which no number is below: WRF's words."""
+    from gpuwm.numerics import is_strict
+    return np.float32(-np.inf if is_strict() else 1.0e-2)
+
+
 @cuda_cache(maxsize=None, ready=True)
 def _wdm6_device_words(hail_opt: int):
     import cupy as cp
 
     fw, dw = wdm6_radar_words(hail_opt)
-    return cp.asarray(fw), cp.asarray(dw)
+    return cp.asarray(np.append(fw, wdm6_rain_number_floor())), cp.asarray(dw)
 
 
 def launch_refl10cm_wdm6(qv, qr, nr, qs, qg, t, p, refl, *,

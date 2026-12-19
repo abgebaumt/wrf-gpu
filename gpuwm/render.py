@@ -39,7 +39,10 @@ automatic per-grid choice (streamlines on curvilinear and projected
 grids, barbs on plain lat/lon) and the invocation is byte-identical to
 every earlier release.  ``RUSTWX_WIND_STREAMLINES`` still works and
 these two outrank it: a flag a stale shell export could silently
-overrule would be a flag that lies.
+overrule would be a flag that lies.  ``--quivers`` / ``--curved-quivers``
+draw speed-scaled wind arrows at the barb points instead, straight or bent
+along the flow, with a key (``--quiver-reference KT`` fixes its speed);
+off unless asked.
 
 ``--products var:<stored name>`` draws any 2-D field the wrfout carries,
 INCLUDING one added to a user's own WRF Registry -- ``MSLP_ANOM`` is
@@ -194,13 +197,15 @@ def default_source_label() -> str:
     from gpuwm.provenance import UNKNOWN_VERSION
     from gpuwm.provenance_gate import executing_version
 
+    from gpuwm.rustwx import with_source_credit
+
     try:
         version = executing_version()
     except Exception:                                   # noqa: BLE001
-        return DEFAULT_SOURCE_LABEL
+        return with_source_credit(DEFAULT_SOURCE_LABEL)
     if not version or version == UNKNOWN_VERSION:
-        return DEFAULT_SOURCE_LABEL
-    return f"{DEFAULT_SOURCE_LABEL} {version}"
+        return with_source_credit(DEFAULT_SOURCE_LABEL)
+    return with_source_credit(f"{DEFAULT_SOURCE_LABEL} {version}")
 
 
 #: The global attribute in which a history file names the model that made
@@ -253,8 +258,10 @@ def source_label_for(path) -> str:
     own regional output, stock WRF) keeps exactly the label it had.
     """
 
+    from gpuwm.rustwx import with_source_credit
+
     named = _file_model_label(path) if path is not None else None
-    return named if named is not None else default_source_label()
+    return with_source_credit(named) if named is not None else default_source_label()
 
 
 def _import_wrf():
@@ -1271,6 +1278,8 @@ def render_series_rust(paths, *, products: str, timeidx: int | None,
                        bounds: str | None = None,
                        scales=None,
                        scale_hold: Path | None = None,
+                       quivers: str | None = None,
+                       quiver_reference: float | None = None,
                        ) -> tuple[list[Path], list[str],
                                   list[tuple[str, str]]]:
     """One store over a whole wrfout SERIES; ``(written, failures, skipped)``.
@@ -1353,7 +1362,8 @@ def render_series_rust(paths, *, products: str, timeidx: int | None,
                 from_import=imported if imported.is_file() else None,
                 bounds=bounds, scales=scales,
                 scale_hold=(scale_hold if scale_hold is not None
-                            else outdir / colour_scales.HOLD_FOLDER))
+                            else outdir / colour_scales.HOLD_FOLDER),
+                quivers=quivers, quiver_reference=quiver_reference)
             written.extend(batch[0])
             failures.extend(batch[1])
             skipped.extend(batch[2])
@@ -1816,8 +1826,17 @@ def history_series_groups(paths, *, context_paths=()
 def _available_window_request(renderer: Path, path: Path, products: str,
                               store: Path, *, heavy: bool, paths=None,
                               section=None, save_import: Path | None = None,
+                              alone_of: int = 1,
                               ) -> tuple[str, list[tuple[str, str]]]:
     """The request this invocation can actually draw; ``(spec, skipped)``.
+
+    ``alone_of`` is how many files the caller renders one at a time (the
+    per-file route).  With more than one, a window refused for want of a
+    second stored hour also says that each file was its own store and
+    that ``--series`` reads them as one timeline.  Named breakage: five
+    6-hourly frames of one forecast, named on one command line, had
+    every rain window refused with "need more than one stored whole-hour
+    frame", and the owner of that run could not tell why.
 
     Every NAMED slug whose catalog row is not ``renderable`` is dropped
     here and reported as a skip carrying the engine's own reason.  The
@@ -1919,7 +1938,17 @@ def _available_window_request(renderer: Path, path: Path, products: str,
     subject = (str(frames[0]) if len(frames) == 1 else
                f"{frames[0]} to {frames[-1].name} ({len(frames)} frames)")
     codes = {row[0]: rustwx.catalog_code(row) for row in rows}
-    return available, storeless + [(slug, f"{detail}; {subject}" if codes.get(slug)=="inactive-fire-domain" else f"{subject}: {detail}")
+
+    def reason(slug, detail):
+        if codes.get(slug) == "inactive-fire-domain":
+            return f"{detail}; {subject}"
+        if alone_of > 1 and codes.get(slug) == rustwx.WINDOW_AXIS_CODES[0]:
+            detail = (f"{detail} (each of these {alone_of} files was rendered "
+                      "on its own; --series renders one forecast's files as "
+                      "one timeline, which a window across files needs)")
+        return f"{subject}: {detail}"
+
+    return available, storeless + [(slug, reason(slug, detail))
                                    for slug, detail in excluded]
 
 
@@ -1942,6 +1971,8 @@ def render_wrfouts_rust(paths, *, products: str, timeidx: int | None,
                         bounds: str | None = None,
                         scales=None,
                         scale_hold: Path | None = None,
+                        quivers: str | None = None,
+                        quiver_reference: float | None = None,
                         ) -> tuple[list[Path], list[str],
                                    list[tuple[str, str]]]:
     """Rusty Weather engine; ``(written, failures, skipped)``.
@@ -2004,7 +2035,8 @@ def render_wrfouts_rust(paths, *, products: str, timeidx: int | None,
                            isotherms=isotherms, section_across_km=section_across_km,
                            section_size=section_size,
                            section_top_km=section_top_km, fills=fills,
-                           bounds=bounds, scales=scales, scale_hold=scale_hold)
+                           bounds=bounds, scales=scales, scale_hold=scale_hold,
+                           quivers=quivers, quiver_reference=quiver_reference)
             if len(group) == 1:
                 batch = render_wrfouts_rust(group, **options)
             else:
@@ -2029,7 +2061,8 @@ def render_wrfouts_rust(paths, *, products: str, timeidx: int | None,
     written: list[Path] = []
     failures: list[str] = []
     skipped: list[tuple[str, str]] = []
-    for path in (Path(p) for p in paths):
+    paths = [Path(p) for p in paths]
+    for path in paths:
         # The domain this file PROVES, read the same way the matplotlib
         # engine reads it, from the file's own GRID_ID/DX.  The engine
         # spells the same token into its filenames, but evidence from
@@ -2054,7 +2087,7 @@ def render_wrfouts_rust(paths, *, products: str, timeidx: int | None,
             imported = store / "catalog-import.json"
             available, unavailable = _available_window_request(
                 renderer, path, products, store, heavy=heavy,
-                section=section, save_import=imported)
+                section=section, save_import=imported, alone_of=len(paths))
             skipped.extend(unavailable)
             if not available:
                 # Main still returns nonzero when the entire request
@@ -2071,7 +2104,8 @@ def render_wrfouts_rust(paths, *, products: str, timeidx: int | None,
                 fills=fills, from_import=imported if imported.is_file() else None,
                 bounds=bounds, scales=scales,
                 scale_hold=(scale_hold if scale_hold is not None
-                            else outdir / colour_scales.HOLD_FOLDER))
+                            else outdir / colour_scales.HOLD_FOLDER),
+                quivers=quivers, quiver_reference=quiver_reference)
         # Filed and recorded in one hold of the manifest's lock: the
         # engine keyed this launch's pictures by the flat names they are
         # about to leave, and the next launch drops any entry whose file
@@ -3414,6 +3448,8 @@ def _diff_main(args: argparse.Namespace) -> int:
         if args.list_products:
             raise ValueError("--list-products describes one run; ask it of "
                              "each run without --diff")
+        rustwx.wind_arrow_arguments(getattr(args, "quivers", None),
+                                    getattr(args, "quiver_reference", None))
         if getattr(args, "context_wrfout", ()):
             raise ValueError("--context-wrfout names one run's history, so it "
                              "cannot identify which --diff side it continues; "
@@ -3478,7 +3514,9 @@ def _diff_main(args: argparse.Namespace) -> int:
                         streamlines=args.streamlines,
                         width=size[0] if size else None,
                         height=size[1] if size else None,
-                        bounds=args.cf_bounds))
+                        bounds=args.cf_bounds,
+                        quivers=getattr(args, "quivers", None),
+                        quiver_reference=getattr(args, "quiver_reference", None)))
             drawn = render_georef.file_pictures(
                 args.out, drawn,
                 lambda png, token=token: _place_engine_output(
@@ -3834,6 +3872,14 @@ def render_main(args: argparse.Namespace) -> int:
             # domain drawn under a request for a close-up.
             raise ValueError("--bounds (a zoomed map) is drawn by the Rust renderer; "
                              "use --engine rust")
+        # The arrows are drawn by the Rust renderer only, and a key needs
+        # arrows: either mistake would otherwise draw barbs unseen.
+        from gpuwm.rustwx import wind_arrow_arguments
+        wind_arrow_arguments(getattr(args, "quivers", None),
+                             getattr(args, "quiver_reference", None))
+        if getattr(args, "quivers", None) and engine != "rust":
+            raise ValueError("--quivers / --curved-quivers are drawn by the Rust "
+                             "renderer; use --engine rust")
         if getattr(args, "context_wrfout", ()) and not getattr(args, "series", False):
             raise ValueError("context history needs --series")
     except (ValueError, RuntimeError, FileNotFoundError) as exc:
@@ -4006,7 +4052,9 @@ def render_main(args: argparse.Namespace) -> int:
                     scales=getattr(args, "scale", None),
                     scale_hold=(Path(args.scale_hold)
                                 if getattr(args, "scale_hold", None)
-                                else colour_scales.hold_folder(args.out)))
+                                else colour_scales.hold_folder(args.out)),
+                    quivers=getattr(args, "quivers", None),
+                    quiver_reference=getattr(args, "quiver_reference", None))
             except (RuntimeError, ValueError) as exc:
                 print("render: " + explain.render(
                     str(exc), explain=explain.explain_enabled(args),
@@ -4266,6 +4314,23 @@ def register_cli(subparsers) -> None:
         help="rust engine: draw the wind as BARBS, overruling both the "
              "automatic choice and any inherited "
              "RUSTWX_WIND_STREAMLINES")
+    wind.add_argument(
+        "--quivers", dest="quivers", action="store_const", const="quivers",
+        default=None,
+        help="rust engine: draw the wind as speed-scaled ARROWS at the barb "
+             "points instead of barbs, each as long as its speed against a "
+             "key arrow in the map's lower-right corner")
+    wind.add_argument(
+        "--curved-quivers", dest="quivers", action="store_const",
+        const="curved-quivers", default=None,
+        help="rust engine: draw the wind as speed-scaled arrows that bend "
+             "along the flow through each barb point (a streamline segment "
+             "as long as the straight arrow), head downstream, with a key")
+    parser.add_argument(
+        "--quiver-reference", type=float, metavar="KT", default=None,
+        help="rust engine, with --quivers or --curved-quivers: the key "
+             "arrow's speed in knots (absent, the level's own: 20 kt "
+             "at the surface, 30 at 850 mb, 100 at 250 mb)")
     parser.add_argument(
         "--overlays", type=Path, metavar="FILE.json",
         help="rust engine: draw map overlays given in geographic DEGREES "

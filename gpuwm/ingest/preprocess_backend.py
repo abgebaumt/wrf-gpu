@@ -529,6 +529,9 @@ class _CpuVerticalPlan:
         # CUDA can skip a redundant finite-value scan after a caller-side
         # validation.  The native CPU ABI always validates at its boundary.
         options.pop("values_are_finite", None)
+        if options.pop("ground_floor", False):
+            from gpuwm.ingest.vert import GROUND_FLOOR_CPU_REFUSAL
+            raise ValueError(GROUND_FLOOR_CPU_REFUSAL)
         known = {"interp_in_logp", "extrap", "force_sfc_in_vinterp",
                  "zap_close_levels", "vboundb"}
         geometry_types = (isinstance(options.get("interp_in_logp", True), (bool, np.bool_))

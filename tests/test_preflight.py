@@ -785,6 +785,12 @@ def test_scratch_lifetime_audit_covers_registry_and_manifest(d01_cfg, exp4):
     # shared_scratch_arena_shapes for every multi-domain mp=40 run with
     # aercu_opt > 0.
     configs += list(_registry_option_configs())
+    # Generation selectors (the gpuwm-physics-selectors-v1 keys) change which
+    # slots a scheme declares: bl_mynn_version "wrf_471" / "wrf_480" replace
+    # MYNN's split workspace with the generated columns' slabs, which had no
+    # row while this gate walked only the registry options, and every
+    # multi-domain run on them stopped in its estimate (arwen#13).
+    configs += list(_selector_value_configs())
     configs += [RunConfig(**_TINY, polar=True), _DIAGNOSTICS_CFG,
                 _CLIMATE_DIAGNOSTICS_CFG,
                 RunConfig(**_TINY, moist=True, mp_physics=40, cu_physics=11,
@@ -979,6 +985,71 @@ _STRICT_SLOTS = {
     "rk_ww_rv": (4, 7, 8),
     "moist_sc_t": (4, 6, 8),
 }
+
+
+@pytest.mark.parametrize("version", ["wrf_471", "wrf_480"])
+def test_generated_mynn_columns_build_a_multi_domain_arena(version,
+                                                            monkeypatch):
+    """bl_mynn_version "wrf_471" / "wrf_480" on more than one domain prices
+    and builds its shared arena.
+
+    The breakage this prevents (recastsystems/arwen#13): the generated
+    columns' packed argument slabs and private work (``mynn471_*`` /
+    ``mynn480_*``; mynn471_gpu / mynn480_gpu.scratch_shapes) had no
+    SCRATCH_SLOT_LIFETIME_AUDIT row, so a two-domain ``gpuwm run
+    --wrfinput`` stopped in estimate_experiment -> shared_scratch_arena_shapes
+    with ``KeyError: scratch slot 'mynn480_f32' has no lifetime audit row``
+    before its first step.  One domain builds no arena, which is why
+    single-domain runs and the native replays never met it.  The row admits
+    the three slots as write-before-read; the card proof is
+    tests/test_mynn_pbl_scratch.py::
+    test_generated_columns_write_every_shared_word_they_read.
+    """
+    import types
+
+    import gpuwm.core.state as state_mod
+
+    monkeypatch.setattr(state_mod, "cp", np)
+    prefix = "mynn" + version.removeprefix("wrf_") + "_"
+    generated = {prefix + name for name in ("f32", "i32", "work")}
+    common = dict(nz=49, ztop=20000.0, run_seconds=3600.0, moist=True,
+                  mp_physics=8, bl_pbl_physics=5, sf_sfclay_physics=5,
+                  bl_mynn_version=version)
+    root = RunConfig(nx=30, ny=24, dx=9000.0, dy=9000.0, dt=45.0,
+                     specified=True, **common)
+    child = RunConfig(nx=46, ny=40, dx=3000.0, dy=3000.0, dt=15.0,
+                      nested=True, **common)
+    for cfg in (root, child):
+        registry = pf.scratch_slot_registry(cfg, n_lbc_intervals=2)
+        assert generated <= set(registry)
+        for slot in registry:
+            assert pf.scratch_slot_lifetime(slot) is not None, slot
+    for slot in generated:
+        assert pf.scratch_slot_uses_arena(slot), slot
+
+    tree = (types.SimpleNamespace(grid_id=1, parent_id=0, run=root),
+            types.SimpleNamespace(grid_id=2, parent_id=1, run=child))
+    shapes = pf.shared_scratch_arena_shapes(tree)
+    for slot in generated:
+        # One backing per slot, at the larger domain's request.
+        assert shapes[slot] == max(
+            (tuple(pf.scratch_slot_registry(cfg, n_lbc_intervals=0)[slot])
+             for cfg in (root, child)), key=math.prod)
+    arena = state_mod.build_shared_scratch_arena(tree)
+    assert generated <= set(arena.slot_shapes)
+    assert arena.nbytes == pf.shared_scratch_arena_bytes(tree)
+
+    # The reporter's door at a real shape: the four-domain MYNN case's
+    # memory estimate (12/3/1/0.333 km) with the generation selected.
+    exp = load_experiment_case(CONFIG_4DOM_MYNN_KF, require_inputs=False)[0]
+    domains = tuple(
+        dataclasses.replace(dc, run=dataclasses.replace(
+            dc.run, bl_mynn_version=version)) for dc in exp.domains)
+    exp = dataclasses.replace(exp, domains=domains)
+    estimate = pf.estimate_experiment(exp)
+    assert estimate.scratch_arena_bytes == pf.shared_scratch_arena_bytes(
+        exp.domains)
+    assert generated <= set(pf.shared_scratch_arena_shapes(exp.domains))
 
 
 def test_strict_mode_scratch_is_priced_and_builds_a_multi_domain_arena(
@@ -1266,6 +1337,23 @@ def _registry_option_configs():
             for base in (dict(moist=True), dict(moist=True, use_theta_m=1),
                          dict(moist=True, moist_cq=True, km_opt=4)):
                 yield RunConfig(**{**_TINY, **base, **selectors})
+
+
+def _selector_value_configs():
+    """Every value of every generation selector (PHYSICS_SELECTOR_VALUES),
+    under every implemented registry option on the plain moist base: a
+    selector reaches its scheme's slots only with that scheme selected."""
+    from gpuwm.physics_registry import component_options, physics_registry
+    from gpuwm.physics_source_defaults import PHYSICS_SELECTOR_VALUES
+    for component in physics_registry()["components"]:
+        for option in component_options(component).values():
+            selectors = option.get("selectors", {})
+            if not isinstance(selectors, dict) or not selectors:
+                continue
+            for key, values in PHYSICS_SELECTOR_VALUES.items():
+                for value in values:
+                    yield RunConfig(**{**_TINY, "moist": True, **selectors,
+                                       key: value})
 
 
 #: Diagnostic packages whose ``initialize`` allocates exactly the module's

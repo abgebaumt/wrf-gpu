@@ -12,9 +12,13 @@ unresolvable or break the pytorch.org route.  The images are carried for the
 compiler each extra resolves instead.
 
 The identities below were measured from fresh resolves (Linux x86_64, PyPI,
-28 Nov 2026) with ``gpuwm.kernel_aot.compiler_identity()``.  A new CuPy,
+28 Nov 2026; CuPy 14.3.0 on 17 Dec 2026) with ``gpuwm.kernel_aot.compiler_identity()``.  A new CuPy,
 NVRTC or PyTorch release that a fresh resolve picks up adds a row here and
 its images (tools/build_firstrun_pack.py) in the same change.
+
+CuPy 14.3.0 (17 Dec 2026) resolves the same four NVRTC builds as 14.2.0.  An install that keeps 14.2.0 (a box
+upgraded with ``pip install -U gpuwm``) is served too: the packs are bound to the NVRTC build
+(gpuwm.kernel_pack.binding) and hold both releases' requests (:data:`EARLIER_CUPY`).
 """
 from __future__ import annotations
 
@@ -23,9 +27,12 @@ from pathlib import Path
 
 import pytest
 
-_CUDA13 = {"cache_key": "87417f5ddafec4c853dab1863f8bb308dafc152c", "cupy": "14.2.0",
-           "cupy_package": "cupy-cuda13x==14.2.0", "debug": "0", "use_pch": False, "use_ptx": False}
-_CUDA12 = dict(_CUDA13, cupy_package="cupy-cuda12x==14.2.0")
+_CUDA13 = {"cache_key": "7670aff863821beb082a188f23af156181a3c9ab", "cupy": "14.3.0",
+           "cupy_package": "cupy-cuda13x==14.3.0", "debug": "0", "use_pch": False, "use_ptx": False}
+_CUDA12 = dict(_CUDA13, cupy_package="cupy-cuda12x==14.3.0")
+_CUDA13_142 = {"cache_key": "87417f5ddafec4c853dab1863f8bb308dafc152c", "cupy": "14.2.0",
+               "cupy_package": "cupy-cuda13x==14.2.0", "debug": "0", "use_pch": False, "use_ptx": False}
+_CUDA12_142 = dict(_CUDA13_142, cupy_package="cupy-cuda12x==14.2.0")
 
 #: extras -> the compiler identity a fresh resolve of them measured.
 FRESH_RESOLVES = {
@@ -38,6 +45,15 @@ FRESH_RESOLVES = {
     ("gpu-cu12", "torch-cu12"): dict(_CUDA12, nvrtc=[12, 8], nvrtc_package="nvidia-cuda-nvrtc-cu12==12.8.93",
                                      nvrtc_library_sha256="43731e24cd89e3749826304f304e8aa11fbecf1188715271b1f5018d6212b5e6"),
 }
+
+
+#: extras -> the identity of the same install with CuPy 14.2.0 kept: the NVRTC build is the fresh resolve's.
+EARLIER_CUPY = {combination: dict(identity, **(_CUDA13_142 if identity["cupy_package"].startswith("cupy-cuda13x")
+                                                else _CUDA12_142))
+                for combination, identity in FRESH_RESOLVES.items()}
+#: every (extras, CuPy release) a first run is served for
+SERVED = {**{(*combination, "cupy-14.3"): identity for combination, identity in FRESH_RESOLVES.items()},
+          **{(*combination, "cupy-14.2"): identity for combination, identity in EARLIER_CUPY.items()}}
 
 
 def test_every_measured_extra_is_a_gpu_extra_of_this_package():
@@ -66,11 +82,11 @@ def test_every_fresh_resolve_has_its_whole_first_run_pack_pinned_as_a_release_as
     """The wheels hold a trimmed first-run pack per compiler (PyPI's file limit); the whole one is fetched on first
     use under its pin (gpuwm.kernel_images, tests/test_kernel_images.py)."""
     from gpuwm.kernel_images import load_pins
-    from gpuwm.kernel_pack import digest
+    from gpuwm.kernel_pack import binding_digest
     pins = load_pins()
     assert pins["release"]
-    for combination, identity in FRESH_RESOLVES.items():
-        assert digest(identity) in pins["bundles"], combination
+    for combination, identity in SERVED.items():
+        assert binding_digest(identity) in pins["bundles"], combination
 
 
 def test_the_builder_compiles_a_subnormal_unit_as_the_run_does(monkeypatch):
@@ -103,21 +119,21 @@ def test_the_builder_compiles_a_subnormal_unit_as_the_run_does(monkeypatch):
     assert [option for option in seen["options"] if "ftz" in option] == ["--ftz=false"]
 
 
-@pytest.mark.parametrize("combination", sorted(FRESH_RESOLVES), ids=lambda c: ",".join(c))
+@pytest.mark.parametrize("combination", sorted(SERVED), ids=lambda c: ",".join(c))
 def test_a_fresh_resolve_starts_from_shipped_images(combination, monkeypatch):
     from gpuwm import kernel_aot as aot
     monkeypatch.delenv("GPUWM_AOT", raising=False)
     monkeypatch.delenv("GPUWM_AOT_PACK", raising=False)
-    identity = FRESH_RESOLVES[combination]
+    identity = SERVED[combination]
     held = aot.Pack(identity=identity)
     assert held.reason is None, (
-        f"gpuwm[{','.join(combination)}] resolves {identity['nvrtc_package']} and no shipped pack holds images "
+        f"gpuwm[{','.join(combination[:-1])}] resolves {identity['nvrtc_package']} and no shipped pack holds images "
         f"for it ({held.reason}): build them with tools/build_firstrun_pack.py in that environment")
     assert {row["arch"] for row in held.rows} == set(aot.ARCHITECTURES)
     assert aot.unit_pack_path("firstrun", identity).is_file()
 
 
-@pytest.mark.parametrize("combination", sorted(FRESH_RESOLVES), ids=lambda c: ",".join(c))
+@pytest.mark.parametrize("combination", sorted(SERVED), ids=lambda c: ",".join(c))
 def test_the_wheel_share_alone_serves_a_cold_default_door(combination, monkeypatch):
     """Every request a cold default door makes is held by the packs the wheels ship for its compiler, on every
     shipped architecture, with no whole first-run pack fetched.
@@ -131,19 +147,21 @@ def test_the_wheel_share_alone_serves_a_cold_default_door(combination, monkeypat
     """
     import json
     from gpuwm import kernel_aot as aot
-    from gpuwm.kernel_pack import digest
+    from gpuwm.kernel_pack import binding, binding_digest
     monkeypatch.delenv("GPUWM_AOT", raising=False)
     monkeypatch.delenv("GPUWM_AOT_PACK", raising=False)
-    identity = FRESH_RESOLVES[combination]
+    identity = SERVED[combination]
     manifest = json.loads((Path(__file__).resolve().parents[1] / "tools" / "firstrun_doors.json").read_text())
-    doors = manifest["compilers"][digest(identity)]
-    assert doors["compiler"] == identity and doors["requests"] and doors["doors"]
+    # one entry per NVRTC build: the requests of its CuPy 14.2 and 14.3 installs together
+    doors = manifest["compilers"][binding_digest(identity)]
+    assert doors["compiler"] == binding(identity) and doors["requests"] and doors["doors"]
     held = {(row["module_key"], tuple(row["options"]), row["arch"],
              json.dumps(row.get("compile_request"), sort_keys=True)) for row in aot.Pack(identity=identity).rows}
     missing = sorted({f"{request['module_key']} {arch}" for request in doors["requests"] for arch in aot.ARCHITECTURES
                       if (request["module_key"], tuple(request["options"]), arch,
                           json.dumps(request["compile_request"], sort_keys=True)) not in held})
-    assert not missing, (f"gpuwm[{','.join(combination)}]: a cold default door compiles {len(missing)} image(s) "
+    assert not missing, (f"gpuwm[{','.join(combination[:-1])}] with {combination[-1]}: a cold default door compiles "
+                         f"{len(missing)} image(s) "
                          "without the whole first-run pack; rebuild the wheel share with tools/build_firstrun_pack.py "
                          "--first:\n" + "\n".join(missing[:20]))
 

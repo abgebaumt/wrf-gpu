@@ -1572,14 +1572,30 @@ pub fn spawn_process_paths(
     store_root: PathBuf,
     options: WrfProcessOptions,
 ) -> WrfProcessTask {
-    spawn_process_paths_inner(paths, store_root, options, None, false)
+    spawn_process_paths_inner(paths, store_root, options, None, false, None)
+}
+
+/// [`spawn_process_paths`] over a column sample of raw wrfouts
+/// (`wrf_core::file::ColumnSample`, `points_per_side` columns on each
+/// horizontal axis): the same plan, the same code and the same planes, on
+/// the sampled columns.  For a caller that asks which planes an import
+/// writes (`rw_wrfbatch --list-products`), never for one that draws them,
+/// so `store_root` should be a store no render reads.  A source the raw
+/// reader does not own (a post-processed archive) is imported whole.
+pub fn spawn_process_column_sample(
+    paths: Vec<PathBuf>,
+    store_root: PathBuf,
+    options: WrfProcessOptions,
+    points_per_side: usize,
+) -> WrfProcessTask {
+    spawn_process_paths_inner(paths, store_root, options, None, false, Some(points_per_side))
 }
 
 /// Append immutable single-frame sources to a persistent store. Source
 /// revisions and this executable are checked before any hour is reused.
 pub fn spawn_process_incremental_paths(paths: Vec<PathBuf>, store_root: PathBuf,
     options: WrfProcessOptions) -> WrfProcessTask {
-    spawn_process_paths_inner(paths, store_root, options, None, true)
+    spawn_process_paths_inner(paths, store_root, options, None, true, None)
 }
 
 pub fn spawn_process_live_path(
@@ -1588,7 +1604,7 @@ pub fn spawn_process_live_path(
     options: WrfProcessOptions,
     target: LiveWrfTarget,
 ) -> WrfProcessTask {
-    spawn_process_paths_inner(vec![path], store_root, options, Some(target), false)
+    spawn_process_paths_inner(vec![path], store_root, options, Some(target), false, None)
 }
 
 fn spawn_process_paths_inner(
@@ -1597,6 +1613,7 @@ fn spawn_process_paths_inner(
     options: WrfProcessOptions,
     live_target: Option<LiveWrfTarget>,
     incremental: bool,
+    column_sample: Option<usize>,
 ) -> WrfProcessTask {
     let options = options.normalized();
     let label = if paths.len() == 1 {
@@ -1620,6 +1637,7 @@ fn spawn_process_paths_inner(
                         &worker_tx,
                         live_target.as_ref(),
                         incremental,
+                        column_sample,
                     )
                     .map_err(|err| {
                         if err.trim().is_empty() {
@@ -2122,7 +2140,24 @@ fn process_paths(
     options: &WrfProcessOptions,
     tx: &Sender<WrfProcessMessage>,
 ) -> Result<WrfProcessSummary, String> {
-    process_paths_with_target(paths, store_root, options, tx, None, false)
+    process_paths_with_target(paths, store_root, options, tx, None, false, None)
+}
+
+/// The column sample of every file opened while it lives
+/// ([`spawn_process_column_sample`]); dropped, files open whole again.
+struct ColumnSampleGuard;
+
+impl ColumnSampleGuard {
+    fn engage(points_per_side: usize) -> Self {
+        wrf_core::file::set_column_sample(points_per_side);
+        Self
+    }
+}
+
+impl Drop for ColumnSampleGuard {
+    fn drop(&mut self) {
+        wrf_core::file::set_column_sample(0);
+    }
 }
 
 fn process_paths_with_target(
@@ -2132,6 +2167,7 @@ fn process_paths_with_target(
     tx: &Sender<WrfProcessMessage>,
     live_target: Option<&LiveWrfTarget>,
     incremental: bool,
+    column_sample: Option<usize>,
 ) -> Result<WrfProcessSummary, String> {
     if paths.is_empty() {
         return Err("No WRF files selected".to_string());
@@ -2196,6 +2232,31 @@ fn process_paths_with_target(
     let model = "wrf".to_string();
     let (mut plans, discovered_run, run_context) =
         preflight_wrf_sources(&files, source_identity, &processing_profile, tx)?;
+    // Engaged after the preflight, which reads each frame's whole
+    // dimensions, and before any frame is opened for its fields.  Only
+    // where every source is a raw wrfout: the post-processed reader reads
+    // through netcrust, which the sample does not cover.
+    let _column_sample = match column_sample {
+        Some(points)
+            if live_target.is_none()
+                && !incremental
+                && plans.iter().all(|plan| plan.kind == WrfSourceKind::Raw) =>
+        {
+            let _ = tx.send(WrfProcessMessage::Progress(format!(
+                "LIST_SAMPLE importing a column sample of at most {points} columns per horizontal axis \
+                 of each frame (which planes this plan writes, not the maps a render draws)"
+            )));
+            Some(ColumnSampleGuard::engage(points))
+        }
+        Some(_) => {
+            let _ = tx.send(WrfProcessMessage::Progress(
+                "LIST_SAMPLE not engaged: a source is not a raw wrfout, so the whole grid is imported"
+                    .to_string(),
+            ));
+            None
+        }
+        None => None,
+    };
     let run = if let Some(target) = live_target {
         if plans.len() != 1 || plans[0].records.len() != 1 {
             return Err(
@@ -2341,6 +2402,9 @@ fn process_paths_with_target(
             continue;
         }
         let lane_records = &plan.records[lo - first..hi - first];
+        // Where this frame's own variables and notes start in the lane's lists: its incremental record names those
+        // alone (`write_incremental_record` below).
+        let (own_vars, own_notes) = (all_vars.len(), all_notes.len());
         if let Some(key) = &source_keys[plan_index] {
             if let Some(record) = incremental_record(store_root, &model, &run, plan, key) {
                 let _ = tx.send(WrfProcessMessage::Progress(format!(
@@ -2683,8 +2747,14 @@ fn process_paths_with_target(
             all_notes.extend(fields.notes);
             written.push(result);
         }
+        // The record names this frame's variables and notes, never the lane's.  THE BREAKAGE THIS PREVENTS
+        // (gpuwm-hex 0.7.8 zoom globe, 18 Dec 2026): the record took the whole lane's lists,
+        // which held every earlier frame of the lane read back from ITS record, so once a lane held several frames
+        // each new record was about the sum of the records before it.  The windowed catalog of each live hour
+        // (every frame so far, one new) read them all back: its peak held at 0.2-0.7 GiB to F044, then doubled
+        // every hour to 116 GiB at F068 and the host ran out of memory.
         if let Some(key) = &source_keys[plan_index] {
-            write_incremental_record(store_root, &model, &run, plan, key, &all_vars, &all_notes)?;
+            write_incremental_record(store_root, &model, &run, plan, key, &all_vars[own_vars..], &all_notes[own_notes..])?;
         }
     }
         Ok(LaneOutcome { written, all_vars, all_notes })
@@ -2942,7 +3012,10 @@ fn incremental_hour(store: &Path, model: &str, run: &str, plan: &WrfSourcePlan)
     let reader = rw_store::reader::HourReader::open(&path).ok()?;
     manifest.validate_hour_meta(slot, reader.meta()).ok()?;
     let stat = std::fs::metadata(path).ok()?;
-    Some((dir.join(format!("source-{slot:05}.json")), stat.len(),
+    // `frame-source-NNNNN.json`, not the `source-NNNNN.json` earlier builds wrote: theirs named every
+    // earlier frame of its lane (see `write_incremental_record`'s caller), grew to gigabytes, and are not read, so a
+    // store such a build kept imports each frame again, once.
+    Some((dir.join(format!("frame-source-{slot:05}.json")), stat.len(),
         stat.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos()))
 }
 fn incremental_record(store: &Path, model: &str, run: &str, plan: &WrfSourcePlan, source: &str)
@@ -3625,7 +3698,11 @@ fn read_wrf_products(
         // process layer explicitly chooses the 2-D-only degradation before the
         // first volume getvar. The builder repeats the check to protect every
         // other caller.
-        let volumes_result = match preflight_iso_volume_shape(file.nz, shape.len()) {
+        // Asked of the whole grid on a column sample, so a frame too large
+        // for this host's memory is refused its volumes exactly as an
+        // import of the whole frame is.
+        let volume_cells = file.column_sample().map_or(shape.len(), |sample| sample.full_cells());
+        let volumes_result = match preflight_iso_volume_shape(file.nz, volume_cells) {
             Ok(_) => isolate_panics("isobaric volumes", || {
                 build_iso_volumes(file, timeidx, shape.len(), progress)
             }),

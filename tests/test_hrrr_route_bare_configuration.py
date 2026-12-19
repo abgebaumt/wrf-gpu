@@ -247,6 +247,48 @@ def test_an_imported_configuration_gets_the_namelists_it_was_imported_from(
     assert written["namelist_input"].read_text(encoding="utf-8") == rendered
 
 
+def test_a_parameter_set_rides_the_namelists_the_route_writes(tmp_path, authored):
+    """A [physics_params] set on the HRRR route reaches the run.
+
+    THE BREAKAGE: the route re-reads the namelists it writes, which have
+    no spelling for a parameter set, so the re-read declared no set in the
+    process the configuration had bound to one, and
+    :func:`gpuwm.physics_params.declare` refused every set ("declares
+    physics parameter set none but this process already runs set ...")
+    before the fetch.  Measured on a 3 km HRRR `gpuwm go` with
+    sas.tfac = 0.25, 17 Dec 2026.
+    """
+
+    from gpuwm import physics_params as pp
+    from gpuwm.hrrr_hierarchy_direct import _native_experiment
+    from gpuwm.hrrr_route_inputs import run_route_inputs
+
+    _plan_unused, config = authored
+    values = {}
+
+    def add_set(raw):
+        # A constant of a scheme the authored suite runs.
+        surface = raw["shared"].get("sf_sfclay_physics")
+        values.update({"mynn.czil": 0.1} if surface == 5 else {"ruc.rs": 1.2})
+        raw["physics_params"] = {"name": "route-member", "values": dict(values)}
+
+    _bare(config, edit=add_set)
+    raw = tomllib.loads(config.read_text(encoding="utf-8"))
+    pp.reset_for_tests()
+    try:
+        exp = _experiment(config)
+        assert exp.physics_params is not None and pp.active() == exp.physics_params
+        assert run_route_inputs(config, exp, raw=raw) is None
+        written = run_route_inputs(config, exp, raw=raw,
+                                   into=tmp_path / "run" / "route-inputs")
+        native, _, _ = _native_experiment(written["wps_namelist"],
+                                          written["namelist_input"])
+        assert native.physics_params.sha256() == exp.physics_params.sha256()
+        assert pp.active().changed() == tuple(sorted(values))
+    finally:
+        pp.reset_for_tests()
+
+
 # ---------------------------------------------------------------------------
 # A child that never mentions radiation.  `radt = 0` means "not stated
 # here", so the child runs radt_minutes (twelve minutes), and the route's

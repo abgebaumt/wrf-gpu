@@ -1091,11 +1091,26 @@ MYNN_COLUMN_MASS_FUNCS = frozenset({
     "mynn_dmp_mf_columns"})
 MYNN_COLUMN_MASS_VERSIONS = ("gsd_41", "wrf_471", "wrf_480")
 
+#: The define that compiles correct-mode MY3 (RunConfig.mynn_fill_heat_once:
+#: the moisture repair's fill heats its layer once, NCAR/MYNN-EDMF e4476911)
+#: into the tendency kernel: theta is built before the repair, which adds the
+#: heat of its own fill.  WRF 4.6.1 builds it after, from the thl the repair
+#: has heated and the condensate it has filled, so a cloud-water or ice fill
+#: is counted twice (WOOF issue 6).  The other kernels never call the
+#: repair.  ArWen+'s fused tendency solve carries the same define.
+MYNN_FILL_HEAT_ONCE_DEFINE = (("MYNN_FILL_HEAT_ONCE", 1),)
+MYNN_FILL_HEAT_ONCE_FUNCS = frozenset({"mynn_tendencies_columns"})
+#: The generations whose tendency kernel is this unit's.  wrf_471 and wrf_480
+#: are their own generated sources and do not read MY3 yet
+#: (correct_mode.KEY_UNREAD).
+MYNN_FILL_HEAT_ONCE_VERSIONS = ("wrf_461", "gsd_41")
+
 
 def mynn_pbl_kernel(func: str, bl_mynn_version: str = "wrf_461", shape=(),
                     mynn_fixes_v61: bool = False,
                     mynn_boulac_down_sign: bool = False,
-                    mynn_column_mass: bool = False):
+                    mynn_column_mass: bool = False,
+                    mynn_fill_heat_once: bool = False):
     """The ``mynn_pbl.cu`` kernel ``func`` compiled for one MYNN generation.
 
     ``mynn_fixes_v61`` (RunConfig.mynn_fixes_v61) loads the kernels the
@@ -1110,6 +1125,11 @@ def mynn_pbl_kernel(func: str, bl_mynn_version: str = "wrf_461", shape=(),
     ``mynn_column_mass`` (correct-mode MY2) compiles the gsd_41 transport
     kernels with ``MYNN_COLUMN_MASS``: the fork's vertical fluxes carry the
     air density.  Off, they are the fork's as before.
+
+    ``mynn_fill_heat_once`` (correct-mode MY3) compiles the tendency kernel,
+    in the frozen unit and in the ``mynn_pbl_v61`` unit alike, with
+    ``MYNN_FILL_HEAT_ONCE``: the moisture repair's fill heats its layer once
+    (NCAR/MYNN-EDMF e4476911).  Off, it is WRF's, which heats it twice.
     """
 
     _mynn_version_check(bl_mynn_version)
@@ -1117,6 +1137,13 @@ def mynn_pbl_kernel(func: str, bl_mynn_version: str = "wrf_461", shape=(),
     w30 = mynn_w30.enabled()
     if w30:
         mynn_column_mass = False   # its own solve is in dry-air mass already
+        mynn_fill_heat_once = False   # its own water solve has no repair
+    fill = ()
+    if mynn_fill_heat_once and (func in MYNN_FILL_HEAT_ONCE_FUNCS or func == "mynn_gsd41_tendencies_fast"):
+        if bl_mynn_version not in MYNN_FILL_HEAT_ONCE_VERSIONS:
+            raise ValueError("mynn_fill_heat_once is compiled into the wrf_461 "
+                             f"and gsd_41 tendency kernel only, not {bl_mynn_version!r}")
+        fill = MYNN_FILL_HEAT_ONCE_DEFINE
     if mynn_fixes_v61:
         if bl_mynn_version != "wrf_461":
             raise ValueError("mynn_fixes_v61 edits the wrf_461 unit; "
@@ -1124,8 +1151,9 @@ def mynn_pbl_kernel(func: str, bl_mynn_version: str = "wrf_461", shape=(),
         from gpuwm.core.mynn_pbl_v61 import MYNN_V61_FUNCS
         if func in MYNN_V61_FUNCS and not (w30 and func == "mynn_tendencies_columns"):
             from gpuwm.core import regional_speed
-            if regional_speed.fast_libm_enabled():
-                return get_kernel_int_defines("mynn_pbl_v61", func, (("MYNN_FAST_MATH", 1),), shape)
+            v61 = ((("MYNN_FAST_MATH", 1),) if regional_speed.fast_libm_enabled() else ()) + fill
+            if v61:
+                return get_kernel_int_defines("mynn_pbl_v61", func, v61, shape)
             return get_kernel("mynn_pbl_v61", func, shape)
     from gpuwm.core import regional_speed
     defines = () if bl_mynn_version == "wrf_461" else (("MYNN_GSD41", 1),)
@@ -1148,6 +1176,7 @@ def mynn_pbl_kernel(func: str, bl_mynn_version: str = "wrf_461", shape=(),
             raise ValueError("mynn_column_mass is compiled into the gsd_41 "
                              f"transport kernels only, not {bl_mynn_version!r}")
         defines = defines + MYNN_COLUMN_MASS_DEFINE
+    defines = defines + fill
     if not defines:
         return get_kernel("mynn_pbl", func, shape)
     return get_kernel_int_defines("mynn_pbl", func, defines, shape)
@@ -1214,6 +1243,7 @@ def _tendency_launch(
     bl_mynn_cloud_tendency_form: str = "wrf_461",
     mynn_fixes_v61: bool = False,
     mynn_column_mass: bool = False,
+    mynn_fill_heat_once: bool = False,
 ) -> MynnTendenciesResult:
     """Launch ``mynn_tendencies_columns`` for one already-validated batch."""
 
@@ -1235,7 +1265,8 @@ def _tendency_launch(
     ice_args = ((interfaces.get("s_awqi", np.uint64(0)),) if mynn_w30.enabled() else ())
     kernel = mynn_pbl_kernel("mynn_tendencies_columns", bl_mynn_version, (nz, 1, ncol),
                              mynn_fixes_v61=mynn_fixes_v61,
-                             mynn_column_mass=mynn_column_mass)
+                             mynn_column_mass=mynn_column_mass,
+                             mynn_fill_heat_once=mynn_fill_heat_once)
     kernel(
         (blocks,), (_TPB,),
         (
@@ -1351,6 +1382,7 @@ def mynn_tendencies_default_cuda(
     bl_mynn_cloud_tendency_form: str = "wrf_461",
     mynn_fixes_v61: bool = False,
     mynn_column_mass: bool = False,
+    mynn_fill_heat_once: bool = False,
 ) -> MynnTendenciesResult:
     """Evaluate WRF ``mynn_tendencies`` with the mass flux admitted on device.
 
@@ -1422,7 +1454,8 @@ def mynn_tendencies_default_cuda(
     result = _tendency_launch(columns, interfaces, scalars, ncol, nz, onoff,
                               work, bl_mynn_version, bl_mynn_cloud_tendency_form,
                               mynn_fixes_v61=mynn_fixes_v61,
-                              mynn_column_mass=mynn_column_mass)
+                              mynn_column_mass=mynn_column_mass,
+                              mynn_fill_heat_once=mynn_fill_heat_once)
     if bl_mynn_mixscalars == 1:
         # The five stock qn solves (module_bl_mynn.F:4654-4860) in WRF's
         # solve order, launched from the scalar translation unit. The
@@ -1930,6 +1963,7 @@ def mynn_bl_driver_cuda(
     mynn_fixes_v61: bool = False,
     mynn_boulac_down_sign: bool = False,
     mynn_column_mass: bool = False,
+    mynn_fill_heat_once: bool = False,
 ) -> dict[str, cp.ndarray]:
     """Device twin of :func:`gpuwm.core.mynn_pbl.mynn_bl_driver`.
 
@@ -1960,6 +1994,13 @@ def mynn_bl_driver_cuda(
         # wrf_461 has nothing for it to change; its caller would claim it.
         raise ValueError("mynn_column_mass is read on bl_mynn_version="
                          f"{', '.join(map(repr, MYNN_COLUMN_MASS_VERSIONS))} only, got {bl_mynn_version!r}")
+    if type(mynn_fill_heat_once) is not bool:
+        raise TypeError("mynn_fill_heat_once must be a bool")
+    if mynn_fill_heat_once and bl_mynn_version not in MYNN_FILL_HEAT_ONCE_VERSIONS:
+        # MY3 is compiled into this unit's tendency kernel only; the WRF 4.7.1
+        # and 4.8.0 sources would heat a fill twice while the call claims once.
+        raise ValueError("mynn_fill_heat_once is read on bl_mynn_version="
+                         f"'wrf_461' or 'gsd_41' only, got {bl_mynn_version!r}")
     from gpuwm.core import mynn_w30
     w30 = mynn_w30.enabled()
     if w30:
@@ -2414,6 +2455,7 @@ def mynn_bl_driver_cuda(
         bl_mynn_cloud_tendency_form=bl_mynn_cloud_tendency_form,
         mynn_fixes_v61=mynn_fixes_v61,
         **column_mass,
+        **({"mynn_fill_heat_once": True} if mynn_fill_heat_once else {}),
     )
 
     # module_bl_mynn.F:5358 retrieve_exchange_coeffs.

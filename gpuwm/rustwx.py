@@ -611,12 +611,52 @@ RENDERER_ABI_MARKER = (
     "mesh:\tmeshdiff:\tselectable_slugs\t"
     "gpuwm-rw-wrfbatch-layout-v1\t--layout\tauto\tfixed\t"
     "--size-class\t--scale\t--pair-sheet\t"
+    "gpuwm-rw-wrfbatch-wind-arrows-v1\t--quivers\t--curved-quivers\t"
+    "--quiver-reference\t"
     "gpuwm-rw-wrfbatch-difference-v2\t--diff-against\t--diff-inputs-json\t"
     "--diff-label-a\t--diff-label-b\t--diff-labels\t"
     "--diff-sheet\tDIFFERENCE\tdiffering_cells\tRUSTWX_DIFFERENCE_TABLE\t"
+    "difference-composite-fill\t"
     "gpuwm-rw-wrfbatch-scale-override-v1\t--range\t--ladder\t"
     "gpuwm-rw-wrfbatch-observed-radar-v1\t--radar-volumes\t"
     "obs_radar_lowest_tilt\tobs_radar_composite")
+
+#: Speed-scaled wind arrows a map can draw at its barb points in place of
+#: barbs, by the renderer flag that asks for them: straight, or bent along
+#: the flow through each point.  Off unless asked.
+WIND_ARROW_STYLES = ("quivers", "curved-quivers")
+
+
+def wind_arrow_arguments(quivers: str | None,
+                         quiver_reference: float | None = None) -> list[str]:
+    """The renderer flags for wind arrows; ``[]`` when none were asked for.
+
+    ``quivers`` is one of :data:`WIND_ARROW_STYLES`; ``quiver_reference`` is
+    the key arrow's speed in knots (absent, the renderer takes the level's own,
+    one speed for every hour of a run).  A key with no arrows, an unknown style
+    or a speed that is not positive is refused here, with the words the renderer
+    would use.
+    """
+
+    if quivers is None:
+        if quiver_reference is not None:
+            raise ValueError(
+                "--quiver-reference sets the key of --quivers or "
+                "--curved-quivers; name one of them")
+        return []
+    if quivers not in WIND_ARROW_STYLES:
+        raise ValueError(
+            f"wind arrows {quivers!r} are not one of "
+            f"{', '.join(WIND_ARROW_STYLES)}")
+    arguments = ["--" + quivers]
+    if quiver_reference is not None:
+        speed = float(quiver_reference)
+        if not (speed > 0.0 and speed != float("inf")):
+            raise ValueError(
+                f"--quiver-reference {quiver_reference!r} is not a positive "
+                "speed in knots")
+        arguments.extend(("--quiver-reference", f"{speed:g}"))
+    return arguments
 
 #: The generic product families, read OUT of the pinned marker rather
 #: than listed again beside it.  The marker is the contract a built
@@ -2140,6 +2180,8 @@ def run_renderer(renderer: Path, wrfout: Path, *, store_root: Path,
                  scales=None,
                  scale_hold: Path | None = None,
                  layout_scale: float | None = None,
+                 quivers: str | None = None,
+                 quiver_reference: float | None = None,
                  ) -> tuple[list[Path], list[str],
                             list[tuple[str, str]]]:
     """Render one wrfout file into ``out_dir``; (written, failures, skipped).
@@ -2175,7 +2217,8 @@ def run_renderer(renderer: Path, wrfout: Path, *, store_root: Path,
         section_across_km=section_across_km, section_size=section_size,
         section_top_km=section_top_km, fills=fills, from_import=from_import,
         bounds=bounds, scales=scales, scale_hold=scale_hold,
-        layout_scale=layout_scale)
+        layout_scale=layout_scale,
+        quivers=quivers, quiver_reference=quiver_reference)
 
 
 RESIDENT_ENSEMBLE_ABI = (
@@ -2301,6 +2344,22 @@ def require_ensemble_diagnostic_reducer(renderer: Path | None = None) -> Path:
     return renderer
 
 
+#: The credit a run's start data asks for on every map, set by the door that knows the data (``gpuwm earth2``
+#: from its model row's ``map_credit``) or by the host. Unset, every label is what it was.
+SOURCE_CREDIT_ENV = "GPUWM_SOURCE_CREDIT"
+
+
+def with_source_credit(label: str) -> str:
+    """``label`` followed by the credit this run's maps must carry, when one is set.
+
+    Breakage it prevents: every ArWen map started from WeatherNext 2 said only "source: WOOF 3.0.18" (2026-12-18);
+    its weights and its ECMWF start are CC BY 4.0, which asks for the credit wherever the result is shown. ``|``
+    divides the map's metadata row, so it is printed as a comma.
+    """
+    credit = " ".join(os.environ.get(SOURCE_CREDIT_ENV, "").replace("|", ",").split())
+    return f"{label} · {credit}" if credit else label
+
+
 def product_source_label() -> str:
     """``WOOF <executing version>``, the stamp gpuwm.render.default_source_label
     puts on a plot, built here without importing gpuwm.render.
@@ -2316,10 +2375,10 @@ def product_source_label() -> str:
     try:
         version = executing_version()
     except Exception:                                   # noqa: BLE001
-        return "WOOF"
+        return with_source_credit("WOOF")
     if not version or version == UNKNOWN_VERSION:
-        return "WOOF"
-    return f"WOOF {version}"
+        return with_source_credit("WOOF")
+    return with_source_credit(f"WOOF {version}")
 
 
 def run_cyclone_product_renderer(renderer: Path, manifest: Path):
@@ -2588,6 +2647,8 @@ def run_renderer_series(renderer: Path, wrfouts, *, store_root: Path,
                         scales=None,
                         scale_hold: Path | None = None,
                         layout_scale: float | None = None,
+                        quivers: str | None = None,
+                        quiver_reference: float | None = None,
                         ) -> tuple[list[Path], list[str],
                                    list[tuple[str, str]]]:
     """One invocation over a whole wrfout SERIES, into ONE store.
@@ -2668,6 +2729,9 @@ def run_renderer_series(renderer: Path, wrfouts, *, store_root: Path,
     # ``RUSTWX_WIND_STREAMLINES`` keeps its existing meaning.
     if streamlines is not None:
         command.append("--streamlines" if streamlines else "--barbs")
+    # Speed-scaled wind arrows in place of barbs, only when asked: ``None``
+    # adds no argument, so every other invocation is unchanged.
+    command.extend(wind_arrow_arguments(quivers, quiver_reference))
     # 2.5.0: map overlays in geographic degrees and panel annotations.
     # Absent, the renderer runs no overlay code and the PNGs are
     # byte-identical to every earlier build -- which is what
@@ -2792,7 +2856,9 @@ def parse_difference_line(line: str) -> dict | None:
     for item in fields[1:]:
         name, sep, value = item.partition("=")
         if sep:
-            row[name] = value
+            # A unit with a space rides as one token with a no-break space
+            # (`units=10\u00a0s-1`); it is read back with its space.
+            row[name] = value.replace("\u00a0", " ")
     return row
 
 
@@ -2842,6 +2908,8 @@ def run_renderer_difference(renderer: Path,
                             height: int | None = None,
                             difference_table: str | None = None,
                             bounds: str | None = None,
+                            quivers: str | None = None,
+                            quiver_reference: float | None = None,
                             ) -> tuple[list[Path], list[str],
                                        list[tuple[str, str]], list[dict]]:
     """Draw products as run A minus run B for one valid time.
@@ -2894,6 +2962,7 @@ def run_renderer_difference(renderer: Path,
         command.extend(("--annotate", str(annotate)))
     if streamlines is not None:
         command.append("--streamlines" if streamlines else "--barbs")
+    command.extend(wind_arrow_arguments(quivers, quiver_reference))
     env = renderer_env()
     if difference_table:
         env[DIFFERENCE_TABLE_ENV] = difference_table

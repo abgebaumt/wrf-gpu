@@ -6,15 +6,16 @@ from cold forecast steps. WRF source and table provenance and the public-domain
 notice are in `../gfdleta/PROVENANCE.json` and `../gfdleta/WRF-NOTICE.txt`.
 CUDA and math-header notices remain beside the kernel source.
 
-Each filename contains the SHA256 of the complete compiler identity measured by
-`gpuwm.kernel_aot.compiler_identity()`. That identity includes the loaded NVRTC
-library's SHA256, CuPy/cache ABI, wheel versions, and compiler modes. The loader
-also verifies the recipe envelope, CUDA source, final arithmetic options,
+Each filename contains the SHA256 of the compiler binding (`gpuwm.kernel_pack.binding`) of the identity
+measured by `gpuwm.kernel_aot.compiler_identity()`: the loaded NVRTC library's SHA256, its package and version, and
+CuPy's compile modes. The CuPy release is not part of it since 3.0.18, so a CuPy 14.2 and a 14.3 install of one NVRTC
+read the same files; each row binds what CuPy adds to a request. The loader
+also verifies the recipe envelope, CUDA source, final arithmetic options, header trees,
 architecture, direct-NVRTC filename, and decoded ELF image SHA256. An incompatible
 compiler or changed source uses the ordinary compiler path. Explicit
 `GPUWM_AOT_PACK` selection and `GPUWM_AOT=off` keep their existing meaning.
 
-Included compiler environments use CuPy 14.2.0 with NVRTC 12.9.86 and 13.4.92
+Included compiler environments use NVRTC 12.9.86 and 13.4.92 (recorded with CuPy 14.2.0)
 (13.2.51 and 13.4.59 were retired in 3.0.8 for the first-run images below: no
 supported extra resolves them on a fresh install). Each supplement holds fast and WRF-exact recipes for these
 units:
@@ -88,7 +89,7 @@ This pack changes compiler scheduling and image delivery only.
 
 # First-run images for each extra's fresh resolve
 
-`firstrun-<compiler digest>.json.xz` holds, for one exact compiler identity,
+`firstrun-<compiler binding digest>.json.xz` holds, for one NVRTC build and the CuPy 14.2 and 14.3 installs of it,
 the images the documented first runs request that the identity's other
 shipped packs do not serve, recorded in a fresh install of each compiler: the
 PyTorch check (`--steps 1,6`, PyTorch installs), `gpuwm sensitivity` on
@@ -97,28 +98,32 @@ derivative-only options), on a real 3 km start (`--wrfinput`, exact and held)
 and on the LES case, `gpuwm run` on a real 3 km start (default suite and
 SA-TKE-EDMF with GFS SAS), and `gpuwm go` on 3 km domains with the
 `gpuwm domain` default suite, TEMPO and the HRRR suite. It
-rides the unit-family route above, with the same checks. Since 3.0.16 the four files are in gpuwm-kernels-startup and
-the 13.4.92 compiler pack is in this folder (the loader looks for each compiler-bound file in both companions), so each
-wheel stays under PyPI's 100,000,000 byte file limit. These files, the whole packs and the 13.4.92 compiler pack hold
-their images in groups (`gpuwm.kernel-pack/v2`, docs/kernel_packs.md), about half the bytes of images compressed one by
-one. A wheel file holds a share of its whole pack: every request of the default doors first (`--first`, their
-recordings; `tools/firstrun_doors.json` lists them and `tests/test_kernel_pack_fresh_resolve.py` checks the shipped packs
-hold them alone), then the requests with the most build compile seconds per byte, up to `--max-file-bytes`. The PyTorch
-check's images (its adjoint units) are too many for the wheels beside the forecast doors: a share holds what fits of them,
-and the whole pack, which a first PyTorch run fetches from the release's assets, holds them all:
+rides the unit-family route above, with the same checks. The 13.4.92 file and compiler pack, and the MSKF packs, are
+in this folder; the other three files and the GFDL packs are in gpuwm-kernels-startup (the loader looks for each
+compiler-bound file in both companions), so each wheel stays under PyPI's 100,000,000 byte file limit. Since 3.0.18 each file is bound to its NVRTC build, not the CuPy release, and
+holds the requests of a CuPy 14.2 and a CuPy 14.3 install of it: 14.3 adds its header folders after its cached route, so
+its requests are rows of their own at the final NVRTC request, and an image both releases compile alike is stored once
+(or, where a shipped pack loaded beside it holds it, named by digest). These files, the whole packs and the 13.4.92
+compiler pack hold their images in groups (`gpuwm.kernel-pack/v2`, docs/kernel_packs.md), about half the bytes of images
+compressed one by one. A wheel file holds a share of its whole pack: every request of the default doors first (`--first`
+and `--door-requests`, their recordings in each CuPy release's environment; `tools/firstrun_doors.json` lists them and
+`tests/test_kernel_pack_fresh_resolve.py` checks the shipped packs hold them alone), then the PyTorch check's requests
+by build compile seconds per byte, up to `--max-file-bytes`; the whole pack, which a first run fetches from the
+release's assets, holds them all:
 
 | NVRTC | bytes | default doors held whole |
 |---|---|---|
-| 13.4.92 | 20,125,656 | `gpuwm go` from HRRR, `gpuwm go` from GFS and `gpuwm run --wrfinput` |
-| 13.2.86 | 23,827,884 | `gpuwm go` from HRRR, `gpuwm go` from GFS and `gpuwm run --wrfinput` |
-| 12.9.86 | 22,500,176 | `gpuwm go` from HRRR, `gpuwm go` from GFS and `gpuwm run --wrfinput` |
-| 12.8.93 | 25,518,460 | `gpuwm go` from HRRR, `gpuwm go` from GFS and `gpuwm run --wrfinput` |
+| 13.4.92 | 23,389,924 | `gpuwm go` from HRRR, `gpuwm go` from GFS, `gpuwm run --wrfinput` and `gpuwm go` on the 518 x 380 x 49 HRRR case |
+| 13.2.86 | 28,772,600 | `gpuwm go` from HRRR, `gpuwm go` from GFS, `gpuwm run --wrfinput` and `gpuwm go` on the 518 x 380 x 49 HRRR case |
+| 12.9.86 | 26,146,088 | `gpuwm go` from HRRR, `gpuwm go` from GFS, `gpuwm run --wrfinput` and `gpuwm go` on the 518 x 380 x 49 HRRR case |
+| 12.8.93 | 27,469,072 | `gpuwm go` from HRRR, `gpuwm go` from GFS, `gpuwm run --wrfinput` and `gpuwm go` on the 518 x 380 x 49 HRRR case |
 
 `gpuwm go` is one command on a 3 km domain of the `gpuwm domain` default suite; from HRRR it starts with HRRR's own
-vertical motion and particle numbers. `gpuwm run --wrfinput` is a real 3 km case. The `gpuwm go` recordings were made
-on cards of 32 GB and 24 GB. The MYNN boundary layer, the acoustic step, the advection and the boundary relaxation are
-compiled for the number of columns a card takes at once, so a domain of another size still compiles those few kernels at
-its first run. Rows whose source only an earlier tree's kernel unit made leave every pack at each rebuild.
+vertical motion and particle numbers. `gpuwm run --wrfinput` is a real 3 km case. The recordings were made in fresh
+installs on cards of 32 GB and 24 GB (and 16 GB for `gpuwm go` from HRRR and `gpuwm run --wrfinput`), with CuPy 14.2.0
+and 14.3.0. The MYNN boundary layer, the acoustic step, the advection and the boundary relaxation are compiled for the
+number of columns a card takes at once, so a domain of another size still compiles those few kernels at its first run.
+Rows whose source only an earlier tree's kernel unit made leave every pack at each rebuild.
 The manifest names the kernel unit of each
 request whose source is a unit's plain source, and the same test fails when the tree's source of a door unit no
 longer makes the listed request: re-record the doors and rebuild every pack that holds the unit (in 3.0.8 the
@@ -129,7 +134,7 @@ requests to a whole pack with `--base-pack` (its images are kept, only what it
 lacks compiles).
 
 The whole pack of each identity is a release asset beside the bridges bundle,
-`gpuwm-kernel-images-v<version>-<first 16 of the compiler digest>.json.xz`,
+`gpuwm-kernel-images-v<version>-<first 16 of the compiler binding digest>.json.xz`,
 pinned by size and SHA-256 in `kernel-image-pins.json` here. `gpuwm.kernel_images`
 fetches it on first use into `<CuPy kernel cache>/gpuwm-kernel-images/` from the
 release's download URL, or from `GPUWM_BRIDGE_ASSET_URL_BASE` (another URL, or a

@@ -82,7 +82,12 @@ run-statistic planes in `<domain>-<frames>-hub-statistics.nc`. The request
 (`<domain>-<frames>-hubwind-receipt.json`) carry the same name: `<frames>` is the
 first and last valid time the request draws (`20261210T120000Z-20261210T150000Z`,
 or one time for one frame), so frames drawn side by side into one folder never
-share a file. Rust maps follow
+share a file. The whole name a consumer reads is
+`<domain>[-place<N>]-<frames>[-t<N>]-hubwind-receipt.json` in the `--out` folder
+(`-place<N>` when the inputs hold several places, `-t<N>` for one `--timeidx`;
+3.0.16 and earlier wrote `<domain>-hubwind-receipt.json`); its `maps` lists every
+map drawn, and `"header": "catalog-rows-v1"` says each map's title row already
+names its valid time and lead. Rust maps follow
 `<domain>/<product>_<height>m/<day>/`. No Python numerical processing or weather
 plotting is involved.
 
