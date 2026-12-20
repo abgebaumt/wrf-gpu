@@ -5383,6 +5383,10 @@ class PhysicsDriver:
             owner.records = SurfaceRecords(f, contract,
                                            pending_rainbl=self._pending_rainbl,
                                            resident=True, direct_forcing=True)
+        # SSIB takes XLAND and IVGTYP as arguments on every call, so the record
+        # follows a lake lakeini handed back to water and a restored land use.
+        owner.static[0][...] = f["xland"].reshape(-1)
+        owner.static[1][...] = f["ivgtyp"].reshape(-1)
         now = owner.start_time + timedelta(seconds=float(self.state.elapsed_seconds))
         julian = now.timetuple().tm_yday - 1 + (now.hour*3600+now.minute*60+now.second)/86400.0
         owner.records.pack(owner, atmosphere, self.cldfra, nz=nz,
@@ -8632,7 +8636,8 @@ def initialize_physics(
         ocean_initial=None, ocean_continuation=False, hydro_parent_geometry=None,
         thermal_inertia=None, wind_legacy_static=None, irrigation=None,
         irr_ph_field=None, seaice_inputs=None, noahmp_crop_inputs=None,
-        noahmp_groundwater_inputs=None) -> PhysicsDriver:
+        noahmp_groundwater_inputs=None, lake_input_skin=None,
+        lake_state_carried=False) -> PhysicsDriver:
     """Allocate and attach persistent physics state and scheme callables.
 
     An mp-only configuration also receives a driver: microphysics itself is
@@ -8648,6 +8653,12 @@ def initialize_physics(
     is a host column loop that cost HRRR's 1.9 million columns about a
     minute of idle cards per rank, rank after rank, at every launch.  A
     domain that will be integrated from these inputs keeps the default.
+
+    ``lake_input_skin`` is the forcing's skin temperature before the soil
+    ingest put the SST on open water: the ice skin of a lake cell only the
+    lake analysis freezes.  ``lake_state_carried=True`` says the land state is
+    a running one (a moved nest, a downscaled child, a digital-filter pass),
+    so lake ice it already runs keeps its own skin and column.
 
     Inputs accept scalars or arrays broadcastable to ``(ny,nx)``; soil
     inputs accept scalars, four-element profiles, or ``(4,ny,nx)`` arrays.
@@ -8976,10 +8987,20 @@ def initialize_physics(
         "snowh": _as_2d(snow_depth, shape, "snow_depth"),
     }
     from gpuwm.ingest.lake_state import initialize_surface
-    lake_initial_state, lake_init_receipt = initialize_surface(
+    lake_initial_state, lake_init_receipt, lake_ice = initialize_surface(
         f, cfg, valid_time=radiation_start_time,
         latitude=radiation_latitude, longitude=radiation_longitude,
-        cold_start=lsm_cold_start)
+        cold_start=lsm_cold_start, input_skin=lake_input_skin,
+        native_surface=xland is not None, carried=lake_state_carried)
+    if lake_ice is not None:
+        # The land, water and ice categories above came from the input's ice.
+        # Everything below reads them again after the analysis's: the soil
+        # column, the roughness, the surface optics and every scheme's start.
+        landuse, landusef, soilctop = lake_ice.reclassify(
+            f, landuse, landuse_dataset=landuse_dataset, landusef=landusef,
+            soilctop=soilctop)
+        land = f["landmask"] >= DTYPE(0.5)
+        resolved_xland = f["xland"]
     if getattr(cfg, "sst_skin", 0):
         # f["sst"] is already its own copy (built above), independent of TSK,
         # which the skin write-back mutates.  It is not rebuilt here: a
@@ -9063,6 +9084,8 @@ def initialize_physics(
     f["sh2o"] = _as_soil(soil_moisture if liquid_moisture is None
                           else liquid_moisture, shape, "liquid_moisture",
                           layers=n_soil)
+    if lake_ice is not None:
+        lake_ice.start_columns(f, cfg)
     f["smcrel"] = cp.zeros((n_soil, *shape), dtype=DTYPE)
     if cfg.spp_lsm:
         f["field_sf"] = cp.zeros((n_soil, *shape), dtype=DTYPE)
@@ -9092,6 +9115,8 @@ def initialize_physics(
         # 273.15 K clamp in TSK), whatever array type the caller passed.
         f["tsk_save"] = cp.ascontiguousarray(f["tsk"].copy())
         f["tsk_sea"] = (f["tsk"] if sst is None else f["sst"]).copy()
+        if lake_ice is not None:
+            f["tsk_sea"] = cp.where(lake_ice.ice, f["sst"], f["tsk_sea"])
         for name in ("znt", "ust", "mol", "zol", "flhc", "flqc", "cpm",
                      "cqs2", "chs2", "chs", "qsfc", "qgh", "hfx", "qfx",
                      "lh"):
@@ -9980,6 +10005,11 @@ def initialize_physics(
             # (module_surface_driver.F:1365-1368); 0.5 for every LSM but
             # RUC, whose parameters resolved it from fractional_seaice.
             xice_threshold=lake_xice_threshold)
+        if lake_initial_state is not None:
+            # The lake columns hold the analysis's ice.  A fraction at or below
+            # lakeini's threshold stayed in XICE, so SEAICE showed ice on cells
+            # the sea-ice branch never runs.
+            f["xice"] = cp.where(f["lakemask"] == 1, DTYPE(0), f["xice"])
     if int(getattr(cfg, "sf_urban_physics", 0)) > 0:
         # urban_param_init + urban_var_init, after the LSM's own init and
         # on its initialized TSK/TSLB/TMN/SMOIS, exactly where

@@ -10,11 +10,11 @@
     "cupy.ReductionKernel",
     "cupy.cuda.compiler.compile_using_nvrtc"
   ],
-  "site_count": 589,
+  "site_count": 592,
   "site_count_by_kind": {
-    "cupy.ElementwiseKernel": 52,
+    "cupy.ElementwiseKernel": 54,
     "cupy.RawKernel": 59,
-    "cupy.RawModule": 358,
+    "cupy.RawModule": 359,
     "cupy.ReductionKernel": 14,
     "cupy.cuda.compiler.compile_using_nvrtc": 106
   },
@@ -23,7 +23,7 @@
       "cupy.RawKernel": 3
     },
     "package": {
-      "cupy.ElementwiseKernel": 41,
+      "cupy.ElementwiseKernel": 43,
       "cupy.RawKernel": 13,
       "cupy.RawModule": 165,
       "cupy.ReductionKernel": 10,
@@ -32,7 +32,7 @@
     "tests": {
       "cupy.ElementwiseKernel": 6,
       "cupy.RawKernel": 20,
-      "cupy.RawModule": 120,
+      "cupy.RawModule": 121,
       "cupy.ReductionKernel": 2,
       "cupy.cuda.compiler.compile_using_nvrtc": 32
     },
@@ -4244,6 +4244,42 @@
       "call_sha256": "c7a6be29daa5fc05358cd6156820fbce2545898c6701fe1829676d8caf34d507"
     },
     {
+      "site": "gpuwm/da/radar_tten.py::_theta_m_kernel#0",
+      "file": "gpuwm/da/radar_tten.py",
+      "qualname": "_theta_m_kernel",
+      "ordinal": 0,
+      "surface": "package",
+      "constructor": "cp.ElementwiseKernel",
+      "constructor_kind": "cupy.ElementwiseKernel",
+      "enclosing": "_theta_m_kernel",
+      "takes_caller_options": true,
+      "options_argument_present": false,
+      "options_expression": null,
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "return cp.ElementwiseKernel(",
+      "call_sha256": "da15269824cafe17df7fbfbea588ddf79affcfffb5b229c92e71341a8b9f63e1"
+    },
+    {
+      "site": "gpuwm/da/radar_tten.py::_theta_m_kernel#1",
+      "file": "gpuwm/da/radar_tten.py",
+      "qualname": "_theta_m_kernel",
+      "ordinal": 1,
+      "surface": "package",
+      "constructor": "cp.ElementwiseKernel",
+      "constructor_kind": "cupy.ElementwiseKernel",
+      "enclosing": "_theta_m_kernel",
+      "takes_caller_options": true,
+      "options_argument_present": false,
+      "options_expression": null,
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "return cp.ElementwiseKernel(",
+      "call_sha256": "6635e38433b8cf6fb2308f97e1b50b7923c95fe3c118349d536875b1321b8f42"
+    },
+    {
       "site": "gpuwm/ensemble/batch_fluxes.py::_compiled#0",
       "file": "gpuwm/ensemble/batch_fluxes.py",
       "qualname": "_compiled",
@@ -7092,6 +7128,28 @@
       "call_sha256": "92e13bcfea53d3fecb60b391d365a078a75e195bcee952ae9d634b29309e5ff9"
     },
     {
+      "site": "tests/test_moist_theta_readers_gpu.py::test_observation_nudging_packs_dry_theta_and_converts_its_tendency#0",
+      "file": "tests/test_moist_theta_readers_gpu.py",
+      "qualname": "test_observation_nudging_packs_dry_theta_and_converts_its_tendency",
+      "ordinal": 0,
+      "surface": "tests",
+      "constructor": "cp.RawModule",
+      "constructor_kind": "cupy.RawModule",
+      "enclosing": "test_observation_nudging_packs_dry_theta_and_converts_its_tendency",
+      "takes_caller_options": true,
+      "options_argument_present": true,
+      "options_expression": "(\"--std=c++17\",)",
+      "options": [
+        "--std=c++17"
+      ],
+      "options_element_expressions": [
+        "\"--std=c++17\""
+      ],
+      "options_are_literal": true,
+      "text": "module = cp.RawModule(code=source, options=(\"--std=c++17\",))",
+      "call_sha256": "85ea296e45e22da980a216f43aec58e34b8e4a0036a51d60b18486fbdc3d4ab8"
+    },
+    {
       "site": "tests/test_morrison_finite_conservation.py::test_cancelled_mass_cannot_export_negative_surface_precipitation#0",
       "file": "tests/test_morrison_finite_conservation.py",
       "qualname": "test_cancelled_mass_cannot_export_negative_surface_precipitation",
@@ -7125,7 +7183,7 @@
       "options_element_expressions": null,
       "options_are_literal": false,
       "text": "module = cp.RawModule(",
-      "call_sha256": "f751f8f8c0e8a815c5fcf521f09a70d5e40b54252ca77686355638ed7b3f31db"
+      "call_sha256": "9bd76f5011454526acaee9e5d5d104193300fa6e4c78097dd5057c566d9f987e"
     },
     {
       "site": "tests/test_morrison_wrf461_parity.py::test_wrf_comparison_detects_a_latent_heat_perturbation#0",

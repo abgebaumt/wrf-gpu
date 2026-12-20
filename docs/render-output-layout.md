@@ -272,7 +272,10 @@ fitted to the difference instead and the receipt line names the rule
 (`adaptive(table=10,...)`). `--diff-table auto` fits every bar to its
 own difference, and `--diff-table FILE` replaces the fixed ranges with
 a JSON table in the schema of
-`tools/rustwx/crates/rustwx-render/data/difference.json`.
+`tools/rustwx/crates/rustwx-render/data/difference.json`. A row of that
+file with `"fixed": true` keeps its bar in every frame, also where the
+frame's differences would all be drawn neutral. An end of the bar is
+pointed when a difference on the map lies past it.
 The valid times come from the history records. `--timeidx N` selects
 run A's record and matches run B at that time, even when it is a
 different record number in run B. Files use the per-file record number;

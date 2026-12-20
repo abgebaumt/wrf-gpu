@@ -567,6 +567,15 @@ _SKIP_SITES = frozenset({
     ("test_thompson_aerosol_adapter.py",
      "test_reused_classic_launchers_receive_the_mp8_argument_shape_strict",
      "marker:skipif"),
+    # Each holds a property only a default process has, and skips on the strict leg: the in-place vapour fill before
+    # the fork call (a strict column fills inside the kernel), and the contraction pin of the saturation fit (a strict
+    # unit contracts nothing).  Both run on the default leg.
+    ("test_thompson_aerosol_adapter.py",
+     "test_the_default_fork_call_fills_negative_vapour_where_wrf_39_does",
+     "marker:skipif"),
+    ("test_thompson_aerosol_adapter.py",
+     "test_the_contraction_pinned_saturation_fit_is_load_bearing_for_g3",
+     "marker:skipif"),
     # Renamed by the WRF exact chain (2.9.1 intake): it reproduces the
     # committed oracle on the receipt's libc, bounded on another.
     ("test_mp8_frozen.py",

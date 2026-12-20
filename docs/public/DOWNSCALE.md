@@ -76,6 +76,14 @@ gpuwm downscale: RUN\wrfout_d01_2024-05-06_00_00_00 south_north=48 does not matc
 Where such a file comes from depends on your route -- see
 [Route 2](#route-2-the-prepared-sources), which writes one per nest.
 
+The child's lake temperature and ice are bound at its own start, from the
+source its parent's run names (`lake_state_source`, `auto` unless the parent
+set another). `--lake-state forcing` keeps the lakes as the parent ran them and
+requests nothing; `--lake-state ROW` and `--lake-state-path FILE` name a source,
+as on `gpuwm run`. The plan and the run each print the choice, and `report.json`
+records it as `lake_initialization`
+([lake-state-initialization.md](../lake-state-initialization.md)).
+
 Matching dimensions alone do not establish the grid. An explicit surface
 must include `XLAT` and `XLONG` matching the selected child placement. The
 front door compares them with native parent-to-child mass coordinates,

@@ -6,7 +6,7 @@ cold 1925 files while a 2015 request answered in 0.2 s; a paid box lost its firs
 a second machine's repro of the same start took 52 min. These tests run the real acquisition (gpuwm.cf_archive_fetch.acquire,
 with the installed rw_netcdf reader and invariant binding) against a local THREDDS server whose subset service, file
 server and OPeNDAP service time out (OPeNDAP answers only the soil files, which NCAR's copy lacks), and a local NCAR
-server that answers HTTP byte ranges, and check: the 11 fields and 2 invariants NCAR holds are remade on PSL's grid with
+server that answers HTTP byte ranges, and check: the 13 fields and 2 invariants NCAR holds are remade on PSL's grid with
 PSL's attributes, by the table's interpolation; the soil files come through OPeNDAP; each failed service is asked once
 and then left alone; and with the store set, a second machine with an empty cache asks nobody. No network beyond
 127.0.0.1.
@@ -202,7 +202,7 @@ def test_both_psl_services_failing_hands_the_start_to_ncar(tmp_path, archive, ca
     served = {entry["path"]: entry.get("served", {}).get("served_by") for entry in manifest["files"]}
     soil = {"tsoil.2015.nc", "soilw.2015.nc"}
     assert {name for name, by in served.items() if by == "opendap"} == soil
-    assert len([name for name, by in served.items() if by == "mirror"]) == 13
+    assert len([name for name, by in served.items() if by == "mirror"]) == 15
     # Each failed PSL service is asked once and then left alone; OPeNDAP goes on serving the soil it answers.
     assert len([p for p in asked_psl if "/ncss/" in p]) == 1 and len([p for p in asked_psl if "/fileServer/" in p]) == 1
     cold = [p for p in asked_psl if "/dodsC/" in p and "/subsfc" not in p]
@@ -393,7 +393,7 @@ def test_ncar_answering_429_and_a_stalled_range_still_feeds_the_start(tmp_path, 
         _with_mirror(tmp_path, ncar.base)
         manifest = _missouri(tmp_path / "inputs")
     served = {entry["path"]: entry.get("served", {}).get("served_by") for entry in manifest["files"]}
-    assert len([name for name, by in served.items() if by == "mirror"]) == 13
+    assert len([name for name, by in served.items() if by == "mirror"]) == 15
     # every file NCAR served by byte range was first refused with a 429, and one range stalled past the timeout
     assert "/anl/anl_mean_2015_HGT_pres.nc" in ncar.refused and len(ncar.refused) >= 10 and len(ncar.stalled) == 1
     with netcdf_file(tmp_path / "inputs" / "air.2015.nc", "r", mmap=False) as nc:

@@ -924,7 +924,8 @@ def apply_to_experiment(text: str, request: Mapping[str, Any], *, load: bool = T
     # 3.5-4 K on its first step.  A file already on RUC keeps what it runs
     # (an imported WRF namelist is the parity path), and a value the file
     # or the request states is kept.
-    from gpuwm.physics_source_defaults import authored_ruc_defaults
+    from gpuwm.physics_source_defaults import (authored_ruc_defaults,
+                                               suite_physics_defaults)
 
     def file_land() -> Any:
         root = tables[0] if tables else {}
@@ -935,6 +936,14 @@ def apply_to_experiment(text: str, request: Mapping[str, Any], *, load: bool = T
         for key, value in authored_ruc_defaults(full.get("sf_surface_physics", file_land())).items():
             if key not in full and key not in shared and not any(key in table for table in tables):
                 full[key] = value
+        # ... and a suite named on a file of another land model brings the
+        # settings ``gpuwm domain`` writes for it, unless the mix puts
+        # another land model under the suite.
+        if int(full.get("sf_surface_physics") or 0) == int(
+                _suite_switches(base).get("sf_surface_physics") or 0):
+            for key, value in suite_physics_defaults(base).items():
+                if key not in full and key not in shared and not any(key in table for table in tables):
+                    full[key] = value
     # A switch the FILE's own suite stated in [shared], with that suite's
     # value, that the mix does not set belongs to the file's suite, not to
     # the mix: it is taken out, so the grid runs what the mix's suite runs

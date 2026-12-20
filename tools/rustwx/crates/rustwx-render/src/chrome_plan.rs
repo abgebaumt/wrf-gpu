@@ -618,6 +618,10 @@ pub(crate) fn draw_plan_colorbar(
     lo: f64,
     hi: f64,
 ) {
+    let (x, y, w, h) = colorbar::draw_pointed_ends(
+        img, cmap, (bar.x, bar.y, bar.w, bar.h), side == BarSide::Right, presentation,
+    );
+    let bar = PlanRect { x, y, w, h };
     match side {
         BarSide::Right => colorbar::draw_vertical_colorbar(
             img, cmap, bar.x, bar.y, bar.w, bar.h, mode, presentation,

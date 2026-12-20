@@ -171,6 +171,33 @@ def test_hourly_product_descriptor_survives_decode_and_geometry(tmp_path, hour_r
         assert arguments[arguments.index("--product") + 1] == row["product"]
 
 
+def test_reflectivity_decode_masks_cells_beyond_radar_range(tmp_path, hour_request, monkeypatch):
+    """MRMS writes no echo (-99) out to 460 km from a radar, where the lowest beam is above a shallow
+    shower; the check counted those cells as observed no-echo (HiresW Hawaii, 2026-12-01 12Z: about
+    82 % of the domain observed, FSS 0.00 to 0.15).  The composite decode asks rw_mrms to mask cells
+    beyond the 230 km radar range; precipitation rows are not reflectivity and take no range."""
+    calls = {}
+
+    def command(door, operation, arguments, schema, **kwargs):
+        calls.setdefault(operation, []).append(arguments)
+        if operation == "nearest":
+            return {"frame": {"valid_time": hour_request["valid_time"]}}
+        if operation == "fetch":
+            return {"files": [{"path": str(tmp_path / "observation.grib2")}]}
+        return {}
+
+    monkeypatch.setattr(visuals, "_door", command)
+    for key in ("composite_reflectivity", "precipitation_1h"):
+        row = next(row for row in visuals.OBSERVATION_ROWS if row["key"] == key)
+        visuals.fetch_radar(hour_request, row, [-161, 18, -154, 23], tmp_path / key, timeout=30)
+    reflectivity, precipitation = calls["decode"]
+    assert reflectivity[reflectivity.index("--radar-range-km") + 1] == "230"
+    assert "--radar-range-km" not in precipitation
+    assert all("--radar-range-km" not in arguments for arguments in calls["grid"])
+    from gpuwm.obs.frontdoor import MRMS
+    assert MRMS.abi_marker.endswith("\tradar_range_km")
+
+
 def test_future_inputs_survive_an_exhausted_observation_budget(tmp_path, hour_request, native, monkeypatch):
     prepared_calls = []
 

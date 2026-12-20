@@ -4270,6 +4270,23 @@ pub fn cloud_yes_no_title(slug: &str) -> &'static str {
     }
 }
 
+/// The name a yes/no cloud plane takes over its panel on the cloud levels sheet, whose title carries
+/// [`CLOUD_YES_NO_MARK`] once for all three ([`CLOUD_YES_NO_LEVELS_TITLE`]).
+///
+/// THE BREAKAGE THIS PREVENTS (gpuwm-hex 0.7.8 globe, Europe view, 16 Dec 2026): each panel carried the whole
+/// "(cloud water or ice: yes/no)"; the middle one ran to two lines and stood above the other two.
+pub fn cloud_yes_no_layer(slug: &str) -> &'static str {
+    match slug {
+        "low_cloud_cover" => "Low cloud",
+        "middle_cloud_cover" => "Middle cloud",
+        "high_cloud_cover" => "High cloud",
+        _ => "Cloud",
+    }
+}
+
+/// The cloud levels sheet's title when its planes are yes/no.
+pub const CLOUD_YES_NO_LEVELS_TITLE: &str = "Cloud Levels (cloud water or ice: yes/no)";
+
 /// The note those maps carry instead of [`recipe_note`]'s.
 pub const CLOUD_YES_NO_NOTE: &str = "This run wrote no cloud fraction: cells with cloud water or ice (low below 2 km above the ground, middle 2-6 km, high above; total any). Add --history-field cldfrac_bl --history-field cldfrac for fractions.";
 

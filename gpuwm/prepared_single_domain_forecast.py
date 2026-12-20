@@ -6285,6 +6285,13 @@ def _validate_source_identity(
             if identity["water_temperature_overlay"] != expected_overlay:
                 raise ValueError("mapped water-temperature overlay identity differs from its declared bytes")
             allowed.update(case_fields)
+            if "gfs_snow_convention" in identity:
+                from gpuwm.case_data import gfs_preparation_policy_from_config
+                declared = gfs_preparation_policy_from_config(
+                    experiment_config, data, expected_sha256=experiment_config_sha256)
+                if identity["gfs_snow_convention"] != declared["gfs_snow_convention"]:
+                    raise ValueError("mapped gfs_snow_convention differs from experiment authority")
+                allowed.add("gfs_snow_convention")
         if layout == "mapped-hierarchy-d01-v1":
             allowed.update({
                 "target_contract", "nested_source_orography",

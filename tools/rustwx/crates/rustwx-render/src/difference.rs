@@ -103,9 +103,24 @@ pub struct DifferenceTitle {
     pub title: String,
 }
 
+/// `product_key` without the exact time a frame between whole hours carries
+/// behind its product (`_valid_20140215_000200z_lead_000h02m00s`).
+fn untimed_key(product_key: &str) -> &str {
+    match product_key.rsplit_once("_valid_") {
+        Some((head, time)) if time.contains("z_lead_") => head,
+        _ => product_key,
+    }
+}
+
 /// True when `product_key` is `product` or ends with `_<product>`: the key
 /// carries the domain in front of the product (`d01-3km_2m_temperature`).
+///
+/// WHAT BREAKAGE THIS PREVENTS (gate law): the frames of one loop on
+/// different bars. The key of a frame between whole hours ends in its time,
+/// so no row and no title named it: 2 m temperature stood on the table's
+/// +/-10 °F at 01:00 and on a bar fitted to the frame at 01:15.
 fn key_names(product_key: &str, product: &str) -> bool {
+    let product_key = untimed_key(product_key);
     product_key == product
         || product_key
             .strip_suffix(product)
@@ -119,6 +134,15 @@ pub struct DifferenceRow {
     pub product: String,
     pub units: String,
     pub half_range: f64,
+    /// The bar is this one whatever the frame holds. Without it a frame that
+    /// would be drawn all neutral has its bar fitted to it.
+    ///
+    /// WHAT BREAKAGE THIS PREVENTS (gate law): the hours of one map on
+    /// different bars. A caller that measured every lead and asked for one
+    /// bar got +/-0.1 hPa at 6 h and +/-0.5 hPa after, and the strongest
+    /// colours stood at the hour with the smallest differences.
+    #[serde(default)]
+    pub fixed: bool,
 }
 
 impl DifferenceTable {
@@ -406,6 +430,9 @@ pub fn half_range(
     values: &[f32],
 ) -> (f64, RangeRule) {
     if let Some(row) = table.row_for(product_key, units) {
+        if row.fixed {
+            return (row.half_range, RangeRule::Table);
+        }
         let (max_abs, _, _) = difference_extent(values);
         // Decide from the table's percentile of |A - B| over the cells that
         // differ, not from the single largest value: one cell past the
@@ -746,7 +773,7 @@ pub fn difference_title(
 ) -> String {
     let (base, domain) = chrome_plan::split_domain_label(a_title.unwrap_or(""));
     let mut base = if base.trim().is_empty() {
-        product_key.replace('_', " ")
+        untimed_key(product_key).replace('_', " ")
     } else {
         base
     };
@@ -982,6 +1009,19 @@ thread_local! {
 /// blue), so a difference panel keeps its stepped bands under every style.
 pub(crate) fn drawing_stepped() -> bool {
     DRAWING_STEPPED.with(std::cell::Cell::get)
+}
+
+/// Whether a value of the panel lies past the low and the high end of its
+/// bar: that end is drawn pointed.
+pub(crate) fn past_ends(values: &[f32], levels: &[f64]) -> [bool; 2] {
+    let (Some(low), Some(high)) = (levels.first(), levels.last()) else {
+        return [false; 2];
+    };
+    let mut finite = values.iter().copied().filter(|value| value.is_finite()).map(f64::from);
+    finite.try_fold([false; 2], |past, value| {
+        let past = [past[0] || value < *low, past[1] || value > *high];
+        if past == [true; 2] { Err(past) } else { Ok(past) }
+    }).unwrap_or_else(|both| both)
 }
 
 fn draw_stepped(
@@ -1354,6 +1394,74 @@ mod tests {
         let (half, rule) = half_range(table, "composite_reflectivity", "dBZ", &[0.0, 4.0, -10.0]);
         assert!(matches!(rule, RangeRule::Adaptive { .. }), "{rule:?}");
         assert!(half < 50.0);
+        // A caller's row marked fixed is the bar of every frame.
+        let own = DifferenceTable::overlaid(
+            r#"{"rows": [{"product": "var_mslp", "units": "hPa", "half_range": 1.5, "fixed": true}]}"#,
+        )
+        .unwrap();
+        for frame in [[0.02f32; 4], [0.4; 4], [9.0; 4]] {
+            let (half, rule) = half_range(&own, "hex60km_var_mslp", "hPa", &frame);
+            assert_eq!((half, rule), (1.5, RangeRule::Table));
+        }
+    }
+
+    /// WHAT BREAKAGE THIS PREVENTS (gate law): a band's colour was looked up
+    /// by its edge's position along the scale. On a +/-1.5 hPa bar the edges
+    /// fall just under a multiple of a tenth, the bands below zero took the
+    /// colour of the band before, and no difference was drawn pale blue.
+    #[test]
+    fn every_band_of_a_difference_bar_has_its_own_colour_at_any_range() {
+        let table = DifferenceTable::builtin();
+        let bands: Vec<crate::Rgba> = table.band_colors().into_iter().map(Into::into).collect();
+        for step in [1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0] {
+            for power in [0.01, 0.1, 1.0, 10.0] {
+                let half = step * power;
+                let mut request = MapRenderRequest::new(
+                    field(grid(3, 3, 0.0), "hPa", vec![(half * 1.2) as f32; 9]),
+                    ColorScale::Discrete(difference_scale(table, half)),
+                );
+                request.render_density =
+                    RenderDensity { fill: LevelDensity::default(), palette_multiplier: 1 };
+                for style in [StaticPlotStyle::OperationalFast, StaticPlotStyle::OperationalQuality2x] {
+                    DRAWING_STEPPED.with(|flag| flag.set(true));
+                    let cmap = crate::fill_colormap(&request, false, style);
+                    DRAWING_STEPPED.with(|flag| flag.set(false));
+                    assert_eq!(cmap.colors, bands, "+/-{half}");
+                    assert_eq!(cmap.legend_colors, bands, "+/-{half}");
+                    assert_eq!(cmap.levels, cmap.legend_levels, "+/-{half}");
+                    assert_eq!(cmap.pointed, [false, true], "+/-{half}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_between_whole_hours_keeps_its_products_row_and_title() {
+        let table = DifferenceTable::builtin();
+        let values = [12.0f32; 4];
+        let hour = difference_key(Path::new("/o/rustwx_wrf_20140215_0z_f001_d01-3km_2m_temperature.png"));
+        let between = difference_key(Path::new(
+            "/o/rustwx_wrf_20140215_0z_f000_d01-3km_2m_temperature_valid_20140215_000200z_lead_000h02m00s.png",
+        ));
+        assert_ne!(hour, between);
+        for key in [&hour, &between] {
+            assert_eq!(half_range(table, key, "°F", &values), (10.0, RangeRule::Table), "{key}");
+        }
+        for row in &table.titles {
+            let key = format!("d01-3km_{}_valid_20140215_000200z_lead_000h02m00s", row.product);
+            assert_eq!(table.title_for(&key), Some(row.title.as_str()), "{key}");
+        }
+        assert_eq!(untimed_key("d01_valid_rain"), "d01_valid_rain");
+    }
+
+    #[test]
+    fn a_bar_is_pointed_at_the_end_a_value_lies_past() {
+        let levels = [-1.5, 0.0, 1.5];
+        assert_eq!(past_ends(&[f32::NAN, -1.5, 1.5], &levels), [false, false]);
+        assert_eq!(past_ends(&[0.2, -1.6, f32::NAN], &levels), [true, false]);
+        assert_eq!(past_ends(&[2.0, 0.0], &levels), [false, true]);
+        assert_eq!(past_ends(&[2.0, -2.0, 0.0], &levels), [true, true]);
+        assert_eq!(past_ends(&[2.0], &[]), [false, false]);
     }
 
     #[test]

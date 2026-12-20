@@ -384,6 +384,7 @@ from gpuwm.metem_door import metgrid_run_reads_lai12m  # noqa: E402  (the door o
 def metgrid_soil(case, cfg, *, fractional_seaice):
     """Bind the actual WPS soil coordinates to the existing soil remapper."""
     from gpuwm.config import soil_layer_count
+    from gpuwm.ingest.land_state import SoilClassPosition
     from gpuwm.ingest.ruc_soil import preprocess_land_surface_soil
     from gpuwm.ingest.soil_contract import MAPPED_SOIL_TEMPERATURE, MAPPED_SOIL_MOISTURE
     from gpuwm.native_wrf_contract import canonical_noah_surface
@@ -431,13 +432,20 @@ def metgrid_soil(case, cfg, *, fractional_seaice):
     fields.update({name:static[name] for name in ('LANDSEA','SKINTEMP','SST','SEAICE','XICE','SNOW','SNOWH') if name in static})
     fields[MAPPED_SOIL_TEMPERATURE] = temperature
     fields[MAPPED_SOIL_MOISTURE] = moisture
+    # ECMWF's water is read against ECMWF's own soil class where the cells are.
+    # met_em files do not say which ECMWF product it came from: ERA5's map.
+    position = None
+    if 'XLAT_M' in static and 'XLONG_M' in static:
+        position = SoilClassPosition(np.asarray(static['XLAT_M'], dtype=np.float64),
+                                     np.asarray(static['XLONG_M'], dtype=np.float64), 'native')
     prepared = preprocess_land_surface_soil(fields, sf_surface_physics=cfg.sf_surface_physics,
         num_soil_layers=soil_layer_count(cfg), soil_type=static['SCT_DOM'],
         deep_soil_temperature=static['TMN'], soil_layer_contract=contract,
         landmask=static['LANDMASK'], terrain=static['HGT_M'] if adjust else None,
         source_orography=case.source_orography if adjust else None,
         water_temperature_policy='wrf_compat', fractional_seaice=fractional_seaice,
-        seaice_threshold=float(getattr(cfg, 'seaice_threshold', 100.0)))
+        seaice_threshold=float(getattr(cfg, 'seaice_threshold', 100.0)),
+        soil_class_position=position)
     return static, replace(case.snapshot, fields=fields), canonical_noah_surface(prepared), contract
 
 
@@ -708,9 +716,58 @@ def metem_window_seconds(run, run_seconds):
         last_valid_time=run.experiment.start_time + timedelta(seconds=coverage))
 
 
+def metem_urban_columns(run) -> dict[int, int] | None:
+    """Each BEP+BEM domain's urban columns, off its first met_em file.
+
+    The forecast stage counts them on the prepared LU_INDEX, which is this
+    plane (:func:`gpuwm.prepared_domain_tree_forecast.tree_urban_columns`).
+    """
+    import numpy as np
+    from gpuwm import netcdf_bridge
+    from gpuwm.core.urban_state import (bem_workspace_counted,
+                                        prepared_urban_columns)
+    counts = {}
+    for domain in run.experiment.domains:
+        files = run.paths.get(domain.grid_id)
+        if not files or not bem_workspace_counted(domain.run):
+            continue
+        dataset_name = run.metadata[domain.grid_id].global_attributes.get('MMINLU')
+        if dataset_name is None:
+            continue
+        with netcdf_bridge.open_dataset(files[0]) as dataset:
+            if 'LU_INDEX' not in dataset.variables:
+                continue
+            plane = np.asarray(dataset.variables['LU_INDEX'][0])
+        count = prepared_urban_columns(domain.run, plane, landuse_dataset=str(dataset_name))
+        if count is not None:
+            counts[int(domain.grid_id)] = count
+    return counts or None
+
+
+def admit_metem_forecast(run, exp):
+    """The forecast stage's tile admission, asked before this door prepares."""
+    from gpuwm.boundary_fields import BOUNDARY_HYDROMETEOR_MASSES
+    from gpuwm.prepared_domain_tree_forecast import admit_tiles_before_preparing
+    root = run.metadata[exp.domains[0].grid_id]
+    admit_tiles_before_preparing(
+        exp, door='met_em', initialization_type=MetemInitialization,
+        boundary_interval_seconds=run.interval_seconds,
+        forcing_intervals=len(run.paths[exp.domains[0].grid_id]) - 1,
+        # The masses metgrid published are the ones the root's tables carry.
+        boundary_species=tuple(
+            name for name in BOUNDARY_HYDROMETEOR_MASSES
+            if root.global_attributes.get('FLAG_' + name.upper()) == 1),
+        urban_columns=metem_urban_columns(run))
+
+
 def prepare_metem_run(run, directory, *, run_seconds=None, preprocess_backend=None,
-                      cpu_bridge=None, vertical_grid=None, vertical_levels=None):
-    """One forcing state at a time, then immutable native prepared caches."""
+                      cpu_bridge=None, vertical_grid=None, vertical_levels=None,
+                      admit_forecast=None):
+    """One forcing state at a time, then immutable native prepared caches.
+
+    ``admit_forecast(run, exp)`` is the forecast door's own question about
+    memory, asked of the resolved experiment before anything is interpolated.
+    """
     import gc
     import re
     import tomllib
@@ -769,6 +826,8 @@ def prepare_metem_run(run, directory, *, run_seconds=None, preprocess_backend=No
             'preprocess_backend': road if isinstance(road, str) else road.name}))
     for warning in memory_receipt.get('warnings', ()):
         print(f'met_em: {warning}', flush=True)
+    if admit_forecast is not None:
+        admit_forecast(run, exp)
     directory = Path(directory)
     from gpuwm.prepared_documents import preparation_directory, json_bytes, write_document
 
@@ -1201,7 +1260,8 @@ def run_metem_forecast(directory, outdir, *, run_seconds=None, restart=None,
         worker_output = io_path(outdir)
         print('met_em: preparing native initial states and lateral boundaries.', flush=True)
         inputs = prepare_metem_run(run,worker_output/'input',run_seconds=run_seconds,
-                                   vertical_grid=vertical_grid,vertical_levels=vertical_levels)
+                                   vertical_grid=vertical_grid,vertical_levels=vertical_levels,
+                                   admit_forecast=admit_metem_forecast)
         announce_wrf_substitutions(run, inputs.prepared_root/'metgrid-import.json')
         plan = door_render_plan(worker_output, render_products=render_products,
                                 render_dir=None if render_dir is None else io_path(render_dir),

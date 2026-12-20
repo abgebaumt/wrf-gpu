@@ -157,6 +157,8 @@ _PROVIDERS: dict[str, tuple[str, ...]] = {
     "hexcore": ("gpuwm-hex",),
     "torch": ("torch",),
     "torch_harmonics": ("torch-harmonics",),
+    # tests/test_ad_torch_weathernext.py reads WeatherNext 2's own configuration ([weathernext2]).
+    "transformers": ("transformers",),
     "xarray": ("xarray",),
     # tools/hf_inventory.py, a maintainer inventory instrument -- see
     # _OPTIONAL_BY_DESIGN.
@@ -909,6 +911,10 @@ def test_all_covers_every_extra_a_forecast_user_needs(declaration, pyproject):
                  "a large install that must match the box CUDA build.",
         "torch-cu12": "the same PyTorch front, paired with the CUDA 12 "
                       "CuPy (gpuwm[gpu-cu12]); no forecast needs it.",
+        "weathernext2": "the PyTorch front with Transformers, for WeatherNext 2 "
+                        "frames (gpuwm.ad.torch.weathernext); no forecast needs it.",
+        "weathernext2-cu12": "the same, paired with the CUDA 12 front "
+                             "(gpuwm[torch-cu12]); no forecast needs it.",
         "publish": "maintainer-only mirror publishing, needs credentials "
                    "on a dataset repository no user has",
         "geog": "the PARITY FALLBACK for the high-resolution warp, not "

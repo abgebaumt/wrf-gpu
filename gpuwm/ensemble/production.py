@@ -238,6 +238,19 @@ def products_percentile(render_products=None):
                for term in product_spec_terms(str(render_products or "")))
 
 
+def pool_holds_gust(request, render_products=None):
+    """True for a run that keeps its members' pools and draws no map of its own while the host asks for percentiles
+    (GPUWM_ENSEMBLE_PERCENTILES): the pooled maps drawn from those pools then have the members' gust, its chance and its
+    percentiles, as a run that draws its own maps with the same switch has.
+
+    THE BREAKAGE THIS PREVENTS (the storm-scale rosters, 16 Dec 2026): each process of a pooled roster runs with
+    GPUWM_ENSEMBLE_MAPS=none, which also turned the percentile switch off, and with it the members' gust; the pooled
+    collector draws only fields every member's pool holds, so no pooled set had a chance of gusts, and a set with
+    gpuwm-hex members, whose pools hold gust, lost theirs."""
+    return bool(getattr(request, "member_pool", False) and ensemble_maps_off(render_products)
+                and percentile_levels() is not None)
+
+
 def ensemble_maps_off(render_products=None):
     """True when this process draws none of its own ensemble maps.
 
@@ -539,6 +552,7 @@ class PreparedEnsembleSession:
                 **({"render_products": ()} if ensemble_maps_off(getattr(self, "render_products", None)) else {}),
                 **({"experimental": True} if products_experimental(getattr(self, "render_products", None)) else {}),
                 **({"percentile": True} if products_percentile(getattr(self, "render_products", None)) else {}),
+                **({"gust": True} if pool_holds_gust(self.request, getattr(self, "render_products", None)) else {}),
                 columns_end_time=exp.start_time + timedelta(seconds=float(exp.run_seconds)),
                 **({"resume": True} if resumed is not None else {}))
         if self.request.cyclone_products and 'common_grid' in self.request.cyclone_products:

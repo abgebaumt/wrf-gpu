@@ -76,6 +76,7 @@ import os
 import re
 import shlex
 import shutil
+import textwrap
 import tomllib
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -4247,7 +4248,10 @@ def render_config(*, name: str, start_time: datetime, hours: int,
         shared["eta_levels"] = tuple(float(level) for level in levels)
     from gpuwm.physics_source_defaults import (authored_ruc_defaults,
                                                land_scoped_defaults,
-                                               recipe_physics_defaults)
+                                               recipe_physics_defaults,
+                                               suite_physics_defaults,
+                                               suite_snow_note)
+    shared.update(suite_physics_defaults(profile))
     shared.update(land_scoped_defaults(
         recipe_physics_defaults((fetch_hints or {}).get("source")),
         shared.get("sf_surface_physics"), shared.get("mp_physics")))
@@ -4476,6 +4480,13 @@ def render_config(*, name: str, start_time: datetime, hours: int,
             "# the parent chain and are never hand-typed "
             "(gpuwm/experiment.py).\n")
     header += nocturnal_note
+    snow_note = "" if physics_mix else suite_snow_note(
+        profile, (fetch_hints or {}).get("source"),
+        ruc_snow=shared.get("ruc_snow"),
+        sf_surface_physics=shared.get("sf_surface_physics"))
+    if snow_note:
+        header += "".join(f"# {line}\n" for line in textwrap.wrap(
+            "SNOW: " + snow_note + ".", 76))
     for note in cadence_notes:
         header += "# " + note + "\n"
     if time_step != recommended_time_step:
@@ -8613,6 +8624,13 @@ def _domain_main(args, *, sizing_budget: SizingBudget | None = None,
 
         print(f"physics: {profile} is the default for this grid, "
               f"{default_basis(args.source, finest_spacing_m(root_dx_m, ratios), len(ratios) + 1)}")
+    from gpuwm.physics_source_defaults import suite_snow_note
+
+    snow_note = suite_snow_note(
+        profile, args.source, ruc_snow=exp.domains[0].run.ruc_snow,
+        sf_surface_physics=exp.domains[0].run.sf_surface_physics)
+    if snow_note:
+        print(f"advisory: {snow_note}")
     # A changed switch is reported on the DEFAULT screen, not behind
     # --explain: the user asked for a suite by not naming one, and the
     # emission moved one of its switches.

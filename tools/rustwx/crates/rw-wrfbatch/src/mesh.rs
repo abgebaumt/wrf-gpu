@@ -64,7 +64,7 @@ use std::path::{Path, PathBuf};
 // `var:` route needs exactly the same arithmetic on exactly the same
 // grounds and two copies would be two answers.  Re-exported here so this
 // module's own path keeps working.
-pub use rustwx_products::viewer::{display_exponent, grams_per_kilogram, scaled_units};
+pub use rustwx_products::viewer::{display_exponent, drawn_units, scaled_units};
 
 use rustwx_render::{
     ColorScale, CoreField2D, CoreGridShape, CoreLatLonGrid, CoreProductKey,
@@ -123,13 +123,24 @@ pub struct MeshProduct {
     pub level: LevelSelect,
     pub log: bool,
     /// `@LO[..HI]`: the fill's range in the field's own units.  `LO` is also
-    /// the mask: a cell below it takes the theme's empty fill.
+    /// the mask: a cell below it takes the theme's empty fill.  On a
+    /// difference `@R` is the bar's reach either side of zero, and nothing
+    /// is masked ([`MeshProduct::reach`]).
     pub range: Option<(f64, Option<f64>)>,
     /// True for `meshdiff:`.
     pub difference: bool,
 }
 
 impl MeshProduct {
+    /// The reach a `meshdiff:` token names for its bar, in the field's own
+    /// units: `@R` draws -R to R, so every frame and every lead of a set can
+    /// share one bar.  A floor means nothing on a signed field, so `@-R..R`
+    /// is the same ask.
+    pub fn reach(&self) -> Option<f64> {
+        let (lo, hi) = self.range.filter(|_| self.difference)?;
+        Some(lo.abs().max(hi.map_or(0.0, f64::abs)))
+    }
+
     /// `mesh_qi_colmax` / `meshdiff_qi_colmax`: the product half of the
     /// output filename, request-safe and stable across runs.
     pub fn slug(&self) -> String {
@@ -252,6 +263,11 @@ pub fn parse_mesh_product(token: &str) -> Result<MeshProduct, String> {
             if bounds.next().is_some() {
                 return Err(format!(
                     "'{token}': a range is @LO or @LO..HI, not three values"
+                ));
+            }
+            if difference && lo.abs().max(hi.map_or(0.0, f64::abs)) == 0.0 {
+                return Err(format!(
+                    "'{token}': a difference's range is its reach either side of zero, above 0"
                 ));
             }
             (head, Some((lo, hi)))
@@ -1003,6 +1019,18 @@ fn render_one(
     slug: &str,
 ) -> Result<PathBuf, String> {
     let boundary = config.grid.boundary_mask.as_deref();
+    // The range is read from the cells the map shows.  With --mesh-bounds it
+    // was the whole mesh's: a storm on the other side of the globe set the
+    // bar of a map that did not show it.
+    let extent = &placeholder_domain.extent;
+    let on_map = |ring: &[(f64, f64)]| {
+        let (mut x, mut y) = ((f64::MAX, f64::MIN), (f64::MAX, f64::MIN));
+        for &(px, py) in ring.iter().filter(|(px, py)| px.is_finite() && py.is_finite()) {
+            x = (x.0.min(px), x.1.max(px));
+            y = (y.0.min(py), y.1.max(py));
+        }
+        x.1 > extent.x_min && x.0 < extent.x_max && y.1 > extent.y_min && y.0 < extent.y_max
+    };
     let mut finite_min = f64::INFINITY;
     let mut finite_max = f64::NEG_INFINITY;
     let mut cells = Vec::with_capacity(ring_starts.len());
@@ -1018,7 +1046,7 @@ fn render_one(
             .unwrap_or(false);
         let value = values.get(index).copied().filter(|value| value.is_finite());
         if let Some(value) = value {
-            if !on_boundary {
+            if !on_boundary && on_map(&ring) {
                 finite_min = finite_min.min(value);
                 finite_max = finite_max.max(value);
             }
@@ -1030,7 +1058,7 @@ fn render_one(
     }
     if !finite_min.is_finite() || !finite_max.is_finite() {
         return Err(format!(
-            "'{}': every cell of {} is masked or not finite on this frame",
+            "'{}': every cell of {} on this map is masked or not finite on this frame",
             product.token, product.field
         ));
     }
@@ -1038,7 +1066,7 @@ fn render_one(
     // The band this panel is drawn on: the named range clamps first, in
     // the field's own units, and only then is the decade taken, so one
     // exponent covers the cells, the levels and the legend.
-    let band = mesh_band(units, finite_min, finite_max, product.range);
+    let band = panel_band(product, units, finite_min, finite_max);
 
     // The named range's floor is also the mask, so a cell below it shows
     // the mesh rather than the ramp's bottom colour.  It is applied in the
@@ -1057,14 +1085,17 @@ fn render_one(
             cell.value = cell.value.map(|value| value * band.factor);
         }
     }
+    let drawn = (finite_min * band.factor, finite_max * band.factor);
     let finite_min = band.display_min;
     let finite_max = band.display_max;
     let display_units = band.display_units.clone();
 
     let category = mesh_category_style(product, &band);
+    let mut legend = category.as_ref().map(|style| style.colormap_options);
     let scale = if product.difference {
-        let values: Vec<f32> = cells.iter().filter_map(|cell| cell.value).map(|value| value as f32).collect();
-        let named_reach = product.range.map(|_| finite_min.abs().max(finite_max.abs()));
+        let values: Vec<f32> = cells.iter().filter(|cell| on_map(&cell.ring))
+            .filter_map(|cell| cell.value).map(|value| value as f32).collect();
+        let named_reach = product.reach().map(|reach| reach * band.factor);
         mesh_difference_scale(&product.field, &display_units, &values, named_reach)?
     } else if let Some(style) = category.as_ref() {
         style.scale.clone()
@@ -1077,8 +1108,12 @@ fn render_one(
             &display_units,
             Some((finite_min as f32, finite_max as f32)),
         );
+        // The bar is drawn from the fill's own table, as the `var:` route
+        // draws this same ramp.
+        legend = Some(style.colormap_options);
         style.scale
     };
+    let past_ends = past_ends(&scale, drawn, category.is_some());
 
     // The renderer's raster pass needs a structured field; the mesh carries
     // every value, so the placeholder is a 2x2 of NaN at the frame's corners.
@@ -1114,11 +1149,20 @@ fn render_one(
     request.visual_mode = ProductVisualMode::FilledMeteorology;
     request.title = Some(product.title(&display_units, labels));
     request.cbar_tick_step = None;
-    if let Some(style) = category.as_ref() {
-        request.legend = style.colormap_options.legend;
-        request.render_density = style.colormap_options.render_density;
+    if let Some(options) = legend {
+        request.legend = options.legend;
+        request.render_density = options.render_density;
     }
-    request.subtitle_left = Some(format!("valid {}", caption_time(valid_label)));
+    let mut caption = format!("valid {}", caption_time(valid_label));
+    if product.difference {
+        // As every other difference map says it: what the bar's pointed end
+        // stands for is a number, not "more".
+        caption.push_str(&format!(
+            "   max abs diff {} {display_units}",
+            rustwx_render::difference::magnitude_label(drawn.0.abs().max(drawn.1.abs())),
+        ));
+    }
+    request.subtitle_left = Some(caption.trim_end().to_string());
     request.subtitle_right = Some(
         config
             .theme
@@ -1126,7 +1170,11 @@ fn render_one(
             .clone()
             .unwrap_or_else(|| format!("source: {}", config.source_label)),
     );
-    request.mesh_cells = Some(MeshCellsLayer::new(cells));
+    request.mesh_cells = Some(MeshCellsLayer {
+        listed: product.difference,
+        past_ends,
+        ..MeshCellsLayer::new(cells)
+    });
     // The domain frame is derived from the RASTER, and this family's raster
     // is a placeholder; a frame drawn from it would outline nothing.  The
     // mesh's own edges are its outline.
@@ -1163,6 +1211,23 @@ fn render_one(
     save_png_profile_with_options(&request, &output, &PngWriteOptions::default())
         .map_err(|err| format!("render {}: {err}", output.display()))?;
     Ok(output)
+}
+
+/// Whether the map shows a value past the scale's low end and past its high
+/// end: `drawn` is the smallest and the largest value on the map.  A category
+/// plane has no ends to lie past.
+fn past_ends(scale: &ColorScale, drawn: (f64, f64), category: bool) -> [bool; 2] {
+    let levels = scale.resolved_discrete().levels;
+    let (Some(&lo), Some(&hi)) = (levels.first(), levels.last()) else {
+        return [false; 2];
+    };
+    // The levels of a ramp went through f32; a value on the end is not past it.
+    let slack = (hi - lo).abs() * 1.0e-6;
+    let masked = scale.resolved_discrete().mask_below.is_some();
+    if category {
+        return [false; 2];
+    }
+    [!masked && drawn.0 < lo - slack, drawn.1 > hi + slack]
 }
 
 /// The category legend for a panel that draws a plane of category codes as
@@ -1205,6 +1270,19 @@ struct MeshBand {
     mask_below: Option<f64>,
 }
 
+/// A panel's band from its token and the smallest and largest value the map
+/// shows.  A difference's named range is its reach either side of zero, and
+/// hides nothing.
+fn panel_band(product: &MeshProduct, units: &str, finite_min: f64, finite_max: f64) -> MeshBand {
+    match product.reach() {
+        Some(reach) => MeshBand {
+            mask_below: None,
+            ..mesh_band(units, finite_min, finite_max, Some((-reach, Some(reach))))
+        },
+        None => mesh_band(units, finite_min, finite_max, product.range),
+    }
+}
+
 /// Settle a panel's range and then its decade, in that order.
 ///
 /// WHAT BREAKAGE THIS PREVENTS (gate law): levels cut on one
@@ -1245,22 +1323,23 @@ fn mesh_band(
         }
         None => (finite_min, finite_max, None),
     };
-    // A mass mixing ratio is drawn in grams per kilogram, keyed on the
-    // file's units attribute, before the decade is taken: the section
-    // route speaks g kg-1 and this route spoke kg kg-1 of the same air.
-    let (grams_factor, units) = match grams_per_kilogram(units) {
+    // A mass mixing ratio is drawn in grams per kilogram and a pressure in
+    // hectopascals, keyed on the file's units attribute, before the decade
+    // is taken: the section route speaks g kg-1 and this route spoke
+    // kg kg-1 of the same air.
+    let (units_factor, units) = match drawn_units(units) {
         Some((factor, units)) => (factor, units),
         None => (1.0, units),
     };
-    let (lo, hi) = (lo * grams_factor, hi * grams_factor);
+    let (lo, hi) = (lo * units_factor, hi * units_factor);
     let exponent = display_exponent(lo.abs().max(hi.abs()));
-    let factor = 10f64.powi(-exponent) * grams_factor;
+    let factor = 10f64.powi(-exponent) * units_factor;
     MeshBand {
         exponent,
         factor,
         display_units: scaled_units(units, exponent),
-        display_min: lo * factor / grams_factor,
-        display_max: hi * factor / grams_factor,
+        display_min: lo * factor / units_factor,
+        display_max: hi * factor / units_factor,
         mask_below,
     }
 }
@@ -1281,7 +1360,7 @@ pub fn mesh_difference_scale(
     use rustwx_render::difference::{DifferenceTable, difference_scale, half_range};
     let table = DifferenceTable::active().map_err(|err| err.to_string())?;
     let reach = match named_reach {
-        Some(reach) => nice_ceiling(reach),
+        Some(reach) => reach,
         None => half_range(table, field, units, values).0,
     };
     Ok(ColorScale::Discrete(difference_scale(table, reach)))
@@ -1301,22 +1380,6 @@ fn filename_stamp(valid_label: &str) -> (String, String, String) {
         digits[8..10].to_string(),
         format!("{}_{}", &digits[..8], &digits[8..14]),
     )
-}
-
-/// The next 1-2-5 step at or above `value`, so two frames of one case share
-/// a colorbar range instead of each getting its own arbitrary maximum.
-fn nice_ceiling(value: f64) -> f64 {
-    if !value.is_finite() || value <= 0.0 {
-        return 1.0;
-    }
-    let exponent = value.log10().floor();
-    let base = 10f64.powf(exponent);
-    for step in [1.0, 2.0, 5.0, 10.0] {
-        if value <= step * base * 1.000_001 {
-            return step * base;
-        }
-    }
-    10.0 * base
 }
 
 #[cfg(test)]
@@ -1441,9 +1504,11 @@ mod tests {
             panic!("a discrete scale");
         };
         assert_eq!((named.levels[0], named.levels[10]), (-20.0, 20.0));
-        assert_eq!(nice_ceiling(0.0), 1.0);
-        assert_eq!(nice_ceiling(3.0), 5.0);
-        assert_eq!(nice_ceiling(12.0), 20.0);
+        // ... and not the next round number above it.
+        let ColorScale::Discrete(named) = mesh_difference_scale("mslp", "hPa", &values, Some(1.5)).unwrap() else {
+            panic!("a discrete scale");
+        };
+        assert_eq!((named.levels[0], named.levels[10]), (-1.5, 1.5));
     }
 
     #[test]
@@ -1456,6 +1521,8 @@ mod tests {
         assert_eq!(display_exponent(45.0), 0);
         assert_eq!(display_exponent(2.0), 0);
         assert_eq!(scaled_units("dBZ", 0), "dBZ");
+        assert_eq!(display_exponent(0.83), 0);
+        assert_eq!(display_exponent(5_640.0), 0);
         // A big one moves the other way.
         assert_eq!(display_exponent(4.2e7), 6);
         assert_eq!(display_exponent(0.0), 0);
@@ -1506,6 +1573,29 @@ mod tests {
             (lowest - 0.1).abs() < 1.0e-6 && (highest - 1.0).abs() < 1.0e-6,
             "{lowest}..{highest} is not the band 0.1..1.0"
         );
+    }
+
+    #[test]
+    fn a_difference_range_reaches_both_ways_and_hides_nothing() {
+        let product = parse_mesh_product("meshdiff:mslp@1.5").expect("parses");
+        assert_eq!(product.reach(), Some(1.5));
+        let band = panel_band(&product, "hPa", -2.6, 0.4);
+        assert_eq!((band.display_units.as_str(), band.exponent, band.mask_below), ("hPa", 0, None));
+        assert_eq!((band.display_min, band.display_max), (-1.5, 1.5));
+        let scale = mesh_difference_scale("mslp", &band.display_units, &[], Some(band.display_max)).unwrap();
+        assert_eq!(past_ends(&scale, (-2.6, 0.4), false), [true, false]);
+        assert_eq!(past_ends(&scale, (-1.5, 1.5), false), [false, false]);
+        // The same field in pascals is the same map.
+        let pascals = panel_band(&parse_mesh_product("meshdiff:mslp@150").expect("parses"), "Pa", -260.0, 40.0);
+        assert_eq!(pascals.display_units, "hPa");
+        assert!((pascals.display_max - 1.5).abs() < 1.0e-12 && (pascals.factor - 0.01).abs() < 1.0e-12);
+        // No range named: hectopascals still, with ticks to 1 and not to 1000.
+        let free = panel_band(&parse_mesh_product("meshdiff:mslp").expect("parses"), "hPa", -0.83, 0.2);
+        assert_eq!((free.display_units.as_str(), free.exponent, free.display_min), ("hPa", 0, -0.83));
+        assert_eq!(parse_mesh_product("meshdiff:x@-3..3").expect("parses").reach(), Some(3.0));
+        assert_eq!(parse_mesh_product("mesh:x@3").expect("parses").reach(), None);
+        let err = parse_mesh_product("meshdiff:x@0").expect_err("no reach");
+        assert!(err.contains("above 0"), "{err}");
     }
 
     #[test]

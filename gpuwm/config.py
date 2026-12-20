@@ -5424,9 +5424,29 @@ def microphysics_lookup_table_precondition(cfg) -> str | None:
     return None
 
 
+def soil_ingest_precondition(cfg) -> str | None:
+    """A land scheme whose soil no gpuwm preparation can build.
+
+    Breakage this prevents: Pleim-Xiu passed ``gpuwm check`` and plan review
+    from every forcing source and from met_em files, and was refused in the
+    soil step, after the download and the interpolation. A WRF input file
+    carries the two-layer soil real.exe built, and that door does not ask.
+    """
+    from gpuwm.ingest.ruc_soil import has_soil_ingest
+    scheme = int(getattr(cfg, "sf_surface_physics", 0) or 0)
+    if has_soil_ingest(scheme):
+        return None
+    name = "Pleim-Xiu" if scheme == 7 else "this land scheme"
+    return (f"sf_surface_physics={scheme} ({name}) starts only from a WRF input file. "
+            "gpuwm has no soil ingest for its layers, so no forcing source, met_em file or parent history can start it. "
+            "Run real.exe and use `gpuwm run --wrfinput DIR` or `gpuwm go --wrfinput DIR`, or select "
+            "sf_surface_physics = 2 (Noah), 3 (RUC) or 4 (Noah-MP)")
+
+
 RUN_PREPARATION_PRECONDITIONS = (
     mp28_aerosol_lateral_forcing_precondition,
     microphysics_lookup_table_precondition,
+    soil_ingest_precondition,
 )
 
 

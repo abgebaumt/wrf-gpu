@@ -1169,6 +1169,29 @@ def experiment_fingerprint(exp, catalog) -> str:
     after the checkpoint.  Domain geometry, timestep, physics, nesting,
     forcing provenance, and every other experiment field remain bound.
     """
+    return experiment_fingerprint_and_components(exp, catalog)[0]
+
+
+def experiment_fingerprint_and_components(exp, catalog) -> tuple[str, dict]:
+    """:func:`experiment_fingerprint`, and the named parts it is a digest of.
+
+    The case-data route (``gpuwm run`` on a case file) builds its model here
+    and published only the digest, so a checkpoint it wrote carried the
+    hash and nothing else, and a resume that did not match was refused as
+    "experiment fingerprint mismatch" with no word of what moved.  Breakage
+    it prevents: a two-card ERA5 tree's own 16Z checkpoint, refused at its
+    resume on 4 Dec 2026 after a shared static cache was rewritten, could
+    not say whether the experiment or an input file had changed, and the
+    hour was rerun cold from 12Z.
+
+    The components carry the prepared routes' names where they mean the
+    same thing (``experiment_identity``, as
+    :func:`gpuwm.prepared_domain_tree_forecast.tree_restart_identity_components`
+    names it), so the refusal and its notices read both routes alike.  The
+    digest is unchanged: it is computed from the same payload as before,
+    byte for byte, and the components are that payload under those names,
+    as strict JSON for the checkpoint header.
+    """
     experiment = restart_identity_payload(exp)
     payload = {
         "experiment": experiment,
@@ -1197,6 +1220,13 @@ def experiment_fingerprint(exp, catalog) -> str:
     if mixed_edges:
         payload["mixed_microphysics_transitions"] = mixed_edges
     digest = _payload_digest(payload)
+    # A copy, taken before the install-bound digest below edits the payload.
+    components = json.loads(json.dumps({
+        "experiment_identity": payload["experiment"],
+        "input_catalog": payload["input_catalog"],
+        **({"mixed_microphysics_transitions": mixed_edges}
+           if mixed_edges else {}),
+    }, sort_keys=True, default=str))
     # Attribute access in a try, never reflection (the clock-module audit):
     # a catalog that predates install-bound paths has no such method.
     try:
@@ -1208,7 +1238,17 @@ def experiment_fingerprint(exp, catalog) -> str:
         payload["input_catalog"] = _jsonable(earlier)
         _INSTALL_BOUND_FINGERPRINTS[digest] = frozenset(
             {_payload_digest(payload)})
-    return digest
+    return digest, components
+
+
+def _streamed_domain_of(state):
+    """The streamed-domain record a state carries, or None (no reflection:
+    this is a clock module under tests/test_clock.py's audit)."""
+
+    try:
+        return state._streamed_domain
+    except AttributeError:
+        return None
 
 
 def _payload_digest(payload) -> str:
@@ -1640,10 +1680,15 @@ def build_experiment(exp, case_data, *, ranks=None) -> ExperimentState:
             node.coupler.feedback_commit(node, start=True)
             node.coupler.feedback_finalize(node, start=True)
 
+    fingerprint, fingerprint_components = (
+        experiment_fingerprint_and_components(exp, catalog))
     built = ExperimentState(
         root=root, nodes_by_grid_id=MappingProxyType(nodes),
         schedule=schedule, memory_ledger=ledger,
-        experiment_fingerprint=experiment_fingerprint(exp, catalog))
+        experiment_fingerprint=fingerprint)
+    # Published beside the digest, as the prepared routes publish theirs, so
+    # a checkpoint written here can be refused BY NAME on resume.
+    built._experiment_fingerprint_components = fingerprint_components
     # Keep the wave-1 dataclass contract stable: Task-14 runtime machinery is
     # attached as non-field infrastructure, so T12/T13 consumers remain inert.
     built._scratch_arena = arena
@@ -2718,13 +2763,8 @@ def execute_experiment(
             from gpuwm.spectral_nudging import check_owners_at_seam
             check_owners_at_seam(node.state)
             from gpuwm.wrf_exact import ENABLED as wrf_exact
-            if wrf_exact:
-                try:
-                    streamed = node.state._streamed_domain
-                except AttributeError:   # a resident state has none
-                    streamed = None
-                if streamed is not None:
-                    node.state._wrf_history_has_children = bool(node.children)
+            if wrf_exact and _streamed_domain_of(node.state) is not None:
+                node.state._wrf_history_has_children = bool(node.children)
             if wrf_exact and node.parent is not None:
                 # WRF writes a nest's frame at an instant it shares with its
                 # parent after the parent's next med_nest_force, whose
@@ -3005,6 +3045,7 @@ __all__ = [
     "NestCoupler", "ExperimentState", "ModelMemoryLedger",
     "ModelRuntimeStatus", "SharedRRTMGPChunkWorkspace", "build_experiment",
     "execute_experiment", "experiment_fingerprint",
+    "experiment_fingerprint_and_components",
 ]
 
 from gpuwm.config import THOMPSON_AEROSOL_FAMILY

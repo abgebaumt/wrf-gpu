@@ -716,12 +716,40 @@ rows in the packaged documents.
 Three limits belong in the same breath as the command.  The published
 soil column stops at 0.28 m, so the deeper Noah layers are WRF's own
 shallow-column interpolation anchored by the skin and static deep-soil
-temperatures.  No snow state and no sea-ice fraction are published, so
-runs initialise bare-ground and open-water everywhere -- a winter or
-polar case should not start from this product.  And an AI emulator
-publishes no hydrometeors, so precipitation fields begin from zero and
-carry the documented spin-up cost.  The route is not yet accepted by
-unchanged stock WRF.
+temperatures.  No snow on the ground and no sea-ice fraction are
+published, so both come from the same cycle's GFS analysis, which the
+fetch takes with the forecast; preparation says so in one line.  And an
+AI emulator publishes no hydrometeors, so precipitation fields begin
+from zero and carry the documented spin-up cost.  The route is not yet
+accepted by unchanged stock WRF.
+
+## Snow on the ground at the start
+
+`ecmwf-open-data`, `ecmwf-open-data-0p1` and `ecmwf-ens` start with the
+snow water and snow density of their own files.  ECMWF publishes snow
+water from 2025-11-20 12Z; an older cycle takes it from the same cycle's
+GFS analysis.  `aifs` publishes none and takes GFS's, `aigfs` and
+`aigefs` take snow water, snow depth and sea ice from the GDAS analysis
+that lends them their land surface.  Where a file gives water and no
+density, the depth is real.exe's: five times the water, 200 kg m-3.
+
+These sources, and `gdas` and `gefs`, place snow by height.  Their points
+stand 11 to 110 km apart, so a single glacier point would spread snow
+over the valleys round it.  A cell between source points with and without
+snow keeps the average only as far as its height allows: none at or below
+the highest bare point, all of it from the lowest snowy one up.  The rule
+acts where the snowy points stand at least 100 m above the bare ones and
+the bare ground is warmer than 5 C (in full from 300 m and 10 C), never
+adds snow, and leaves land ice alone; a cell that loses its snow takes
+skin and soil temperature from the bare points.  Preparation prints how
+many cells it lowered.  Snow from GFS, HRRR, RRFS and ERA5 is mapped as
+before, and the US snow analysis (SNODAS) still has the last word where
+it reaches.
+
+A source that gives neither snow water nor snow depth starts on bare
+ground, and preparation prints `snow: the ground begins bare` with the
+source's name.
+
 ## The ECMWF open-data route
 
 `gpuwm prep --source ecmwf-open-data` (aliases `ecmwf`, `ifs`) reads
@@ -750,8 +778,9 @@ changes what the column is built from.  LICENSING:
 this profile is authored against the 0.25-degree open-data distribution
 (CC-BY-4.0, attribution required).  ECMWF's native 9 km HRES is
 access-restricted -- a data-licensing fact about the feed, not a
-capability limit.  Snow and sea-ice fields remain policy-controlled, and
-the route is not yet accepted by unchanged stock WRF.
+capability limit.  Snow is the files' own (see "Snow on the ground at
+the start"); sea ice comes from the same cycle's GFS analysis.  The route
+is not yet accepted by unchanged stock WRF.
 
 The distribution is the ENSEMBLE MEAN analysis, not one of the 80 members. For a member state use `--source 20crv3` over the every-member GRIB2 archive. `gpuwm fetch --source 20crv3-cf` downloads the public annual archive, splits year boundaries and binds published invariant surface height and land fraction in Rust. Soil uses the four published Noah layers. The published skin temperature supplies an explicit SST proxy over water; there is no separate sub-daily SST variable in this collection.
 

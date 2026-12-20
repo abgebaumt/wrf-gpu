@@ -187,6 +187,21 @@ def _forcing_series(bundle):
         snapshots, key=lambda snapshot: snapshot.valid_time))
 
 
+def under_snow_convention(snapshots, convention):
+    """The series under the config's ``gfs_snow_convention``, and its identity entry.
+
+    The entry is empty unless the start's snow is NCEP's global field, so no
+    other source's preparation identity moves.  A plain tuple of finished
+    snapshots passes through.
+    """
+
+    apply = getattr(snapshots, "with_gfs_snow_convention", None)
+    if apply is None:
+        return snapshots, {}
+    snapshots = apply(convention)
+    return snapshots, snapshots.gfs_snow_binding()
+
+
 def _forcing_valid_times(snapshots) -> tuple:
     """Every forcing valid time, without packing a snapshot to read one."""
 
@@ -569,6 +584,14 @@ def _validate_target_contract(
     # function answers the question at the frame join.
     dropped = warn_regular_join_drops(
         mapping.get("fields") or (), subject="this mapping")
+    # The same place for a source with no snow at all: said before anything
+    # is fetched or decoded, not found in the forecast.
+    if not {"snow_water_equivalent", "snow_depth"} & set(mapping.get("fields") or ()):
+        from gpuwm.ingest.snow_placement import announce_bare_ground
+        announce_bare_ground(str(mapping.get("name")))
+    if "sea_ice_fraction" not in (mapping.get("fields") or ()):
+        from gpuwm.ingest.snow_placement import announce_open_sea
+        announce_open_sea(str(mapping.get("name")))
     return {
         "status": "PASS",
         "regular_join_dropped_fields": list(dropped),
@@ -1586,6 +1609,7 @@ class _PostedMappedSource:
 
         return _RegularSnapshots(SimpleNamespace(
             frames=self.frames,
+            contributing_sources=self.batches[0].contributing_sources,
             soil_layer_contract=self.batches[0].soil_layer_contract))
 
     def physical_trajectory(self):
@@ -2300,9 +2324,15 @@ def prepare_mapped_wrf(
     from gpuwm.static.highres_production import (
         load_static_highres, apply_prepared_highres, static_highres_identity)
     static_highres = load_static_highres(experiment_config)
-    from gpuwm.case_data import optional_case_data_from_config, preparation_case_policy
+    from gpuwm.case_data import (
+        gfs_preparation_policy_from_config, optional_case_data_from_config,
+        preparation_case_policy)
     case_data = optional_case_data_from_config(experiment_config)
     case_policy = preparation_case_policy(case_data)
+    # Read here too: the snow water NCEP's global files publish reaches this
+    # route from GDAS, GEFS and every source that borrows it.
+    gfs_snow_convention = gfs_preparation_policy_from_config(
+        experiment_config, case_data)["gfs_snow_convention"]
     from gpuwm.ingest.water_overlay import (
         load_bound_water_overlay, overlay_snapshot_sequence, verify_overlay_sequence)
     water_overlay, water_overlay_binding = load_bound_water_overlay(
@@ -2507,7 +2537,7 @@ def prepare_mapped_wrf(
         early_initial = _EarlyInitialDecode(
             initial_request, output_parent=output_root.parent, grids=decode_grids,
             valid_time=exp.start_time, workers=preprocess_workers,
-            decoders=decoders)
+            decoders=decoders, gfs_snow_convention=gfs_snow_convention)
         import atexit
         atexit.register(early_initial.close)
     with prep_stage("root_initialize" if physical_provider is not None else "source_decode",
@@ -2640,6 +2670,8 @@ def prepare_mapped_wrf(
     for_grids = getattr(snapshots, "for_grids", None)
     if for_grids is not None:
         snapshots = for_grids(grids)
+    snapshots, gfs_snow_binding = under_snow_convention(
+        snapshots, gfs_snow_convention)
     snapshots = _within_run_window(snapshots, exp.start_time, exp.run_seconds)
     # The backend resolves later; an explicit --preprocess-workers is the
     # count every host step takes, and without one the automatic count.
@@ -2792,6 +2824,12 @@ def prepare_mapped_wrf(
         # daily-mean 2 m air temperature (WRF use_tavg_for_tsk).
         water_statics = with_inland_air_temperature(
             water_statics, snapshots, hours=inland_air_mean_hours)
+        # The terrain and land ice a source's snow is placed with, where its
+        # mapping asks for it (gpuwm/ingest/snow_placement.py).
+        from gpuwm.ingest.snow_placement import SnowStatics
+        snow_statics = SnowStatics.for_route(
+            terrain=static["HGT_M"], lu_index=static["LU_INDEX"],
+            landuse_attrs=selection.landuse_global_attrs())
     with prep_stage("root_initialize", label="Initialize root forcing states",
                     backend=str(preprocess_receipt["backend"]),
                     count=(len(snapshots) if hierarchy and not chain_tree
@@ -2861,6 +2899,7 @@ def prepare_mapped_wrf(
                                                    else receipt_identity_sha256),
                     "preparation_case_policy": case_policy,
                     "water_temperature_overlay": water_overlay_binding,
+                    **gfs_snow_binding,
                     **({"static_highres": static_highres_identity(static_highres)}
                        if static_highres is not None else {})}
             physical_geometry = native_geometry_contract(grid, cfg)
@@ -2930,7 +2969,8 @@ def prepare_mapped_wrf(
                     return interpolate_era5_to_lambert(
                         source, grid if map_grid is None else map_grid, backend=backend,
                         target_landmask=np.asarray(static["LANDMASK"]) >= 0.5,
-                        water_temperature_statics=water_statics)
+                        water_temperature_statics=water_statics,
+                        snow_statics=snow_statics)
                 # The ensemble door's members of one start map each forcing
                 # time once (gpuwm.ensemble.shared_horizontal); the anomaly
                 # and the column stages below stay this member's own.
@@ -3142,7 +3182,8 @@ def prepare_mapped_wrf(
                           else decode_initial_analysis(
                             initial_request, output_parent=output_root.parent,
                             grids=decode_grids, valid_time=exp.start_time,
-                            workers=preprocess_workers, decoders=decoders)) as analysis:
+                            workers=preprocess_workers, decoders=decoders,
+                            gfs_snow_convention=gfs_snow_convention)) as analysis:
                         root_steps.mark("initial_analysis_decode_wait")
                         if boundary_prestage is not None:
                             boundary_prestage.receipt["stages"].append({
@@ -3423,6 +3464,7 @@ def prepare_mapped_wrf(
             "preprocessing": preprocess_identity(preprocess_receipt),
             "preparation_case_policy": case_policy,
             "water_temperature_overlay": water_overlay_binding,
+            **gfs_snow_binding,
             **({"initial_source": initial_source_receipt}
                if initial_source_receipt is not None else {}),
             **({"member_anomaly": anomaly.identity} if anomaly is not None else {}),

@@ -33,6 +33,7 @@ from gpuwm.cli import main
 from gpuwm.hrrr_route_inputs import render_namelist_input, route_input_paths
 from gpuwm.runplan import PlanError, generate_intent_config
 from gpuwm.toml_document import emit_experiment_toml
+from gpuwm.provenance_gate import BANNER_ENV
 
 from test_runplan_hrrr_tree import _Observer, _plan, _stage
 
@@ -181,6 +182,9 @@ def test_the_dry_run_and_the_real_run_refuse_what_the_namelists_cannot_carry(
 
     with monkeypatch.context() as doors:
         _front_door_sees_the_gpu_runtime(doors)
+        # The startup banner is a "gpuwm go:" line too, printed once per
+        # process: the count below would depend on which test ran first.
+        doors.setenv(BANNER_ENV, "0")
         assert main(["go", str(config), "--dry-run"]) == 2
         dry = refusal(capsys.readouterr().err)
         outdir = tmp_path / "real-run"

@@ -27,9 +27,10 @@ def answer(source, cycle, hours=6, published=None):
 
 def test_a_date_before_the_operational_archive_names_where_it_starts():
     # The dated archive rows (32dea003f4) moved the GFS start from the AWS
-    # bucket's 2021-03-22 12Z to NCEI's 1-degree layout, 2005-02-15 00Z.
+    # bucket's 2021-03-22 12Z to GDEX d084001's 2015-01-15 00Z (NCEI's trees,
+    # listed 2026-12-18, hold nothing before 2019-05-16).
     said = answer("gfs", "1999-05-03T18")
-    assert said["state"] == "no" and "2005-02-15 00:00 UTC" in said["why"]
+    assert said["state"] == "no" and "2015-01-15 00:00 UTC" in said["why"]
 
 
 def test_the_reanalysis_holds_any_hour_from_1940():
@@ -84,9 +85,9 @@ def test_a_1999_start_is_no_for_every_downloaded_source_but_the_reanalyses():
 def test_a_date_no_hour_of_which_the_archive_holds_names_the_archive_not_the_hour():
     for source in ("gfs", "hrrr", "gem-gdps", "rap"):
         said = answer(source, "1974-04-03T13")
-        # the archive's own start is named (2005-02-15 00:00 UTC); the hour that was asked for is not
+        # the archive's own start is named (2015-01-15 00:00 UTC); the hour that was asked for is not
         assert said["state"] == "no" and "13:00" not in said["why"] and "not at 13" not in said["why"], (source, said)
-    assert "2005-02-15" in answer("gfs", "1974-04-03T13")["why"]
+    assert "2015-01-15" in answer("gfs", "1974-04-03T13")["why"]
     assert "last 29 days" in answer("gem-gdps", "1974-04-03T13")["why"]
 
 
@@ -105,8 +106,8 @@ def test_rap_holds_its_early_morning_runs_before_every_hour_begins():
 
 def test_a_reason_for_a_list_row_leaves_the_source_name_out():
     said = answer("gfs", "1999-05-03T18")
-    assert said["state"] == "no" and "2005-02-15 00:00 UTC" in said["why"]
-    assert said["reason"] == "Archive starts 2005-02-15 00:00 UTC."
+    assert said["state"] == "no" and "2015-01-15 00:00 UTC" in said["why"]
+    assert said["reason"] == "Archive starts 2015-01-15 00:00 UTC."
     assert "GFS" in said["why"]
     assert answer("gem-gdps", "1974-04-03T13")["reason"].startswith("Keeps only its last")
 
@@ -230,7 +231,7 @@ def test_the_availability_endpoint_answers_per_source_and_suggests_one_that_has_
     assert response.status == 200
     rows = {row["id"]: row for row in body["sources"]}
     assert rows["era5"]["state"] == "yes" and rows["gfs"]["state"] == "no"
-    assert "2005-02-15" in rows["gfs"]["why"]
+    assert "2015-01-15" in rows["gfs"]["why"]
     # The row shows the name; its reason does not repeat it.
     assert rows["gfs"]["name"] not in rows["gfs"]["why"]
     assert body["best"] == "era5"
@@ -251,7 +252,7 @@ def test_a_start_the_source_does_not_hold_is_refused_before_anything_runs(gui):
     server, runner = gui
     response, body = request(server, "POST", "/api/create/start", body={**DRAFT, "source": "gfs"})
     assert response.status == 422
-    assert "2005-02-15" in body["message"]
+    assert "2015-01-15" in body["message"]
     assert runner.launched == [] and not (server.root / "old").exists()
 
 

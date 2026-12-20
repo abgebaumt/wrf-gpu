@@ -178,6 +178,37 @@ fn prepared_projected_maps_use_composite_components_as_projection_sample() {
     )));
 }
 
+/// A cloud levels sheet of a run with no cloud fraction says "cloud water or ice: yes/no" once, in its title, and names
+/// each panel by its layer alone. THE BREAKAGE THIS PREVENTS (gpuwm-hex 0.7.8 globe, Europe view, 16 Dec 2026): every
+/// panel carried the whole mark, and the middle one ran to two lines above the other two.
+#[test]
+fn a_yes_no_cloud_levels_sheet_says_yes_no_once_and_names_its_layers() {
+    let request = sample_direct_request(ModelId::Hrrr);
+    let recipe = plot_recipe("cloud_cover_levels").expect("cloud-cover panel recipe should exist");
+    let plan = plot_recipe_fetch_plan(recipe.slug, ModelId::Hrrr).expect("a direct fetch plan");
+    let latest = LatestRun {
+        model: ModelId::Hrrr,
+        cycle: rustwx_core::CycleSpec::new("20260414", 23).unwrap(),
+        source: SourceId::Nomads,
+    };
+    let sheet_for = |units: &str| {
+        let mut extracted = HashMap::new();
+        for selector in plan.selectors() {
+            extracted.insert(selector, sample_selected_field(selector, units, vec![0.0, 100.0, 100.0, 0.0]));
+        }
+        let spec = composite_panel_spec(recipe.slug).expect("a composite panel");
+        composite_sheet(recipe, spec, &request, &latest, &extracted).expect("the default canvas holds the sheet")
+    };
+    let yes_no = sheet_for(rustwx_models::CLOUD_YES_NO_UNITS);
+    assert_eq!(yes_no.labels, ["Low cloud", "Middle cloud", "High cloud"]);
+    assert!(yes_no.header().title.unwrap().contains(rustwx_models::CLOUD_YES_NO_MARK), "{:?}", yes_no.header().title);
+    assert!(yes_no.labels.iter().all(|label| !label.contains(rustwx_models::CLOUD_YES_NO_MARK)));
+    // A run with cloud fractions keeps its sheet as it was.
+    let fraction = sheet_for("%");
+    assert!(!fraction.header().title.unwrap().contains(rustwx_models::CLOUD_YES_NO_MARK));
+    assert!(fraction.header().title.unwrap().starts_with(recipe.title), "{:?}", fraction.header().title);
+}
+
 /// A sheet's map on a small named canvas loses the county mesh and the lake outlines it has no pixels for, which on a
 /// 101 x 78 map hid the field, and keeps its states; a larger one keeps them all.
 #[test]
@@ -2245,4 +2276,19 @@ fn a_difference_of_a_map_of_several_fields_is_titled_by_the_field_it_subtracts()
     for title in ["MSLP difference (hPa), A minus B", "500mb Height difference (si), A minus B"] {
         assert!(of_their_own.iter().any(|drawn| drawn == title), "{title}: {of_their_own:?}");
     }
+}
+
+/// An empty map of the snow on the ground said "No snowfall accumulated in this window" until 3.0.19.
+#[test]
+fn an_empty_snow_depth_map_speaks_of_the_ground_and_not_of_snowfall() {
+    let note = |slug: &str| {
+        let recipe = rustwx_models::plot_recipe(slug).unwrap_or_else(|| panic!("no recipe {slug}"));
+        let selector = recipe.filled.selector.unwrap_or_else(|| panic!("{slug} has no selector"));
+        super::rendering::empty_note_for_recipe(recipe, selector)
+    };
+    assert_eq!(note("snow_depth_total").as_deref(), Some("No snow on the ground"));
+    assert_eq!(
+        note("snowfall_liquid_equivalent").as_deref(),
+        Some("No snowfall accumulated in this window")
+    );
 }

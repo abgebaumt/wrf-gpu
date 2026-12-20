@@ -1,3 +1,4 @@
+mod admin1_density;
 pub mod advisory;
 pub mod bare_frame;
 pub mod chrome_plan;
@@ -265,7 +266,7 @@ fn contour_fill_overlay(layer: &ContourFillLayer, ny: usize, nx: usize) -> Optio
             over_color: colors.last().copied(),
             mask_below: None,
             categories: false,
-            equal_bands: false, band_names: Vec::new(),
+            equal_bands: false, band_names: Vec::new(), pointed: [false; 2],
         },
     })
 }
@@ -1073,6 +1074,52 @@ pub fn render_strip(
     Ok(StripImage { image, georeferences })
 }
 
+/// The colours a request is filled with, and its bar's.
+pub(crate) fn fill_colormap(
+    request: &MapRenderRequest,
+    overlay_only: bool,
+    plot_style: StaticPlotStyle,
+) -> LeveledColormap {
+    // A theme may name this product's colormap; the scale keeps its own
+    // levels, extend mode and mask, only the colours are replaced.
+    let themed_scale =
+        theme::active_theme().product_scale_override(&request.field.product, &request.scale);
+    let cmap = if overlay_only {
+        blank_fill_colormap()
+    } else if difference::drawing_stepped()
+        || request.mesh_cells.as_ref().is_some_and(|mesh| mesh.listed)
+    {
+        // Read against the bar band by band: one colour a band, on the map
+        // and on the bar, under every plot style.
+        let scale = themed_scale.as_ref().unwrap_or(&request.scale).resolved_discrete();
+        let colors: Vec<Rgba> = scale.colors.into_iter().map(Into::into).collect();
+        LeveledColormap::listed(&colors, &scale.levels, scale.extend.into(), scale.mask_below)
+    } else {
+        build_colormap(
+            themed_scale.as_ref().unwrap_or(&request.scale),
+            ColormapBuildOptions {
+                render_density: plot_style.render_density(request.render_density),
+                // A theme that names both a product's band edges and one
+                // colour per band (the tc wind ladder) draws those bands as
+                // listed, with a tick on every edge (34, 50, 64 ... kt).
+                legend: if theme::active_theme().product_has_banded_scale(&request.field.product) {
+                    LegendControls { mode: LegendMode::Thresholds, ..request.legend }
+                } else {
+                    request.legend
+                },
+            },
+        )
+    };
+    match request.mesh_cells.as_ref() {
+        Some(mesh) if !overlay_only => LeveledColormap { pointed: mesh.past_ends, ..cmap },
+        _ if difference::drawing_stepped() => LeveledColormap {
+            pointed: difference::past_ends(&request.field.values, &cmap.levels),
+            ..cmap
+        },
+        _ => cmap,
+    }
+}
+
 pub fn render_image(request: &MapRenderRequest) -> Result<RgbaImage, RustwxRenderError> {
     RustRenderer.render_image(request)
 }
@@ -1203,34 +1250,7 @@ fn with_render_state_profile_with_style<T>(
         request.visual_mode
     };
     let presentation = RenderPresentation::for_mode_with_style(visual_mode, plot_style);
-    // A theme may name this product's colormap; the scale keeps its own
-    // levels, extend mode and mask, only the colours are replaced.
-    let themed_scale =
-        theme::active_theme().product_scale_override(&request.field.product, &request.scale);
-    let mut cmap = if overlay_only {
-        blank_fill_colormap()
-    } else {
-        build_colormap(
-            themed_scale.as_ref().unwrap_or(&request.scale),
-            ColormapBuildOptions {
-                // A difference panel keeps the stepped bands it asked for
-                // under every plot style (`difference::drawing_stepped`).
-                render_density: if difference::drawing_stepped() {
-                    request.render_density
-                } else {
-                    plot_style.render_density(request.render_density)
-                },
-                // A theme that names both a product's band edges and one
-                // colour per band (the tc wind ladder) draws those bands as
-                // listed, with a tick on every edge (34, 50, 64 ... kt).
-                legend: if theme::active_theme().product_has_banded_scale(&request.field.product) {
-                    LegendControls { mode: LegendMode::Thresholds, ..request.legend }
-                } else {
-                    request.legend
-                },
-            },
-        )
-    };
+    let mut cmap = fill_colormap(request, overlay_only, plot_style);
     if cmap.equal_bands {
         cmap.band_names = crate::colormap::band_names(
             request.field.product.as_named().unwrap_or_default(), cmap.legend_colors_for_display().len());
@@ -1512,6 +1532,7 @@ fn with_render_state_profile_with_style<T>(
             } else {
                 plot_style.supersample_factor(request.supersample_factor)
             },
+            supersampled_by: 1,
             supersample_sharpen: !category_map
                 && plot_style.supersample_sharpen(request.supersample_sharpen),
             raster_sample_mode: if category_map || cell_sharp {

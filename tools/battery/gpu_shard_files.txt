@@ -292,6 +292,9 @@ tests/test_ad_regional_wrfinput_gpu.py
 tests/test_ad_regional_msf_gpu.py
 # 3.0.8: the PyTorch front (skips where PyTorch is not installed).
 tests/test_ad_torch_gpu.py
+# WeatherNext 2 frames to and from an ArWen domain (gpuwm.ad.torch.weathernext): dot and Taylor tests on CPU
+# tensors; needs PyTorch (skips without it), so it runs on this leg, where the [torch] extra is installed.
+tests/test_ad_torch_weathernext.py
 # 3.0.8: SA-TKE-EDMF restarted between two boundary-layer calls continues word for word.
 tests/test_satmedmf_positive_bldt_gpu.py
 # 3.0.8: the Thompson ice-entry blend (default reproduces the captured outputs; the opt-in is continuous).
@@ -1794,6 +1797,8 @@ tests/test_irrigation_gpu.py
 tests/test_ishmael_ensemble_gpu.py
 tests/test_ishmael_nest_gpu.py
 tests/test_ishmael_theta_carrier.py
+tests/test_microphysics_dry_theta.py
+tests/test_moist_theta_readers_gpu.py
 tests/test_jacobi_eigh_gpu.py
 tests/test_kernels_infra.py
 tests/test_kessler.py
@@ -1806,6 +1811,7 @@ tests/test_kf_old_wrf461_parity.py
 tests/test_kfcup_runtime.py
 tests/test_ksas_lifecycle.py
 tests/test_lake_f64cr.py
+tests/test_lake_ice_physics.py
 tests/test_lake_state_binding.py
 tests/test_les_batch.py
 tests/test_may1999_smoke.py
@@ -1899,6 +1905,14 @@ tests/test_p3_three_moment_state_gpu.py
 tests/test_tiled_hail_size_gpu.py
 tests/test_tiled_first_step_gpu.py
 tests/test_tiled_two_boundary_intervals_gpu.py
+# 3.0.19: a whole domain's RTE-RRTMGP longwave is a tile's, word for word
+# (--tiles on was not the whole run through 3.0.18), and the host store a plan
+# claims covers every array each suite's store holds (P3 with RUC and MYJ with
+# Kain-Fritsch stopped after preparation). The second builds every suite once,
+# about 10 minutes and 7 GiB on a 16 GB card.
+tests/test_rrtmgp_one_answer_gpu.py
+tests/test_tiled_store_price_gpu.py
+tests/test_tiles_admitted_before_preparation.py
 tests/test_pbl_boulac_down_sign.py
 tests/test_phy_prep_strict_gpu.py
 tests/test_physics.py

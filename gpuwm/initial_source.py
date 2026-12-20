@@ -52,12 +52,19 @@ def boundary_fetch_request(table):
     request.pop("anomaly", None)
     request.pop("initial_member", None)
     request.pop("initial_inputs", None)
+    initial_lead = request.pop("initial_lead_hours", None)
     for name, value in (("boundary_cycle_offset_hours", cycle_offset),
                         ("boundary_lead_offset_hours", lead_offset)):
         if type(value) is not int:
             raise ValueError(f"[fetch].{name} must be an integer number of hours")
     if type(fixed) is not bool:
         raise ValueError("[fetch].boundary_cycle_fixed must be true or false")
+    if initial_lead is not None:
+        if type(initial_lead) is not int or initial_lead < 0:
+            raise ValueError("[fetch].initial_lead_hours must be a whole number of hours, 0 or more")
+        if initial is None:
+            raise ValueError("[fetch].initial_lead_hours is the forecast hour initial_source starts from, and this "
+                             "run names no initial_source")
     if initial is not None:
         from gpuwm.source_adapters import get_source_adapter
         if (not isinstance(initial, str)
@@ -146,7 +153,12 @@ def initial_fetch_request(table):
     # A blended start fetches its inside source's analysis; the boundary
     # source's own start is already the first time of the boundary window.
     source = initial_source_inside(table["initial_source"])
-    cycle, lead = _start_cycle(source, moment)
+    if table.get("initial_lead_hours") is not None:
+        # The named run's own forecast valid at the start (an older HRRR run's f006), not the newest run's start.
+        lead = int(table["initial_lead_hours"])
+        cycle = _leading_cycle(source, moment, lead)
+    else:
+        cycle, lead = _start_cycle(source, moment)
     return {"source": source,
             "cycle": cycle.strftime("%Y-%m-%dT%H"), "hours": 0,
             "as_posted": False,
@@ -179,6 +191,27 @@ def _start_cycle(source, moment):
         if (moment - timedelta(hours=lead)).hour in hours:
             return moment - timedelta(hours=lead), lead
     return moment, 0
+
+
+def _leading_cycle(source, moment, lead):
+    """SOURCE's run ``lead`` hours before MOMENT, refused by name when SOURCE runs no cycle then or that run does not
+    publish the lead (before anything is fetched)."""
+    from datetime import timedelta
+    from gpuwm import fetch_routes
+    from gpuwm.source_adapters import source_for_cycle
+    cycle = moment - timedelta(hours=lead)
+    try:
+        route = fetch_routes.table_route(source) or fetch_routes.route_for(source_for_cycle(source, cycle))
+        hours, ladder = tuple(route.cycle_hours or ()), fetch_routes.ladder_for(route, cycle)
+    except (KeyError, ValueError):
+        return cycle
+    if hours and cycle.hour not in hours:
+        raise ValueError(f"{source} runs no {cycle:%H}Z cycle ({cycle:%Y-%m-%dT%H}Z, {lead} h before the start); "
+                         "name another [fetch].initial_lead_hours")
+    if ladder and lead not in ladder:
+        raise ValueError(f"the {cycle:%Y-%m-%dT%H}Z run of {source} publishes no f{lead:03d} (it reaches "
+                         f"f{ladder[-1]:03d}); name a smaller [fetch].initial_lead_hours")
+    return cycle
 
 
 def write_initial_inputs(source, files, destination, *, supplements=None):
@@ -409,7 +442,7 @@ class InitialAnalysis:
 
 @contextmanager
 def decode_initial_analysis(request, *, output_parent, grids, valid_time,
-                            workers=None, decoders=None):
+                            workers=None, decoders=None, gfs_snow_convention="wps"):
     """Decode exactly one valid time and retain its portable authorities."""
     from gpuwm.mapped_authoring import author_input_manifest
     from gpuwm.mapped_composition import decode_composed_source, mapped_composition_receipt
@@ -447,6 +480,8 @@ def decode_initial_analysis(request, *, output_parent, grids, valid_time,
             snapshots = bundle.regular_snapshots()
             if hasattr(snapshots, "for_grids"):
                 snapshots = snapshots.for_grids(grids)
+            if hasattr(snapshots, "with_gfs_snow_convention"):
+                snapshots = snapshots.with_gfs_snow_convention(gfs_snow_convention)
             times = getattr(snapshots, "valid_times", None)
             if times is None:
                 times = tuple(s.valid_time for s in snapshots)

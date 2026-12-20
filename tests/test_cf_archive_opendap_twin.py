@@ -5,7 +5,7 @@ requests while its catalog and OPeNDAP endpoint answered, and every 20CRv3 start
 failed after bounded retries ... The read operation timed out" (gpuwm 3.0.16, the R8.3 start matrix's 20crv3-cf
 missouri cell at 00:13Z). These tests run the real acquisition (gpuwm.cf_archive_fetch.acquire, with the installed
 rw_netcdf reader and invariant binding) against a local THREDDS server whose subset service and file server time out
-and whose OPeNDAP service answers in DAP2, and check: the start's 15 files arrive through OPeNDAP with the subset
+and whose OPeNDAP service answers in DAP2, and check: the start's 17 files arrive through OPeNDAP with the subset
 service's variables, values and attributes for the same box, times and levels; the subset and file services are each
 asked once and then left alone; never more than one request at a time reaches the host; a 429 is not handed over; and
 with the subset service answering, its bytes are used untouched and OPeNDAP is never asked. No network beyond
@@ -260,11 +260,11 @@ def test_a_timed_out_subset_service_hands_the_start_to_opendap(tmp_path, archive
     assert len(ncss) == 1 and len(files) == 1  # each failed service is asked once, then left alone
     assert server.most == 1  # one request at a time to the host, both endpoints together
     # Each service's first failure says what it was; every later file says the service was left alone.
-    assert len(said) == 15 and len([line for line in said if "timed out" in line]) == 2, said
-    assert len([line for line in said if line.endswith("so it was not asked; asking its OPeNDAP service")]) == 13
+    assert len(said) == 17 and len([line for line in said if "timed out" in line]) == 2, said
+    assert len([line for line in said if line.endswith("so it was not asked; asking its OPeNDAP service")]) == 15
     assert not [line for line in said if line.count("PSL") > 1 or line.count("THREDDS") > 1], said
     entries = {entry["path"]: entry for entry in manifest["files"]}
-    assert len([e for e in entries.values() if e.get("served", {}).get("served_by") == "opendap"]) == 15
+    assert len([e for e in entries.values() if e.get("served", {}).get("served_by") == "opendap"]) == 17
     assert manifest["valid_times"] == ["2015-12-31T15:00:00", "2015-12-31T18:00:00", "2015-12-31T21:00:00"]
     # The subset service's selection for this box (its own answer of 30 Nov 2026, kept in a node cache):
     # lat 33..44 (12 rows), lon 261..277 (17 columns), times 15, 18, 21Z, all 28 pressure levels.

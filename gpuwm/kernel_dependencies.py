@@ -257,8 +257,12 @@ def forced_include(options):
     return any(str(option).startswith(("--pre-include", "-include")) for option in options)
 
 
-def header_dependencies(source, options=(), filename="kern.cu", *, portable=False):
-    """Return actual header digests, or raise when their identity is unbound."""
+def header_dependencies(source, options=(), filename="kern.cu", *, portable=False, skipped=None):
+    """Return actual header digests, or raise when their identity is unbound.
+
+    ``skipped``: a set that collects the names no folder holds, in place of raising.  For a finished image only
+    (``gpuwm.kernel_aot.Pack.select``): NVRTC stops at a header it cannot open, so a compile that made an image never
+    reached that line.  An absolute or parent path still raises: the machine that built the image may have held it."""
     if forced_include(options):
         raise ValueError("forced include options require the ordinary compiler")
     roots = [Path.cwd()]
@@ -288,6 +292,9 @@ def header_dependencies(source, options=(), filename="kern.cu", *, portable=Fals
                     candidates.append(resolved)
         if not candidates:
             if builtin and name in _BUILTIN:
+                return
+            if skipped is not None and not name.startswith(("/", "../")):
+                skipped.add(name)
                 return
             if not portable:
                 raise ValueError(f"external header cannot be bound: {name}")

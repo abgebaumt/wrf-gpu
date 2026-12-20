@@ -17542,8 +17542,8 @@ All LICENSE, LICENCE, COPYING, COPYRIGHT and NOTICE files at each
 resolved vendored package root are reproduced, deduplicated by raw SHA-256.
 The TUI itself uses the repository Apache-2.0 licence.
 
-tools/arwen-tui/Cargo.toml sha256 bff942e6f0805705c373b9dc21bae12883195c4b467d841cb7fc4ca19e80e771
-tools/arwen-tui/Cargo.lock sha256 2f74596c637e96f1676028064f5e1510ef6455dcd83efe7677bbe77ec1efe594
+tools/arwen-tui/Cargo.toml sha256 76b03b92f9069e024393492e0696d9aab4867c2b79b9384751849f59b7ee4887
+tools/arwen-tui/Cargo.lock sha256 a13221c3ec197a6ed43faebf91a0ffddc56e922d3d6c0d0df1a89928bbec0d67
 x86_64-unknown-linux-gnu: 70 external packages
 x86_64-pc-windows-msvc: 67 external packages
 

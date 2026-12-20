@@ -165,6 +165,34 @@ def recipe_physics_defaults(source: str | None) -> dict:
     return _request_defaults("recipe_sources", get_source_adapter(source).source_id)
 
 
+def suite_physics_defaults(profile: str | None) -> dict:
+    """The settings an authoring door writes for a named suite from any
+    source (``physics_profiles`` in the request table), else nothing.
+
+    The suite's template keeps its own switches: a file that omits these
+    still loads as the suite, and one that states another value keeps it.
+    """
+    if profile is None:
+        return {}
+    from gpuwm.physics_registry import canonical_template_id
+    return _request_defaults("physics_profiles", str(canonical_template_id(profile)))
+
+
+def suite_snow_note(profile: str | None, source: str | None, *, ruc_snow,
+                    sf_surface_physics) -> str:
+    """What ``gpuwm domain`` says where the suite, not the source's recipe,
+    chose RUC's snow scheme; empty where it did not.  It names no table in
+    brackets: the note goes into the file's header, and an edit that looks
+    for the shared table's line must not find it there."""
+    chosen = suite_physics_defaults(profile).get("ruc_snow")
+    if (chosen is None or ruc_snow != chosen or int(sf_surface_physics or 0) != 3
+            or recipe_physics_defaults(source).get("ruc_snow") == chosen):
+        return ""
+    return (f'snow on land runs HRRR\'s scheme (ruc_snow = "{chosen}"), this '
+            "suite's default from every start since 3.0.19; "
+            'ruc_snow = "wrf_461" in the file brings back WRF 4.6.1\'s')
+
+
 #: Recipe settings only some land-surface schemes read, with those schemes.
 #: The prescribed-monthly request is read by Noah (2) and RUC (3) alone,
 #: and gpuwm.config refuses it under any other scheme, so filling it

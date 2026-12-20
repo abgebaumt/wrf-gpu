@@ -461,10 +461,26 @@ def physical_donor(table, donor_id):
         donor["target"]["soil_layer_count"] = len(spec["soil_layers"].get("source_layers", spec["soil_layers"].get("source_nodes", [])))
     if "vertical_levels_pa" in spec:
         donor["coordinates"]["vertical"]["levels"] = spec["vertical_levels_pa"]
-    donor["fields"].update(copy.deepcopy(spec.get("field_overrides", {})))
+    # A companion that states its own sea ice and snow water lists them after
+    # the base's fields, and holds a snow depth only where a profile borrows
+    # it (the others make the depth from the snow water).  IFS, AIFS and HAFS
+    # starts pin the GDAS companion for their sea ice, so snow fields the
+    # base table gains must not change it.
+    overrides = copy.deepcopy(spec.get("field_overrides", {}))
+    borrowed = {field for profile in table["profiles"].values() if profile.get("donor") == donor_id
+                for field in profile["companion_analysis"]["fields"]}
+    for name in ("sea_ice_fraction", "snow_water_equivalent"):
+        if name in overrides:
+            donor["fields"].pop(name, None)
+    policies = donor["target"]["initialization_policies"]
+    if "snow_depth" not in borrowed and donor["fields"].pop("snow_depth", None):
+        for name in ("snow_water_equivalent", "snow_depth", "sea_ice_fraction"):
+            policies.pop(name, None)
+            policies[name] = "source_available_but_not_yet_semantically_bound"
+    donor["fields"].update(overrides)
     donor.setdefault("derivations", []).extend(spec.get("derivations_append", []))
-    donor["target"]["initialization_policies"]["snow_water_equivalent"] = "borrowed_from_same_cycle_analysis"
-    donor["target"]["initialization_policies"]["sea_ice_fraction"] = "borrowed_from_same_cycle_analysis"
+    policies["snow_water_equivalent"] = "borrowed_from_same_cycle_analysis"
+    policies["sea_ice_fraction"] = "borrowed_from_same_cycle_analysis"
     return donor
 
 

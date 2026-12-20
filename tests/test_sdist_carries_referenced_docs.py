@@ -51,9 +51,11 @@ OTHER_PACKAGE = re.compile(r"(?:gpuwm-hex|hex|gpuwm-global|woof-nam)'s $")
 ATTRIBUTION = re.compile("|".join(("cl" "aude", "anth" "ropic", "cop" "ilot", "chat" "gpt", "open" "ai")),
                          re.IGNORECASE)
 
-#: Named pages that do not ship in the sdist, and why.  Each reason is one of four, and a test checks it:
+#: Named pages that do not ship in the sdist, and why.  Each reason is one of five, and a test checks it:
 #: "attribution" (the page's own text carries words the packet's attribution scan refuses in a built asset; a
-#: reader reaches it on the public repository), "removed" (the page is gone from the tree; only an older
+#: reader reaches it on the public repository), "draft" (a draft of an outward text, worked on in the repository,
+#: where the claim-backing gate and the resolved-scale receipt read it; a PyPI asset is permanent, so MANIFEST.in
+#: excludes it), "removed" (the page is gone from the tree; only an older
 #: CHANGELOG section names it, and the public export unlinks a missing page), "private" (RELEASE-EXCLUDE.txt
 #: keeps the page out of the public tree; only a verification harness or a repository-only gate names it,
 #: never a refusal, a help line or a finding), "internal" (the page is a working record of a port: it names
@@ -62,8 +64,7 @@ ATTRIBUTION = re.compile("|".join(("cl" "aude", "anth" "ropic", "cop" "ilot", "c
 #: do are exactly INTERNAL_CITERS, so no new text starts sending a reader there).
 NOT_SHIPPED: dict[str, str] = {
     "docs/TEMPO-PORT.md": "internal",
-    "docs/mcp-server.md": "attribution",
-    "docs/public/ANNOUNCEMENT-DRAFT.md": "attribution",
+    "docs/public/ANNOUNCEMENT-DRAFT.md": "draft",
     "docs/da-nowcast-quickstart.md": "removed",
     "docs/local-da-companion-protocol.md": "removed",
     "docs/superpowers/plans/2026-07-16-gpuwm-phase5.md": "private",
@@ -89,7 +90,6 @@ OLDER_PAGE_GAPS: frozenset[tuple[str, str]] = frozenset({
     ("docs/nest-relocation-identity-decision.md", "docs/manual/04-gpu-numerics.md"),
     ("docs/prepared-followers.md", "docs/run-plan.md"),
     ("docs/ruc-mosaic-and-clm-lake.md", "docs/public/CONFIGURATION.md"),
-    ("docs/soil-texture-downscaling.md", "docs/public/CONFIGURATION.md"),
     ("docs/superpowers/receipts/grayzone/P4-CAMPAIGN-20260804.md", "docs/public/GRAYZONE-NEST.md"),
     ("docs/superpowers/receipts/grayzone/P4-INTERFACE-REGISTRATION-20260804.md", "docs/public/GRAYZONE-NEST.md"),
     ("docs/superpowers/receipts/les/INFLOW-GENERATOR-ACCEPTANCE-V2.md", "PROVENANCE.md"),
@@ -314,6 +314,11 @@ def test_each_page_left_out_is_left_out_for_its_stated_reason(monkeypatch: pytes
         if reason == "attribution":
             if not (page.is_file() and ATTRIBUTION.search(page.read_text(encoding="utf-8", errors="replace"))):
                 wrong.append(f"{path}: carries no attribution words; ship it")
+        elif reason == "draft":
+            if not page.is_file():
+                wrong.append(f"{path}: a draft is gone from the tree; drop it from NOT_SHIPPED")
+            if f"exclude {path}" not in (REPO_ROOT / "MANIFEST.in").read_text(encoding="utf-8").splitlines():
+                wrong.append(f"{path}: MANIFEST.in does not exclude the draft")
         elif reason == "removed":
             if page.exists():
                 wrong.append(f"{path}: is in the tree; ship it")

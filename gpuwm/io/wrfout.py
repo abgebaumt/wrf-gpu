@@ -41,7 +41,7 @@ from gpuwm.config import NO_LAND_SURFACE_SOIL_LAYERS, soil_layer_count
 from gpuwm.io.classic_tape import (ClassicDim, ClassicTape, ClassicVariable,
                                    classic_attr_value)
 from gpuwm.io.wrf_output_schema import (
-    HISTORY_FIELDS_BY_NETCDF_NAME, history_field_schema, PHYSICS_SELECTOR_GLOBALS,
+    HISTORY_FIELDS_BY_NETCDF_NAME, HISTORY_MISSING_VALUES, history_field_schema, PHYSICS_SELECTOR_GLOBALS,
     RADIATION_CLDFRA_ATTRIBUTES,
     REGISTRY_VAR_META, SCHEME_OUTPUT_FIELDS, WRF_FIELD_TYPE_INTEGER,
     WRF_FIELD_TYPE_REAL,
@@ -1539,6 +1539,12 @@ class WrfoutWriter:
         var.description = desc
         var.units = units
         var.stagger = stagger
+        if name in HISTORY_MISSING_VALUES:
+            # Set as an attribute after the variable exists, which both
+            # engines accept (netCDF4 refuses a late _FillValue); CF readers
+            # (netCDF4, xarray, the Rust history readers) mask it.
+            var.setncattr("missing_value",
+                          np.float32(HISTORY_MISSING_VALUES[name]))
         if name == "CLDFRA":
             # Radiation's cadence is coarser than history's: say what a
             # between-calls frame and the initial frame carry.

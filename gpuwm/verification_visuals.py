@@ -626,6 +626,15 @@ def mrms_region(bbox) -> str:
     return "CONUS"
 
 
+#: How far from an operational WSR-88D the MRMS composite counts as an
+#: observation (the radar product range of 230 km). MRMS writes no echo out to
+#: 460 km, where the lowest beam passes over every shallow shower, and the
+#: check scored those showers as false alarms: over Hawaii (HiresW HI 48 h,
+#: 2026-12-01 12Z) about 82 % of the domain counted as observed and FSS read
+#: 0.00 to 0.15. rw_mrms masks the cells beyond it (``--radar-range-km``).
+MRMS_RADAR_RANGE_KM = 230.0
+
+
 def fetch_radar(request, row, bbox, folder, *, timeout, refresh=False) -> dict:
     from gpuwm.obs.frontdoor import MRMS
 
@@ -639,7 +648,9 @@ def fetch_radar(request, row, bbox, folder, *, timeout, refresh=False) -> dict:
     source = fetched["files"][0]["path"]
     pack, grid = folder / "field.obspack", folder / "grid.geopack"
     crop = ["--bbox", ",".join(map(str, bbox))] if bbox is not None else []
-    decoded = _door(MRMS, "decode", [*product, "--file", source, "--out", str(pack), *crop],
+    reach = (["--radar-range-km", f"{MRMS_RADAR_RANGE_KM:g}"]
+             if row["key"] == "composite_reflectivity" else [])
+    decoded = _door(MRMS, "decode", [*product, "--file", source, "--out", str(pack), *crop, *reach],
                    "gpuwm-obs.mrms-decode.v1", timeout=timeout)
     _door(MRMS, "grid", [*product, "--file", source, "--out", str(grid), *crop],
           "gpuwm-obs.mrms-grid.v1", timeout=timeout)

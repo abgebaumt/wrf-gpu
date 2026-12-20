@@ -6265,9 +6265,10 @@ def _at_flag_lake_state(args, config: Path, payload: dict) -> tuple[Path, dict]:
 def unread_gfs_ingest_note(payload: dict, *, source_root=None) -> str | None:
     """One WARNING for GFS-route ``[ingest]`` keys the launch's route never reads.
 
-    ``gfs_lake_ice``, ``gfs_lake_skin`` and ``gfs_snow_convention`` are read
-    by the GFS preparation alone (gpuwm.case_data.gfs_preparation_policy,
-    called only by gpuwm.gfs_direct).  The loader accepts them on any
+    ``gfs_lake_ice`` and ``gfs_lake_skin`` are read by the GFS preparation
+    alone (gpuwm.case_data.gfs_preparation_policy); ``gfs_snow_convention``
+    also by the mapped route, for a source whose snow water is GFS's field
+    (GDAS, GEFS, AIFS).  The loader accepts them on any
     config, so on an HRRR, RAP or ERA5 config ``[ingest] gfs_lake_ice =
     "wps"`` was read by nothing and the run said nothing (door item 7
     follow-up): a user who set it to keep the forcing's lake ice could not
@@ -6294,6 +6295,12 @@ def unread_gfs_ingest_note(payload: dict, *, source_root=None) -> str | None:
     if source and prepares_on_gfs_route(
             source, source_root=source_root or fetch.get("source_root")):
         return None
+    if source and "gfs_snow_convention" in keys:
+        from gpuwm.ingest.snow_placement import source_reads_gfs_snow
+        if source_reads_gfs_snow(source):
+            keys.remove("gfs_snow_convention")
+            if not keys:
+                return None
     named = ", ".join(f"{key} = {declared[key]!r}" for key in keys)
     where = (f"source {source!r} does not prepare on it" if source else
              "this config names no [fetch] source that prepares on it")

@@ -27,6 +27,11 @@ import zipfile
 
 import pytest
 
+try:  # A test here changes sys.platform; CuPy's path finder reads it once, at its first import in the process.
+    import cuda.pathfinder  # noqa: F401
+except ImportError:
+    pass
+
 from gpuwm import bridge_assets, bridges
 
 REPO_ROOT = Path(__file__).resolve().parents[1]

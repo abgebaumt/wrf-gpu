@@ -1649,7 +1649,8 @@ _ADAPTERS = (
             "packaged profile: one pgrb2.0p25 file per hourly valid time "
             "(f000..f009 -- f010 is a measured 404), each carrying the "
             "33-level isobaric state with direct specific humidity, the "
-            "surface/2m/10m fields, in-band terrain and the four Noah "
+            "surface/2m/10m fields, snow water and depth, sea ice, in-band "
+            "terrain and the four Noah "
             "soil layers bound by their scaled type-106 depth pairs "
             "(the integer level key collides between the 0-0.1 m and "
             "0.1-0.4 m layers, so depth-pair rows are the identity).  "
@@ -2005,10 +2006,11 @@ _ADAPTERS = (
             "LICENSING: this profile is authored against the 0.25-degree "
             "open-data distribution (CC-BY-4.0); ECMWF's native 9 km HRES "
             "is access-restricted -- a data-licensing fact, not a "
-            "capability gap.  Snow and sea-ice fields remain "
-            "policy-controlled (local-table/bitmap semantics not yet "
-            "bound), and the route is not yet accepted by unchanged stock "
-            "WRF."
+            "capability gap.  Snow water and snow density are the files' "
+            "own, placed on the grid by height between points with and "
+            "without snow; cycles before 2025-11-20 12Z carry none and take "
+            "the same cycle's GFS analysis snow water, as every cycle takes "
+            "its sea ice.  Not yet accepted by unchanged stock WRF."
         ),
     ),
     _adapter(
@@ -2123,9 +2125,9 @@ _ADAPTERS = (
             "shallow-column interpolation bracketed by the skin "
             "temperature at 0 m and the static deep-soil temperature at "
             "3 m, smoother than a full-depth soil analysis.  (2) No snow "
-            "state and no sea-ice fraction are published, so runs start "
-            "bare-ground and open-water everywhere; a winter or polar "
-            "case should not initialise from this product.  (3) An AI "
+            "on the ground and no sea-ice fraction are published, so both "
+            "come from the same cycle's GFS analysis, the snow placed on the "
+            "grid by height between points with and without it.  (3) An AI "
             "emulator publishes no hydrometeors and its fields are not "
             "constrained by a dynamical balance, so spin-up behaviour is "
             "not the certified-source baseline.  Not yet accepted by "
@@ -3071,6 +3073,8 @@ _ADAPTERS = (
             "member identity, packaged mapping/composition/provenance "
             "authorities, paired pressure/surface inputs, and native one-way "
             "Lambert hierarchy export through the mapping's max_dom=4. "
+            "The member files' snow depth is not read, so a start begins "
+            "without snow on the ground and says so; sea ice is read. "
             "The route is not yet accepted by unchanged stock WRF and does "
             "not certify other 20CR products, arbitrary members mixed in one "
             "run, or a larger domain count."
@@ -3097,7 +3101,7 @@ _ADAPTERS = (
         ),
         default_product="si-subdaily-pressure+surface+subsurface",
         required_products=(
-            "prsSI", "sfcSI", "2mSI", "10mSI", "subsfcSI",
+            "prsSI", "sfcSI", "2mSI", "10mSI", "subsfcSI", "accumsSI",
             "published invariant supplement",
         ),
         max_hour=0,
@@ -3138,6 +3142,8 @@ _ADAPTERS = (
             "Soil temperature and moisture use the four published Noah layers; "
             "ocean initialization uses published skin temperature as an "
             "explicit SST proxy. No separate sub-daily SST is published. "
+            "Snow water and sea-ice concentration are the series' own "
+            "(accums weasd, sfc icec). "
             "Not yet accepted by unchanged stock WRF."
         ),
     ),

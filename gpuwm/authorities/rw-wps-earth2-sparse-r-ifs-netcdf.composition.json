@@ -7,7 +7,7 @@
     "physical_analysis_surface": {
       "source_id": "earth2-ifs-physical-analysis-donor",
       "mapping_role": "physical_analysis_surface_mapping",
-      "mapping_sha256": "4ab9f09a7197013518f485bc613fd8cd49a826647b91de98f2bfd1e1289fcee3",
+      "mapping_sha256": "2da2edf2ceafd99649d55faf885f94ffec8017deb6e10ceb999708f31f899b3a",
       "data_role": "physical_analysis_surface_data",
       "provenance_role": "physical_analysis_surface_provenance",
       "fields": [

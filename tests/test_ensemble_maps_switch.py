@@ -73,6 +73,21 @@ def test_without_the_switch_the_collector_keeps_its_map_kinds(tmp_path, monkeypa
     assert tuple(default) == MAP_KINDS
 
 
+@pytest.mark.parametrize("maps,percentiles,pool,gust", [
+    ("none", "10,50,90", True, True),     # a pooled roster's process: the pooled maps want the members' gust
+    ("none", None, True, False), ("none", "off", True, False), ("none", "10,50,90", False, False),
+    (None, "10,50,90", True, False)])     # a run that draws its own maps takes gust with its percentiles, as before
+def test_a_member_pool_kept_for_pooled_percentiles_holds_the_members_gust(tmp_path, monkeypatch, maps, percentiles, pool, gust):
+    from gpuwm.ensemble.production import pool_holds_gust
+    for name, value in (("GPUWM_ENSEMBLE_MAPS", maps), ("GPUWM_ENSEMBLE_PERCENTILES", percentiles)):
+        monkeypatch.delenv(name, raising=False)
+        if value is not None:
+            monkeypatch.setenv(name, value)
+    assert pool_holds_gust(SimpleNamespace(member_pool=pool)) is gust
+    options = _session_collector_options(tmp_path, monkeypatch)     # this session keeps no pool
+    assert "gust" not in options and ("percentile" in options) is (maps is None and percentiles == "10,50,90")
+
+
 class _Consumer:
     """The collector's product consumer, running the isolated worker in this process."""
 

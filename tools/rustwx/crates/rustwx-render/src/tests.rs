@@ -333,6 +333,73 @@ fn global_robinson_mesh() -> (Vec<f32>, Vec<f32>, ProjectedMapBuildOptions) {
     (lat, lon, options)
 }
 
+/// A whole-globe Robinson panel of a regular latitude-longitude grid drawn by inverse projection, the way the
+/// global ensemble maps are drawn, with `value` at every point and the given colour scale; written and read back.
+fn global_inverse_panel(
+    value: &dyn Fn(f32, f32) -> f32,
+    mask_below: Option<f64>,
+) -> (image::RgbaImage, RenderPngTiming) {
+    let (lat, lon, options) = global_robinson_mesh();
+    let projected = build_projected_map_with_options(&lat, &lon, &options).unwrap();
+    let resolved = resolved_projection_for_options(&lat, &lon, &options.domain).unwrap();
+    let shape = GridShape::new(36, 18).unwrap();
+    let values: Vec<f32> = lat.iter().zip(&lon).map(|(la, lo)| value(*la, *lo)).collect();
+    let grid = LatLonGrid::new(shape, lat, lon).unwrap();
+    let field = Field2D::new(ProductKey::named("rain"), "mm", grid, values).unwrap();
+    let scale = ColorScale::Discrete(DiscreteColorScale {
+        levels: vec![0.1, 1.0, 10.0],
+        colors: vec![Color::rgba(0, 160, 0, 255), Color::rgba(0, 0, 200, 255)],
+        extend: ExtendMode::Neither,
+        mask_below,
+    });
+    let mut request = MapRenderRequest::new(field, scale);
+    request.width = 800;
+    request.height = 500;
+    request.colorbar = false;
+    request.projected_domain = Some(projected.domain());
+    request.resolved_projection = Some(resolved);
+    request.geographic_bounds = Some((-180.0, 180.0, -90.0, 90.0));
+    request.inverse_raster_projection = Some(InverseRasterProjection {
+        projection: ProjectionSpec::Robinson { central_meridian_deg: 0.0 },
+        reference_latitude_deg: None,
+        reference_longitude_deg: None,
+        clip_bounds: None,
+    });
+    let path = std::env::temp_dir().join(format!(
+        "rustwx-globe-edge-{}-{}.png",
+        std::process::id(),
+        mask_below.is_some()
+    ));
+    let timing = save_png_profile(&request, &path).unwrap();
+    let image = image::open(&path).unwrap().to_rgba8();
+    let _ = std::fs::remove_file(&path);
+    (image, timing.png_timing)
+}
+
+/// A field that leaves its low values blank (rain) on a whole-globe panel is cut to the globe and outlined like a
+/// field with every point coloured: no pixel the full field leaves as canvas is drawn on (the rectangle the rain
+/// maps had), and the rain still shows. THE BREAKAGE THIS PREVENTS: the global ensemble rain maps of 15 Dec 2026
+/// (global-120km-rain-3h-p90) had a rectangle round the canvas and no globe outline; the wind map had the globe.
+#[test]
+fn a_field_with_blank_low_values_gets_the_globe_edge() {
+    let (full, full_timing) = global_inverse_panel(&|_, _| 5.0, None);
+    let (rain, rain_timing) =
+        global_inverse_panel(&|lat, lon| if lat.abs() < 20.0 && lon.abs() < 30.0 { 5.0 } else { 0.0 }, Some(0.1));
+    assert!(full_timing.image_timing.projection_clip_mask_present, "the full field lost its globe edge");
+    assert!(rain_timing.image_timing.projection_clip_mask_present, "the rain field has no globe edge");
+    assert_eq!(full.dimensions(), rain.dimensions());
+    let canvas = *full.get_pixel(0, 0);
+    let drawn_on_canvas = full
+        .pixels()
+        .zip(rain.pixels())
+        .filter(|(f, r)| **f == canvas && **r != canvas)
+        .count();
+    assert_eq!(drawn_on_canvas, 0, "the rain panel drew {drawn_on_canvas} pixels where the full panel left canvas");
+    let (dry, _) = global_inverse_panel(&|_, _| 0.0, Some(0.1));
+    let rain_pixels = rain.pixels().zip(dry.pixels()).filter(|(r, d)| r != d).count();
+    assert!(rain_pixels > 500, "the rain itself is gone ({rain_pixels} pixels differ from a dry panel)");
+}
+
 fn global_request_with_projected_domain() -> (MapRenderRequest, ProjectedMapBuildOptions) {
     let (lat, lon, options) = global_robinson_mesh();
     let projected = build_projected_map_with_options(&lat, &lon, &options).unwrap();

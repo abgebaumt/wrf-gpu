@@ -56,15 +56,24 @@ def open_domain(cfg) -> bool:
     return bool((cfg.open_x or cfg.open_y) and not (cfg.specified or cfg.nested))
 
 
-def unit_source() -> str:
+def unit_source(*, time_reversed: bool = False) -> str:
+    """The route's source; ``time_reversed``: on the pd_advection unit's backward tier (WRF's
+    sign(1,time_step) on the flux dissipation), for a step with dt < 0."""
     from gpuwm.core.kernels import module_source
     here = Path(__file__).resolve().parent / "kernels" / "open_pd_fct.cu"
-    return module_source("pd_advection") + "\n" + here.read_text(encoding="utf-8")
+    base = module_source("pd_advection")
+    if time_reversed:
+        from gpuwm.core.advection import TIME_REVERSED_TIER
+        from gpuwm.core.kernels import time_reversed_upwind
+        base = time_reversed_upwind("pd_advection", base, TIME_REVERSED_TIER)
+    return base + "\n" + here.read_text(encoding="utf-8")
 
 
 def _kernel(func: str, horder: int):
     import cupy as cp
-    key = (int(cp.cuda.Device().id), int(horder))
+    from gpuwm.core.advection import integrating_backward
+    reversed_ = integrating_backward()
+    key = (int(cp.cuda.Device().id), int(horder), reversed_)
     module = _MODULES.get(key)
     if module is None:
         with _LOCK:
@@ -72,7 +81,8 @@ def _kernel(func: str, horder: int):
             if module is None:
                 from gpuwm.core.dycore_fast import FAST_UNIT_OPTIONS
                 from gpuwm.core.kernels import _load_module_preserving_subnormals
-                source = f"#define GPUWM_HORDER {int(horder)}\n" + unit_source()
+                source = (f"#define GPUWM_HORDER {int(horder)}\n"
+                          + unit_source(time_reversed=reversed_))
                 module = _load_module_preserving_subnormals(UNIT, source, FAST_UNIT_OPTIONS)
                 _MODULES[key] = module
     return module.get_function(func)

@@ -5491,6 +5491,17 @@ def _twin_column_cumulus(scheme, cls, lat, lon):
     return twin
 
 
+def _twin_registry_column_cumulus(scheme, cls, lat, lon):
+    """Rebuild :class:`~gpuwm.core.column_cumulus.RegistryColumnCumulus`.
+
+    Its whole policy is the registry row it was built from. The carried
+    per-column state lives in the driver's ``fields``, which the store and
+    the gather carry like any other, and the tile's own PhysicsDriver binds
+    itself through ``bind_driver``.
+    """
+    return cls(scheme.spec)
+
+
 def _twin_gfdleta(scheme, cls, lat, lon):
     # Tables are rebuilt from the tile's identical vertical grid. Retained
     # horizontal state belongs to the driver carriers, never this adapter.
@@ -5585,6 +5596,12 @@ _TWIN_RECIPES = {
     "gpuwm.core.column_cumulus_r8:ColumnCumulus": _TwinRecipe(
         build=_twin_column_cumulus,
         reproduces=frozenset({"cu_physics"}),
+    ),
+    # The registry's one-kernel cumulus rows (Betts-Miller-Janjic,
+    # cu_physics = 2): the constructor takes the row itself.
+    "gpuwm.core.column_cumulus:RegistryColumnCumulus": _TwinRecipe(
+        build=_twin_registry_column_cumulus,
+        reproduces=frozenset({"spec"}),
     ),
     "gpuwm.core.rrtmg_legacy:RRTMGLegacyRadiation": _TwinRecipe(
         build=_twin_rrtmg_legacy,

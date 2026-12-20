@@ -62,6 +62,9 @@ SELECT_FIELDS = ("z500", "u850", "v850", "mslp")
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _CYCLE = re.compile(r"^(?:C(?:[+-]\d{1,3})?|\d{4}-\d{2}-\d{2}T\d{2})$")
 _EOF = re.compile(r"^eof([1-9])$")
+#: The longest forecast lead (hours) a row's start may read: its run's ``leadHours``-hour forecast, valid at the
+#: member's start.
+MAX_LEAD_HOURS = 12
 
 #: Physical caps on an applied anomaly, the published recentring pass's own
 #: bounds (gpuwm.ensemble.physical_recenter.PHYSICAL_BOUNDS), shared by both
@@ -142,7 +145,7 @@ def _start(value, where, engine):
         return
     _require(isinstance(value, dict), where, 'must be "centre" or an object')
     _keys(value, where, ("source", "initialSource", "cycle", "boundaryCycle", "outsideCycle",
-                         "member", "cycleLagHours", "analysis"), ("cycle",))
+                         "member", "cycleLagHours", "leadHours", "analysis"), ("cycle",))
     _require(("source" in value) != ("initialSource" in value), where,
              "names its analysis with exactly one of source (a model's own start) or "
              "initialSource (an analysis under another model's edges)")
@@ -165,6 +168,13 @@ def _start(value, where, engine):
                  "must be a file path or a list of them")
     if "cycleLagHours" in value:
         _number(value["cycleLagHours"], f"{where}.cycleLagHours", low=1, high=48, integer=True)
+    if "leadHours" in value:
+        # cycle names the run and leadHours the forecast hour read from it: the member starts at cycle + leadHours.
+        _number(value["leadHours"], f"{where}.leadHours", low=0, high=MAX_LEAD_HOURS, integer=True)
+        _require("cycleLagHours" not in value, f"{where}.leadHours",
+                 "and cycleLagHours both name the start's forecast lead; give one (leadHours counts from cycle)")
+        _require("analysis" not in value, f"{where}.leadHours",
+                 "reads a run's forecast; an analysis start reads local files valid at its cycle")
 
 
 def _perturbation(value, where, engine, donors):
@@ -429,6 +439,10 @@ class Roster:
 
     def stamp(self, token):
         return self.time(token).strftime("%Y-%m-%dT%H")
+
+    def start_time(self, start):
+        """When a row's start table is valid: its run's cycle, plus ``leadHours`` for a start read from a forecast."""
+        return self.time(start["cycle"]) + timedelta(hours=int(start.get("leadHours") or 0))
 
     def row_hours(self, row):
         return int(row.get("hours", self.hours))

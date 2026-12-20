@@ -150,7 +150,8 @@ def test_a_start_the_fetchs_own_resolver_refuses_is_that_rows_no_in_its_words(mo
 def _ncei_answers(head):
     """``head``, with NCEI's dated GFS archive answering as it does.
 
-    The ncei-1p0 row (32dea003f4) declares no publication delay, so a page asks it about the newest starts too.
+    The ncei-1p0 rows declare no publication delay; since 2026-12-18 they end in 2023, so a page no longer asks
+    NCEI's 1-degree tree about the newest starts, and the stand-in stays for any row that would.
     Its objects are named ``gfs_3_YYYYMMDD_HH00_FFF.grb2``, which no ``.tHHz.`` piece matches, and NCEI answers a
     start it does not hold with a 404 at once (measured 2026-11-28: no 1-degree object HEADed from Nov 2026 back to
     2005 was there).  A stand-in that answered those URLs present said a 4-minute-old start was archived.

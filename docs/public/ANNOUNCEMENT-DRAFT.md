@@ -66,10 +66,10 @@ educational tool, never a substitute for official warnings from your
 national meteorological service.
 
 ArWen was designed and directed by its author and implemented with
-substantial use of AI coding agents (Anthropic's Claude, including
-Claude Fable 5, with auditing by OpenAI models); all model code was
-gated by the verification program above rather than accepted on
-generation, and the methodology is documented in VERIFICATION.md.
+substantial use of AI coding agents, with auditing by a second vendor's
+models; all model code was gated by the verification program above
+rather than accepted on generation, and the methodology is documented
+in VERIFICATION.md.
 
 Apache-2.0. The same preprocessor also feeds unchanged stock WRF
 (wrfinput/wrfbdy directly, no WPS, no real.exe) -- boundaries of that

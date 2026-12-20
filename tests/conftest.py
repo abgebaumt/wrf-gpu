@@ -999,6 +999,20 @@ def _explain_pointer_forgotten():
 
 
 @pytest.fixture(autouse=True)
+def _automatic_worker_count_forgotten():
+    """Forget the preparation's automatic thread count once the test ends.
+
+    THE BREAKAGE THIS PREVENTS (the full suite on cut3019/e-prep, 2615cc03df): cpu_backend keeps its automatic count for
+    five seconds. A test that stands in a machine with no free memory or two CPUs left 1 or 2 there, and
+    test_no_worker_count_takes_the_automatic_one, next on the same worker, read "assert 20 == 1".
+    """
+    yield
+    cpu_backend = sys.modules.get("gpuwm.ingest.cpu_backend")
+    if cpu_backend is not None:
+        cpu_backend._AUTOMATIC_WORKERS.clear()
+
+
+@pytest.fixture(autouse=True)
 def _isolated_fetch_store(tmp_path_factory, monkeypatch):
     """Give every test its own box fetch store (gpuwm.fetch_store).
 

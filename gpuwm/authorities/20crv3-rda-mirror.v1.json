@@ -23,7 +23,7 @@
   "minimum_weight": 0.5,
   "about": "NCEP ip2lib budget interpolation (its defaults): each 1 degree point is the mean of 5 x 5 bilinear values at offsets of -0.4 to 0.4 of the grid spacing; an input point without a value adds no weight, and an output point with less than half of the full weight has none"
  },
- "round_off": "Measured on 17 Dec 2026 against PSL's own answers over Missouri (2015-12-31 15-21Z, all 11 fields here; 1925-03-18 18-21Z, the same 11): every value within 0.71 of PSL's packing step (0.1 K, 0.1 m, 0.1 m/s, 1e-5 kg/kg, 1 Pa), the same points missing",
+ "round_off": "Measured on 17 Dec 2026 against PSL's own answers over Missouri (2015-12-31 15-21Z, all 11 fields here; 1925-03-18 18-21Z, the same 11): every value within 0.71 of PSL's packing step (0.1 K, 0.1 m, 0.1 m/s, 1e-5 kg/kg, 1 Pa), the same points missing; snow water and sea ice measured on 20 Dec 2026 over north-east America (2015-01-15 00-03Z): every value within 0.51 of the packing step (1 kg m-2, 0.01), no point missing in either",
  "eras": {
   "SI": "si",
   "MO": "mo"
@@ -1073,6 +1073,170 @@
    "file": "anl/anl_mean_{year}_TMP_sfc.nc",
    "source_variable": "t",
    "packing_step": 0.1
+  },
+  "sfc/icec": {
+   "variable_attributes": [
+    [
+     "long_name",
+     "3-hourly Ice Concentration at surface",
+     "text"
+    ],
+    [
+     "units",
+     "frac.",
+     "text"
+    ],
+    [
+     "GRIB_name",
+     "ICEC",
+     "text"
+    ],
+    [
+     "var_desc",
+     "Ice Concentration",
+     "text"
+    ],
+    [
+     "dataset",
+     "NOAA/CIRES/DOE 20th Century Reanalysis version 3{era}",
+     "text"
+    ],
+    [
+     "level_desc",
+     "Surface",
+     "text"
+    ],
+    [
+     "statistic",
+     "Ensemble Mean",
+     "text"
+    ],
+    [
+     "parent_stat",
+     "Other",
+     "text"
+    ],
+    [
+     "standard_name",
+     "sea_ice_area_fraction",
+     "text"
+    ],
+    [
+     "missing_value",
+     [
+      -9.969209968386869e+36
+     ],
+     "f4"
+    ],
+    [
+     "valid_range",
+     [
+      0.0,
+      1.0
+     ],
+     "f4"
+    ],
+    [
+     "statistic_method",
+     "Ensemble mean is calculated by averaging over all 80 ensemble members at each time step",
+     "text"
+    ],
+    [
+     "GridType",
+     "Cylindrical Equidistant Projection Grid",
+     "text"
+    ],
+    [
+     "datum",
+     "wgs84",
+     "text"
+    ]
+   ],
+   "file": "anl/anl_mean_{year}_ICEC_sfc.nc",
+   "source_variable": "siconc",
+   "packing_step": 0.01
+  },
+  "accums/weasd": {
+   "variable_attributes": [
+    [
+     "long_name",
+     "3-hourly Water Equiv. of Accum. Snow Depth at surface",
+     "text"
+    ],
+    [
+     "units",
+     "kg/m^2",
+     "text"
+    ],
+    [
+     "GRIB_name",
+     "WEASD",
+     "text"
+    ],
+    [
+     "var_desc",
+     "Water Equiv. of Accum. Snow Depth",
+     "text"
+    ],
+    [
+     "dataset",
+     "NOAA/CIRES/DOE 20th Century Reanalysis version 3{era}",
+     "text"
+    ],
+    [
+     "level_desc",
+     "Surface",
+     "text"
+    ],
+    [
+     "statistic",
+     "Ensemble Mean",
+     "text"
+    ],
+    [
+     "parent_stat",
+     "Other",
+     "text"
+    ],
+    [
+     "standard_name",
+     "surface_snow_amount",
+     "text"
+    ],
+    [
+     "missing_value",
+     [
+      -9.969209968386869e+36
+     ],
+     "f4"
+    ],
+    [
+     "valid_range",
+     [
+      0.0,
+      65530.0
+     ],
+     "f4"
+    ],
+    [
+     "statistic_method",
+     "Ensemble mean is calculated by averaging over all 80 ensemble members at each time step",
+     "text"
+    ],
+    [
+     "GridType",
+     "Cylindrical Equidistant Projection Grid",
+     "text"
+    ],
+    [
+     "datum",
+     "wgs84",
+     "text"
+    ]
+   ],
+   "file": "anl/anl_mean_{year}_WEASD_sfc.nc",
+   "source_variable": "sdwe",
+   "packing_step": 1.0
   },
   "2m/air.2m": {
    "variable_attributes": [

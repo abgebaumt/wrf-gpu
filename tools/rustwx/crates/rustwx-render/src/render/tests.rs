@@ -45,6 +45,7 @@ fn sample_projected_opts() -> RenderOpts {
         colorbar_mode: crate::colormap::LegendMode::Stepped,
         chrome_scale: ChromeScale::default(),
         supersample_factor: 1,
+        supersampled_by: 1,
         supersample_sharpen: true,
         raster_sample_mode: RasterSampleMode::default(),
         domain_frame: None,
@@ -2540,6 +2541,40 @@ fn contour_labels_draw_on_a_grid_whose_cells_are_under_a_pixel() {
 }
 
 #[test]
+fn a_line_under_a_label_does_not_show_above_its_decimal_point() {
+    // 142.5 read as 142:5: the line the label stands on showed through the halo's hole above the point.
+    for (value, size_factor) in [("142.5", 1.0_f32), ("152.25", 1.0), ("1032.5", 1.2), ("-0.5", 1.0)] {
+        let width = text::text_width_with_factor(value, 1, size_factor) as i32;
+        let height = text::regular_line_height_with_factor(1, size_factor) as i32;
+        let paint = |line: bool| {
+            let mut img = RgbaImage::from_pixel(width as u32 + 20, height as u32 + 20, Rgba::WHITE.to_image_rgba());
+            if line {
+                for y in 10..10 + height {
+                    for x in 0..img.width() {
+                        img.put_pixel(x, y as u32, Rgba::new(200, 0, 0).to_image_rgba());
+                    }
+                }
+            }
+            draw_text_halo(&mut img, value, 10, 10, Rgba::BLACK, Rgba::WHITE, 1, 1, size_factor, false);
+            img
+        };
+        let (plain, crossed) = (paint(false), paint(true));
+        let point = value.find('.').unwrap();
+        let from = text::text_width_with_factor(&value[..point], 1, size_factor) as i32 + 10;
+        let to = text::text_width_with_factor(&value[..=point], 1, size_factor) as i32 + 10;
+        // The rows the digits fill, from the ink itself.
+        let inked: Vec<u32> =
+            (0..plain.height()).filter(|&y| (0..plain.width()).any(|x| plain.get_pixel(x, y).0[0] < 128)).collect();
+        for y in inked[0]..=inked[inked.len() - 1] {
+            for x in from as u32..to as u32 {
+                let pixel = crossed.get_pixel(x, y).0;
+                assert!(pixel[0].abs_diff(pixel[1]) < 24, "{value}: the line shows at {x},{y}: {pixel:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn the_label_segment_floor_is_unchanged_on_coarse_grids() {
     assert_eq!(contour_label_min_segment_px(4.0), 2.0);
     assert_eq!(contour_label_min_segment_px(40.0), 2.0);
@@ -3431,4 +3466,154 @@ fn a_thinned_line_has_no_short_gaps_or_leftovers() {
     assert!(kept[..70].iter().all(|kept| *kept), "a gap of 20 px is closed");
     assert!(kept[70..160].iter().all(|kept| !*kept), "20 px left alone are dropped");
     assert!(kept[160..].iter().all(|kept| *kept), "a short line of its own stays");
+}
+
+/// A mesh map is read cell by cell against its bar, so a cell's colour must
+/// be the bar's colour at its value, under every plot style: one value inside
+/// each band, and one past each end against the pointed end.
+///
+/// WHAT BREAKAGE THIS PREVENTS (gate law): a 60 km height difference map
+/// (20 Dec 2026) painted cells 46 m below the control in a blue that lay between
+/// two bands of its bar, and the bar's end colours were on no cell.
+#[test]
+fn a_mesh_cell_has_the_colour_its_bar_shows_under_every_plot_style() {
+    use crate::{
+        Color, ColorScale, CoreField2D, CoreGridShape, CoreLatLonGrid, CoreProductKey,
+        DiscreteColorScale, ExtendMode, LegendControls, LegendMode, MapRenderRequest, MeshCell,
+        MeshCellsLayer, ProductVisualMode, ProjectedDomain, ProjectedExtent,
+    };
+    let (width, height) = (1200u32, 900u32);
+    let ramp = |from: [u8; 3], to: [u8; 3], count: usize| -> Vec<Color> {
+        let ends = [from, to].map(|[r, g, b]| Rgba::with_alpha(r, g, b, 255));
+        crate::theme::resample(&ends, count)
+    };
+    // The whole map is one cell, so any pixel of the map is its colour.
+    let draw = |scale: &DiscreteColorScale, listed: bool, mode, past, value: f64, style| {
+        let grid = CoreLatLonGrid::new(
+            CoreGridShape::new(2, 2).unwrap(),
+            vec![30.0, 30.0, 40.0, 40.0],
+            vec![-100.0, -90.0, -100.0, -90.0],
+        )
+        .unwrap();
+        let field =
+            CoreField2D::new(CoreProductKey::named("cells"), "m", grid, vec![f32::NAN; 4]).unwrap();
+        let mut request =
+            MapRenderRequest::from_core_field(field, ColorScale::Discrete(scale.clone()));
+        (request.width, request.height) = (width, height);
+        request.visual_mode = ProductVisualMode::FilledMeteorology;
+        request.title = Some("cells".into());
+        request.legend = LegendControls { mode, ..Default::default() };
+        request.domain_frame = None;
+        request.projected_domain = Some(ProjectedDomain {
+            x: vec![0.0, 4.0, 0.0, 4.0],
+            y: vec![0.0, 0.0, 3.0, 3.0],
+            extent: ProjectedExtent { x_min: 0.0, x_max: 4.0, y_min: 0.0, y_max: 3.0 },
+        });
+        let ring = vec![(-9.0, -9.0), (9.0, -9.0), (9.0, 9.0), (-9.0, 9.0)];
+        request.mesh_cells = Some(MeshCellsLayer {
+            listed,
+            past_ends: past,
+            ..MeshCellsLayer::new(vec![MeshCell { ring, value: Some(value) }])
+        });
+        let image = crate::render_image_with_style(&request, style).unwrap();
+        assert_eq!((image.width(), image.height()), (width, height), "{style:?}");
+        let presentation =
+            RenderPresentation::for_mode_with_style(ProductVisualMode::FilledMeteorology, style);
+        let layout = compute_effective_layout(
+            width, height, true, true, presentation, request.chrome_scale, false, None,
+        );
+        let (x, y, w) =
+            colorbar_anchor_rect(&layout, presentation.colorbar.orientation, None, None);
+        let vertical =
+            matches!(presentation.colorbar.orientation, ColorbarOrientation::VerticalRight);
+        let bar = (x, y, w, layout.cbar_h);
+        (image, layout, bar, vertical)
+    };
+    let rgb = |image: &RgbaImage, x: u32, y: u32| {
+        let [r, g, b, _] = image.get_pixel(x, y).0;
+        [i32::from(r), i32::from(g), i32::from(b)]
+    };
+    let apart = |a: [i32; 3], b: [i32; 3]| (0..3).map(|k| (a[k] - b[k]).abs()).max().unwrap();
+    // The colour the bar shows at `value`, and the cell's.
+    let pair = |scale: &DiscreteColorScale, listed, mode, past: [bool; 2], value: f64, style| {
+        let (image, layout, bar, vertical) = draw(scale, listed, mode, past, value, style);
+        let (inner, low_end, high_end) = crate::colorbar::pointed_rects(bar, vertical, past);
+        let (lo, hi) = (scale.levels[0], *scale.levels.last().unwrap());
+        let (x, y, w, h) = match (value < lo, value > hi) {
+            (true, _) => low_end.expect("a pointed low end"),
+            (_, true) => high_end.expect("a pointed high end"),
+            _ => inner,
+        };
+        let at = if value < lo || value > hi { 0.5 } else { (value - lo) / (hi - lo) };
+        let (px, py) = if vertical {
+            (x + w / 2, y + ((1.0 - at) * f64::from(h)) as u32)
+        } else {
+            (x + (at * f64::from(w)) as u32, y + h / 2)
+        };
+        let cell = rgb(&image, layout.map_x + layout.map_w / 2, layout.map_y + layout.map_h / 2);
+        (cell, rgb(&image, px, py))
+    };
+    let styles = [
+        StaticPlotStyle::Default,
+        StaticPlotStyle::CleanAtlas,
+        StaticPlotStyle::CleanAtlasFast,
+        StaticPlotStyle::Operational,
+        StaticPlotStyle::OperationalFast,
+        StaticPlotStyle::OperationalQuality2x,
+    ];
+
+    // A difference: 20 bands from -50 to 50, a colour a band.
+    let mut colors = ramp([5, 48, 97], [247, 247, 247], 10);
+    colors.extend(ramp([247, 247, 247], [103, 0, 31], 10));
+    let difference = DiscreteColorScale {
+        levels: (0..=20).map(|index| f64::from(index) * 5.0 - 50.0).collect(),
+        colors: colors.clone(),
+        extend: ExtendMode::Both,
+        mask_below: None,
+    };
+    for style in styles {
+        for band in 0..20 {
+            let value = difference.levels[band] + 2.5;
+            let (cell, legend) =
+                pair(&difference, true, LegendMode::Stepped, [true, true], value, style);
+            let own = Rgba::from(colors[band]);
+            let own = [i32::from(own.r), i32::from(own.g), i32::from(own.b)];
+            assert_eq!(cell, legend, "{style:?}: {value} on the map and on the bar");
+            assert_eq!(cell, own, "{style:?}: {value} is drawn in band {band}'s colour");
+        }
+        for (value, end) in [(-46.0 - 50.0, 0), (96.0, 19)] {
+            let (cell, legend) =
+                pair(&difference, true, LegendMode::Stepped, [true, true], value, style);
+            let own = Rgba::from(colors[end]);
+            let own = [i32::from(own.r), i32::from(own.g), i32::from(own.b)];
+            // The 2x style sharpens the small triangle by one shade.
+            let shade = i32::from(style == StaticPlotStyle::OperationalQuality2x);
+            assert!(
+                apart(cell, legend) <= shade,
+                "{style:?}: {value} past the end is {cell:?}, the pointed end {legend:?}"
+            );
+            assert_eq!(cell, own, "{style:?}: {value} past the end takes the end band's colour");
+        }
+    }
+
+    // A field: nine bands, the bar a ramp through the fill's own table. The
+    // two agree to one step of that table.
+    let field = DiscreteColorScale {
+        levels: (0..=9).map(f64::from).collect(),
+        colors: ramp([68, 1, 84], [253, 231, 37], 9),
+        extend: ExtendMode::Neither,
+        mask_below: None,
+    };
+    for style in styles {
+        for band in 0..9 {
+            let value = f64::from(band) + 0.5;
+            let (cell, legend) =
+                pair(&field, false, LegendMode::SmoothRamp, [false, false], value, style);
+            let step = if style.render_density(Default::default()).palette_multiplier > 1 { 4 } else { 30 };
+            assert!(apart(cell, legend) <= step, "{style:?}: {value} is {cell:?}, the bar {legend:?}");
+        }
+        let (cell, legend) =
+            pair(&field, false, LegendMode::SmoothRamp, [false, true], 11.0, style);
+        assert!(apart(cell, legend) <= 1, "{style:?}: past the top {cell:?}, the bar {legend:?}");
+    }
 }

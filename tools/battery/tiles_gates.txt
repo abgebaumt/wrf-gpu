@@ -47,7 +47,7 @@
 #   which is why the list is explicit rather than a directory glob.
 
 # THE CONSOLIDATED GATE.  Six sections -- dry tiling, the full physics
-# matrix over fourteen rungs, geography, restart round trip, domain
+# matrix over sixteen rungs, geography, restart round trip, domain
 # receipts, CUDA graph replay -- each comparing a tiled run against a
 # monolithic one on the SHA-256 of the whole persisted inventory, and each
 # carrying negative controls that must FAIL: a short halo, an in-place
@@ -221,6 +221,14 @@ gpu  tilestream.test_history
 # GPUWM_CASE_DATA_ROOT must point at the directory holding WPS_GEOG.
 gpu  tools.tiles_door_legs  LEG=A
 gpu  tools.tiles_door_legs  LEG=B
+# LEG C (3.0.19) is one domain from a REAL START with RUC and MYNN: the same
+# met_em directory through `gpuwm run`, whole and with --tiles on, once per
+# radiation variant, every history variable byte for byte.  The engine gates
+# start from a sounding and had no RUC row, and their whole-domain leg lacked
+# the RTE-RRTMGP workspace `gpuwm run` attaches, so the longwave difference
+# between the two roads passed every one of them.  GPUWM_TILES_METEM_DIR names
+# the met_em directory (with its namelist.input).
+gpu  tools.tiles_door_legs  LEG=C
 # Same-domain step concurrency and planted shared-word witness.
 gpu  tests.test_multislab_hazards_gpu
 # Resident ranks through the streamed domain contract.

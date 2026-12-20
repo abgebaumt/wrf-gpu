@@ -557,6 +557,27 @@ def plan_recipe(request, payload, experiment, *, cycle=None, max_lag_hours=None)
         raise RecipeRefusal(planned_refusal(request, refusal)) from refusal
 
 
+def _base_run(fetch, start_cycle):
+    """The run the config's own source makes the edges from: the nominal cycle where the source runs one then, else
+    the boundary run a paired start names (``boundary_cycle_offset_hours``).
+
+    Breakage it prevents: an ensemble started from HRRR's 16Z analysis under GFS's 12Z edges named GFS's 16Z cycle
+    as its base trajectory, which GFS does not run, so every ensemble with a paired start outside 00, 06, 12 and 18Z
+    was refused ("gfs-pressure does not declare the selected initialization hour")."""
+    from gpuwm.source_cycles import cycle_grid_for
+    if not fetch.get("boundary_cycle_offset_hours"):
+        return start_cycle
+    grid = cycle_grid_for(str(fetch["source"]))
+    if grid is None or start_cycle.hour in grid.hours:
+        return start_cycle
+    from gpuwm.initial_source import boundary_fetch_request
+    try:
+        resolved = boundary_fetch_request({**fetch, "cycle": start_cycle.strftime("%Y-%m-%dT%H")})
+    except ValueError as error:
+        raise RecipeRefusal(str(error)) from error
+    return _utc(str(resolved["cycle"]))
+
+
 def _member_plan(request, payload, experiment, cycle, max_lag_hours=None):
     from gpuwm.ensemble.recipes import SourceTrajectory, build_recipe
 
@@ -591,7 +612,7 @@ def _member_plan(request, payload, experiment, cycle, max_lag_hours=None):
         # A plain member count (no recipe named) is the planner's automatic
         # choice: the operational ensemble the source's adapter row declares.
         variants = tuple(getattr(request, "member_variants", ()) or ())
-        recipe = build_recipe(source=str(fetch["source"]), cycle=base_cycle, start=start, end=end,
+        recipe = build_recipe(source=str(fetch["source"]), cycle=_base_run(fetch, base_cycle), start=start, end=end,
                             count=request.members, base_seed=request.base_seed,
                             kind=request.recipe or "auto", trajectories=trajectories,
                              member=None if member is None else str(member),

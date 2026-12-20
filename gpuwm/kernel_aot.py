@@ -619,8 +619,10 @@ class Pack:
                         if actual != row["include_trees"]:
                             return None, "header_tree_mismatch"
                     else:
-                        # Legacy rows lack external-header bindings.
-                        dependencies = header_dependencies(source, options)
+                        # These rows bind no header: one this machine holds is refused.  One no folder holds was
+                        # skipped by the compile that made the image (the Grell-Freitas unit's host-only <cstdlib>
+                        # refused its image in every 3.0.18 pack).
+                        dependencies = header_dependencies(source, options, skipped=set())
                         if dependencies:
                             return None, "external_header_dependency"
                 except (OSError, ValueError) as error:

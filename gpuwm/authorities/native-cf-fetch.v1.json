@@ -65,6 +65,16 @@
           "variable": "skt"
         },
         {
+          "directory": "sfc",
+          "stem": "icec",
+          "variable": "icec"
+        },
+        {
+          "directory": "accums",
+          "stem": "weasd",
+          "variable": "weasd"
+        },
+        {
           "directory": "2m",
           "stem": "air.2m",
           "variable": "air"

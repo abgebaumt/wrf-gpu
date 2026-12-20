@@ -185,6 +185,19 @@ fn lead_label(init: i64, valid: i64) -> String {
         format!("+{:03}:{:02}", s / 3600, s % 3600 / 60)
     }
 }
+/// The model token of the hub maps' second row: the model label the inputs agree on (`GPUWM_MODEL_LABEL`), `WOOF` for
+/// the engine's own history files (`GPUWM_VERSION`), otherwise the store identity `WRF` (stock WRF output): the rule
+/// every other map's header follows (`rustwx_products::shared_context::model_token_with`). A theme's
+/// `text.model_label` still replaces it. THE BREAKAGE THIS CLOSES (a real 3 km ERA5 run on WOOF, 17 Dec 2026): the hub
+/// maps alone took the theme's name for `WRF`, so every hub-height map of a WOOF run, 19 a frame on a MYNN run, said
+/// "WRF" where its other maps said the model that made it.
+fn hub_model_name(labels: &[Option<String>]) -> String {
+    let token = rustwx_products::shared_context::model_token_with(
+        rustwx_core::ModelId::WrfGdex,
+        rustwx_products::shared_context::agreed_model_label(labels).as_deref(),
+    );
+    rustwx_render::active_theme().model_name(&token)
+}
 /// The hub maps' two header rows, as the catalog writes them. Title: the
 /// product, its height above ground, and "Valid <time> | <lead>". Second
 /// row: "Init <start> | <lead> | <model>" and the picture's own words in
@@ -676,6 +689,7 @@ fn draw(
     init: Option<i64>,
     upper: f64,
     detail: &str,
+    model: &str,
 ) -> Result<(PathBuf, Option<String>), String> {
     let slug = format!("{}_{}", p.name, suffix);
     let stamp = stamp(time);
@@ -696,7 +710,6 @@ fn draw(
         Some("NO VALID DATA at this AGL height and time".to_owned())
     };
     let detail = blank.clone().unwrap_or_else(|| detail.to_owned());
-    let model = rustwx_render::active_theme().model_name("WRF");
     let (width, height) = crate::panel::canvas_size(r.width, r.height, (1200, 900));
     // A planned canvas names the units in its title and not over the bar: they belong to the quantity, not after the
     // lead that ends this title.
@@ -705,7 +718,7 @@ fn draw(
     } else {
         p.title.clone()
     };
-    let (title, detail) = hub_rows(&quantity, suffix, init, time, &model, &detail);
+    let (title, detail) = hub_rows(&quantity, suffix, init, time, model, &detail);
     let path = render_panel(PanelRequest {
         lat_deg: &g.lat,
         lon_deg: &g.lon,
@@ -1001,8 +1014,11 @@ fn run(r: Request) -> Result<(), String> {
     let stage = Instant::now();
     let mut records = vec![];
     let mut inputs = vec![];
+    let mut model_labels = Vec::with_capacity(r.inputs.len());
     for path in &r.inputs {
         let f = WrfFile::open(path).map_err(err)?;
+        // A label the header cannot take keeps the store identity, as on every other map; it never stops the maps.
+        model_labels.push(crate::local_import::model_label(&f).unwrap_or(None));
         let axis = wrf_source_times(&f, path)?;
         inputs.push(json!({"path":path,"bytes":std::fs::metadata(path).map_err(err)?.len(),"records":axis.records.len(),"grid":[f.ny,f.nx,f.nz],"reference_unix":axis.reference_unix}));
         for t in axis.records {
@@ -1025,6 +1041,7 @@ fn run(r: Request) -> Result<(), String> {
         }
         records = vec![records[index].clone()];
     }
+    let model = hub_model_name(&model_labels);
     let inventory_seconds = stage.elapsed().as_secs_f64();
     let mut frames = vec![];
     let mut grid: Option<Grid> = None;
@@ -1137,7 +1154,7 @@ fn run(r: Request) -> Result<(), String> {
             let drawn = jobs
                 .into_par_iter()
                 .map(|(p, values, suffix, upper, text)| {
-                    draw(&r, g, p, values, &suffix, *time, *origin, upper, &text)
+                    draw(&r, g, p, values, &suffix, *time, *origin, upper, &text, &model)
                 })
                 .collect::<Result<Vec<_>, String>>()?;
             for one in drawn {
@@ -1229,6 +1246,7 @@ fn run(r: Request) -> Result<(), String> {
                     duration_words(r.options.ramp_window_seconds),
                     r.options.ramp_ms
                 ),
+                &model,
             )
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -1239,7 +1257,7 @@ fn run(r: Request) -> Result<(), String> {
     let stage = Instant::now();
     let verification = verify(&r, g, &frames)?;
     let verification_seconds = stage.elapsed().as_secs_f64();
-    let receipt = json!({"schema":"gpuwm.hubwind.v1","status":"complete","header":HUB_HEADER,"grid":[g.ny,g.nx],"cells":g.ny*g.nx,"frames":frames.len(),"valid_times":frames.iter().map(|f|utc(f.time)).collect::<Vec<_>>(),"inputs":inputs,"options":r.options,"turbine":curve,
+    let receipt = json!({"schema":"gpuwm.hubwind.v1","status":"complete","header":HUB_HEADER,"model":model,"grid":[g.ny,g.nx],"cells":g.ny*g.nx,"frames":frames.len(),"valid_times":frames.iter().map(|f|utc(f.time)).collect::<Vec<_>>(),"inputs":inputs,"options":r.options,"turbine":curve,
  "semantics":{"interpolation":"linear earth vector versus geometric AGL; surface 10 m anchor when available; no upper extrapolation","shear":"adjacent requested heights sorted by AGL","ti":"sqrt(2*TKE/3)/speed; isotropic unresolved PBL estimate, not measured IEC turbulence; negative/absent/calm missing; where the PBL scheme carries no TKE, TKE is the surface-layer similarity form named in tke_sources","power":"ideal table at reference air density; nameplate scaling; no density correction, wakes or availability losses; normalized industry composite, not certified manufacturer curve","regime_hours":"below cut in; cut in <= speed < rated; rated <= speed < cut out; speed >= cut out; linear speed crossing durations","time_integration":"piecewise linear speed; exact piecewise table energy integral; gaps beyond max_gap excluded","ramps":"signed trailing window speed/power changes evaluated at output timestamps; contiguous threshold exceedances count once; temporal sampling can miss shorter ramps"},
  "tke_sources":tke_sources,"spatial_statistics":summaries,"verification":verification,
  "stages":{"inventory_seconds":inventory_seconds,"read_and_interpolate_seconds":read_seconds,"statistics_and_netcdf_seconds":statistics_seconds,"render_seconds":render_seconds,"field_output_seconds":field_output_seconds,"verification_seconds":verification_seconds,"total_seconds":whole.elapsed().as_secs_f64()},
@@ -1560,6 +1578,16 @@ mod tests {
         assert_eq!(csv("\"2015-11-01 01:02:00\",1,2")[0], "2015-11-01 01:02:00");
     }
 
+    #[test]
+    fn hub_maps_name_the_model_that_made_their_inputs() {
+        // The engine's own history (GPUWM_VERSION, no label): WOOF, as every other map of the run says; a named
+        // model wins; stock WRF output keeps WRF; inputs that disagree keep the store identity.
+        assert_eq!(hub_model_name(&[Some("WOOF".into()), Some("WOOF".into())]), "WOOF");
+        assert_eq!(hub_model_name(&[Some("WOOF-NAM".into())]), "WOOF-NAM");
+        assert_eq!(hub_model_name(&[None]), "WRF");
+        assert_eq!(hub_model_name(&[Some("WOOF".into()), None]), "WRF");
+        assert_eq!(hub_model_name(&[]), "WRF");
+    }
     #[test]
     fn hub_maps_name_their_valid_time_start_lead_and_model_in_plain_words() {
         // 2026-11-14 00Z start, valid 2026-11-15 00Z

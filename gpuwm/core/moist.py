@@ -450,9 +450,14 @@ def launch_pd_fluxes(q, q0, ru, rv, rw, mut, coord, dx, dy, dt,
         msft = cp.ones((ny, nx), dtype=DTYPE)
     if horder not in (2, 3, 4, 5, 6):
         raise ValueError("WRF advect_scalar_pd admits horder 2, 3, 4, 5 or 6")
-    kern = (get_kernel("pd_advection", "pd_fluxes") if horder == 5 else
-            get_kernel_int_defines("pd_advection", "pd_fluxes",
-                                   (("GPUWM_HORDER", int(horder)),)))
+    # Inside a backward step (the digital filter's DFI_BCK pass with
+    # moist_adv_dfi_opt = 1) the unit's backward tier: WRF advect_scalar_pd's
+    # sign(1,time_step) on the flux dissipation (gpuwm.core.kernels
+    # TIME_REVERSED_UPWIND_EDITS).
+    from gpuwm.core.advection import _with_time_sign
+    defines = _with_time_sign(() if horder == 5 else (("GPUWM_HORDER", int(horder)),))
+    kern = (get_kernel_int_defines("pd_advection", "pd_fluxes", defines) if defines
+            else get_kernel("pd_advection", "pd_fluxes"))
     grid = ((nx + 1 + _TPB - 1) // _TPB, ny + 1, nz + 1)
     args = (q, q0, ru, rv, rw, _mut2d(mut, ny, nx),
           cp.asarray(coord.c1h, dtype=DTYPE),

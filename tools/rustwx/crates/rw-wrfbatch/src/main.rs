@@ -469,8 +469,8 @@ fn print_product_catalog() -> Result<(), CliError> {
          stored variable no named product draws ('all' draws named products only)"
     );
     println!(
-        "mesh products: mesh:<history variable>[:colmax|:colmin|:level=K][~log] and \
-meshdiff:<...> (need --mesh-grid FILE.nc; meshdiff also --mesh-reference)"
+        "mesh products: mesh:<history variable>[:colmax|:colmin|:level=K][@LO[..HI]][~log] and \
+meshdiff:<...>[@R] (@R: the bar runs -R to R) (need --mesh-grid FILE.nc; meshdiff also --mesh-reference)"
     );
     for slug in &slugs {
         // Deliberately NOT the `PRODUCT\t...` record the store-aware listing

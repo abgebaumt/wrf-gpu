@@ -544,6 +544,49 @@ pub(crate) fn rasterize_inverse_projected_grid(
     )
 }
 
+/// The pixels a regular latitude-longitude grid covers on the map, whatever its values: the grid drawn with one
+/// value at every point through [`rasterize_inverse_projected_grid`] (the same projection, clip bounds, sample mode
+/// and CUDA or CPU path as the field), every covered pixel opaque white. A field whose colour scale leaves its low
+/// values blank (`mask_below`: rain, snow, reflectivity) has an alpha that shows where it rained, not where the grid
+/// is; this is the footprint the globe's edge is cut and outlined from for such a field.
+pub(crate) fn rasterize_inverse_projected_footprint(
+    ny: usize,
+    nx: usize,
+    lat_deg: &[f64],
+    lon_deg: &[f64],
+    projector: ProjectionProjector,
+    clip_bounds: Option<GeographicClipBounds>,
+    extent: &MapExtent,
+    cmap: &LeveledColormap,
+    sample_mode: RasterSampleMode,
+    img_w: u32,
+    img_h: u32,
+) -> RgbaImage {
+    // the field's colour map with one opaque band over the value drawn, and nothing left blank
+    let covered = LeveledColormap {
+        levels: vec![-1.0, 1.0],
+        colors: vec![Rgba::WHITE],
+        under_color: None,
+        over_color: None,
+        mask_below: None,
+        ..cmap.clone()
+    };
+    rasterize_inverse_projected_grid(
+        &vec![0.0; ny.saturating_mul(nx)],
+        ny,
+        nx,
+        lat_deg,
+        lon_deg,
+        projector,
+        clip_bounds,
+        extent,
+        &covered,
+        sample_mode,
+        img_w,
+        img_h,
+    )
+}
+
 fn rasterize_inverse_projected_grid_cpu(
     data: &[f64],
     ny: usize,
@@ -1332,7 +1375,7 @@ mod tests {
             levels: vec![10.0, 20.0, 30.0],
             colors: vec![Rgba::new(70, 80, 90), Rgba::new(100, 110, 120)],
             legend_levels: vec![], legend_colors: vec![], under_color: None, over_color: None,
-            mask_below: Some(10.0), categories: false, equal_bands: false, band_names: Vec::new(),
+            mask_below: Some(10.0), categories: false, equal_bands: false, band_names: Vec::new(), pointed: [false; 2],
         };
         let coloured = |img: &image::RgbaImage| img.pixels().filter(|p| p.0[3] != 0).count();
         // 101 x 101 points in a 20 x 20 image: one point at 12, between pixel centres.
@@ -1634,7 +1677,7 @@ mod cuda_replay {
             colors: vec![Rgba::new(1,2,3), Rgba::new(10,20,30), Rgba::new(40,50,60),
                 Rgba::new(70,80,90), Rgba::new(100,110,120), Rgba::new(130,140,150)],
             legend_levels: vec![], legend_colors: vec![], under_color: Some(Rgba::new(4,5,6)),
-            over_color: Some(Rgba::new(250,251,252)), mask_below: Some(0.1), categories: false, equal_bands: false, band_names: Vec::new(),
+            over_color: Some(Rgba::new(250,251,252)), mask_below: Some(0.1), categories: false, equal_bands: false, band_names: Vec::new(), pointed: [false; 2],
         };
         let axes = RectilinearPixelAxes { x0: -9.25, y0: 780.75, dx: 18.875, dy: -14.75 };
         let mut total = 0;
@@ -1692,7 +1735,7 @@ mod inverse_cuda_replay {
         data[42]=f64::NAN; data[43]=f64::INFINITY;
         let cmap=LeveledColormap { levels:vec![-30.0,-10.0,0.0,10.0,30.0],
             colors:vec![Rgba::new(10,20,30),Rgba::new(40,50,60),Rgba::new(70,80,90),Rgba::new(100,110,120)],
-            legend_levels:vec![],legend_colors:vec![],under_color:None,over_color:None,mask_below:None,categories:false,equal_bands:false, band_names: Vec::new() };
+            legend_levels:vec![],legend_colors:vec![],under_color:None,over_color:None,mask_below:None,categories:false,equal_bands:false, band_names: Vec::new(), pointed: [false; 2] };
         let projector=ProjectionProjector::Robinson(crate::projection::RobinsonProjection::new(30.0));
         let extent=MapExtent { x_min:-18000000.0,x_max:18000000.0,y_min:-9000000.0,y_max:9000000.0 };
         let mut bytes=0;

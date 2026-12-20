@@ -47,6 +47,7 @@ what WRF does:
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass, field
 import sys
 from typing import Mapping
@@ -1080,6 +1081,14 @@ def fractional_sea_ice_post(*, xice, tsk, sst, deep_soil_temperature,
 #: WRF's SLABSCHEME selector value.
 SLABSCHEME = 1
 
+
+def has_soil_ingest(scheme) -> bool:
+    """Whether :func:`preprocess_land_surface_soil` can start ``scheme``."""
+    if int(scheme) in (0, SLABSCHEME, RUCLSMSCHEME, *_NOAH_GEOMETRY_SCHEMES):
+        return True
+    from gpuwm.physics_registry import column_surface_contract
+    return (column_surface_contract(scheme) or {}).get("soil_ingest") is not None
+
 #: process_soil_real's fix_bottom_level_for_temp, SLABSCHEME arm
 #: (share/module_soil_pre.F:639-686): the slab's TMN is the source soil
 #: temperature whose level lies closest to this depth, in cm -- the first of
@@ -1209,6 +1218,7 @@ def preprocess_land_surface_soil(
     soil_no_source_land=None,
     seaice_threshold: float = 100.0,
     land_state=None,
+    soil_class_position=None,
 ):
     """Route a soil source to the selected land surface's own geometry.
 
@@ -1242,6 +1252,10 @@ def preprocess_land_surface_soil(
     Named breakage: an ERA5 start put HTESSEL soil moisture into RUC as is,
     0.36 against HRRR's 0.21, and T2 ran 1-2 C cold with no storms
     (2026-10-26 cold-start study).
+
+    ``soil_class_position`` (:class:`gpuwm.ingest.land_state.SoilClassPosition`)
+    gives a door without that context the source's own soil class at each cell.
+    It asks for no donor and no snow analysis.
     """
 
     if not isinstance(fractional_seaice, bool):
@@ -1252,6 +1266,12 @@ def preprocess_land_surface_soil(
     # SNOW/SNOWH: every forcing measured started the April pack at 1-43 % of
     # SNOTEL's snow water (gpuwm/ingest/snow_analysis.py).
     from gpuwm.ingest.snow_analysis import apply_snow_analysis
+    if not {"SNOW", "SNOW_EC", "SNOWH"} & set(fields):
+        # A source with no snow field started on bare ground with no word of
+        # it: IFS starts over snow-covered Canada and the Alps did so until
+        # December 2026.
+        from gpuwm.ingest.snow_placement import announce_bare_ground
+        announce_bare_ground()
     fields, snow_receipt = apply_snow_analysis(
         fields, context=land_state, landmask=landmask, lake_mask=lake_mask)
     deep_receipt = None
@@ -1266,7 +1286,15 @@ def preprocess_land_surface_soil(
     fields, land_receipt = convert_source_soil_moisture(
         fields, sf_surface_physics=scheme, soil_type=soil_type,
         landmask=landmask, lake_mask=lake_mask,
-        soil_layer_contract=soil_layer_contract)
+        soil_layer_contract=soil_layer_contract,
+        context=land_state if land_state is not None else soil_class_position,
+        source_spacing_deg=getattr(soil_mesh, "source_axis_spacing_deg", None))
+    if land_receipt.get("target_texture") and soil_mesh is not None:
+        # The converted moisture already carries each cell's own texture from
+        # a wetness on the source's scale.  The texture step below would apply
+        # it again, which cut 6,673 layer values at saturation on a 1 km Gulf
+        # Coast start of 10,083 land cells.  The deep temperature step still runs.
+        soil_mesh = dataclasses.replace(soil_mesh, moisture_on_target_texture=True)
     if soil_no_source_land is not None:
         # After the source-model remap (and the deep donor that feeds it):
         # the island column is already the target soil's own field
@@ -1295,7 +1323,6 @@ def preprocess_land_surface_soil(
     if deep_receipt is not None:
         land_receipt = {**land_receipt, "deep_soil": deep_receipt}
     land_receipt = {**land_receipt, "snow": snow_receipt}
-    import dataclasses
     return dataclasses.replace(state, land_state=land_receipt)
 
 

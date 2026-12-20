@@ -200,7 +200,13 @@ fn spread_top(field: &str, units: &str) -> f64 {
 
 /// Fields whose spread is drawn as an amount on the field's own classes.
 fn spread_as_amount(field: &str) -> bool {
-    is_rain_amount(field) || field == "ltg3"
+    is_rain_amount(field) || is_lightning_threat(field)
+}
+
+/// McCaul et al. (2009) lightning threat, each of its three forms: LTG1 from the graupel flux at -15 C, LTG2 from the
+/// column's ice, LTG3 from both (flashes km-2 5min-1). The storm-scale lightning door reads all three from every member.
+fn is_lightning_threat(field: &str) -> bool {
+    matches!(field, "ltg1" | "ltg2" | "ltg3")
 }
 
 /// A depth field with no production palette: a ramp to its own top (m), not the generic 0-100.
@@ -333,6 +339,7 @@ fn field_title(field: &str) -> &str {
         "qpf_24h" => "24 h precipitation", "qpf_48h" => "48 h precipitation",
         // A code is never a word on a map: the probability and mean titles read "ltg3" before (11 Dec 2026).
         "ltg3" => "lightning threat", "flash_rate" => "model flash rate",
+        "ltg1" => "lightning threat from graupel flux", "ltg2" => "lightning threat from column ice",
         "cu_top_t" => "convective cloud-top temperature",
         "thick_layer" => "cloud layer depth across 0 to -20 C",
         "wind49m" => "49 m wind speed", "wind61m" => "61 m wind speed", "wind139m" => "139 m wind speed",
@@ -397,7 +404,7 @@ fn field_style(field: &str, units: &str) -> Option<rustwx_products::viewer::Stor
         "snow_10to1_total" | "snow_kuchera_total" | "snow_nbm_total" | "snow_model_total" | "snow_depth"
         | "snow_10to1_24h" | "snow_kuchera_24h" | "snow_nbm_24h" | "snow_model_24h" | "snow_depth_change" => return snowfall_style(units),
         "ptype_snow" | "ptype_ice_pellets" | "ptype_freezing_rain" | "ptype_rain" => return None,
-        "ltg3" => return lightning_threat_style(units),
+        "ltg1" | "ltg2" | "ltg3" => return lightning_threat_style(field, units),
         "uh" => S::height_layer_agl(F::UpdraftHelicity, 2000, 5000),
         "uh01" => S::height_layer_agl(F::UpdraftHelicity, 0, 1000),
         "uh02" => S::height_layer_agl(F::UpdraftHelicity, 0, 2000),
@@ -425,13 +432,19 @@ fn field_style(field: &str, units: &str) -> Option<rustwx_products::viewer::Stor
     })
 }
 
-/// The McCaul lightning threat (flashes km-2 5min-1): the single run's lightning_threat_3 recipe colours
+/// The McCaul lightning threat (flashes km-2 5min-1): the single run's lightning_threat_1/2/3 recipe colours
 /// (RenderStyle::WeatherLightningThreat, 0.001 to 20 on a threshold bar), so an ensemble and a member's lightning map
 /// read alike. THE BREAKAGE THIS CLOSES (an ensemble map review, 11 Dec 2026): the ensemble mean drew on the generic
-/// 0-100 ramp, values of 0.01-1 in its first band, a black map.
-fn lightning_threat_style(units: &str) -> Option<rustwx_products::viewer::StoreVariableStyle> {
+/// 0-100 ramp, values of 0.01-1 in its first band, a black map. LTG1 and LTG2 took that ramp until 18 Dec 2026: the
+/// storm-scale lightning set read them from every member and logged them, but drew only LTG3.
+fn lightning_threat_style(field: &str, units: &str) -> Option<rustwx_products::viewer::StoreVariableStyle> {
     use rustwx_core::{CanonicalField as F, FieldSelector as S};
-    let recipe = rustwx_models::plot_recipe("lightning_threat_3")?;
+    let (slug, canonical) = match field {
+        "ltg1" => ("lightning_threat_1", F::LightningThreat1),
+        "ltg2" => ("lightning_threat_2", F::LightningThreat2),
+        _ => ("lightning_threat_3", F::LightningThreat3),
+    };
+    let recipe = rustwx_models::plot_recipe(slug)?;
     let base = rustwx_products::viewer::operational_style_for_store_variable(
         "rain_total", &serde_json::to_value(S::surface(F::TotalPrecipitation)).ok()?, "mm",
         rustwx_core::ModelId::WrfGdex)?;
@@ -439,7 +452,7 @@ fn lightning_threat_style(units: &str) -> Option<rustwx_products::viewer::StoreV
         title: recipe.title.to_string(),
         display_units: units.to_string(),
         convert: rustwx_products::viewer::UnitConvert::None,
-        scale: rustwx_products::plot_design::operational_fill_scale_for_recipe(recipe, S::surface(F::LightningThreat3)),
+        scale: rustwx_products::plot_design::operational_fill_scale_for_recipe(recipe, S::surface(canonical)),
         empty_note: None,
         ..base
     })
@@ -1038,7 +1051,7 @@ pub fn render(path: &Path, out: &Path, fields: &[String], domain: &str,
                 // 15 in top drew in colours the bar did not show).
                 // Lightning threat keeps its threshold bar too: on a stepped bar resampled to 0-20 its 0.01-1 values
                 // (the whole event) shared the first band and the mean read blank (11 Dec 2026).
-                if is_rain_total(&field) || field == "ltg3" { legend.mode = style.legend_mode; }
+                if is_rain_total(&field) || is_lightning_threat(&field) { legend.mode = style.legend_mode; }
                 // A 1 h, 3 h or 6 h rain window: the same precipitation classes on their class-break bar, cut at
                 // the window's own top (3, 6, 8 in), the window's one scale (field_style). THE BREAKAGE THIS CLOSES
                 // (a 48 h heavy-rain ensemble, 11 Dec 2026): the stepped bar resampled the classes linearly to 15 in,
@@ -1732,11 +1745,18 @@ mod title_tests {
 
     #[test]
     fn fields_take_their_own_scales_and_key_text_reads() {
-        // Lightning threat: the single run's LTG3 classes, not the 0-100 ramp.
-        let ltg = field_style("ltg3", "flashes km-2 5min-1").expect("lightning threat style");
-        match &ltg.scale {
-            rustwx_render::ColorScale::Discrete(d) => assert!(d.levels.iter().any(|&l| (l - 0.01).abs() < 1e-6) && *d.levels.last().unwrap() <= 50.0),
-            _ => panic!("discrete"),
+        // Lightning threat: the single run's LTG1, LTG2 and LTG3 classes on their threshold bar, not the 0-100 ramp
+        // (LTG1 and LTG2 took the ramp until 18 Dec 2026).
+        for (field, slug) in [("ltg1", "lightning_threat_1"), ("ltg2", "lightning_threat_2"), ("ltg3", "lightning_threat_3")] {
+            let ltg = field_style(field, "flashes km-2 5min-1").unwrap_or_else(|| panic!("{field}: lightning threat style"));
+            match &ltg.scale {
+                rustwx_render::ColorScale::Discrete(d) => assert!(d.levels.iter().any(|&l| (l - 0.01).abs() < 1e-6) && *d.levels.last().unwrap() <= 50.0, "{field}"),
+                _ => panic!("{field}: discrete"),
+            }
+            assert_eq!(ltg.title, rustwx_models::plot_recipe(slug).expect("recipe").title, "{field}");
+            assert_eq!(ltg.display_units, "flashes km-2 5min-1", "{field}");
+            assert!(spread_as_amount(field), "{field}");
+            assert!(field_title(field).starts_with("lightning threat"), "{field}: {}", field_title(field));
         }
         // Tower winds and shear: the 10 m wind's scale and units.
         let w10 = field_style("wind10", "m s-1").expect("10 m wind");

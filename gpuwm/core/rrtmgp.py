@@ -5021,8 +5021,6 @@ class RRTMGPRadiation:
                 emiss = _expand_band_to_gpoint(
                     emiss_bands[sl], self.lw_tables, "surface emissivity",
                     out=work["emiss_gpt"])
-                # Clear sky first, on fresh outputs: gas tau alone, the
-                # same solver-derived Planck sources.
                 if chem_aerosols is not None:
                     flux, clear = solve_lw(
                         chem_aerosols, sl, self.lw_tables, gas_lw,
@@ -5030,16 +5028,23 @@ class RRTMGPRadiation:
                         out=(work["flux_up"], work["flux_dn"]),
                         incident_out=work["incident"])
                 else:
-                    clear = _lw_rte(
-                        gas_lw.tau, None, None, None, emiss, top_at_1=False,
-                        out=None, incident_out=None, planck=planck_in)
-                    flux = _lw_rte(
+                    # The paired solve of the workspace-less branch, at the
+                    # same Planck rounding.  A whole domain under `gpuwm
+                    # run` and every nested tree run here; tiles and the
+                    # prepared single domain run there.  Two solves at the
+                    # other in-solver rounding (pk_on 1) gave LW fluxes a
+                    # last bit away, and a tiled run was not the whole run.
+                    # The strict unit has one Planck rounding, and asking it
+                    # for the staged cubes would allocate them outside the
+                    # workspace.
+                    flux, clear = _lw_rte(
                         gas_lw.tau, None, None, None, emiss, top_at_1=False,
                         out=(work["flux_up"], work["flux_dn"]),
                         incident_out=work["incident"],
                         fused_cloud=FusedCloudOptics(
                             tables=self.lw_tables, cloud=cld_lw, mask=mask_lw),
-                        planck=planck_in)
+                        planck=planck_in, planck_staged=not WRF_EXACT,
+                        with_clear=True)
                 del mask_lw, planck_in
             _store_model_flux_pair(
                 flux.flux_up, flux.flux_dn, nz, lw_up[sl], lw_dn[sl], xp=cp)

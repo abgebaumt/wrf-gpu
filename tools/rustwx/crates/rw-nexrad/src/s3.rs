@@ -194,10 +194,17 @@ pub fn window_days(start: DateTime<Utc>, end: DateTime<Utc>) -> Vec<NaiveDate> {
 /// chunk remnant) are still refused: they are not volumes, and a `.gz`
 /// suffix is accepted only as a whole trailing `.gz` on an otherwise
 /// alphanumeric token.
+///
+/// **The legacy archive has no format token at all.**  Volumes from 1991
+/// through 2008 (the Message-1 era) are named `KTLX19990503_233134.gz`,
+/// and until 2026-12-18 that spelling was refused here too, so a window
+/// before 2009 listed nothing and the decoder never saw those volumes.
+/// It parses now with an empty `format`, which is what the key says.  A
+/// trailing `_` with nothing after it (`..._200356_.gz`) is still refused.
 pub fn parse_volume_key(key: &str) -> Option<VolumeKey> {
     let name = key.rsplit('/').next()?;
-    // `SSSS` + `YYYYMMDD` + `_` + `HHMMSS` + `_` + `FMT` [+ `.gz`]
-    if name.len() < 20 {
+    // `SSSS` + `YYYYMMDD` + `_` + `HHMMSS` [+ `_` + `FMT`] [+ `.gz`]
+    if name.len() < 19 {
         return None;
     }
     // `str::len` is a BYTE count and every slice below is at a fixed BYTE
@@ -230,21 +237,26 @@ pub fn parse_volume_key(key: &str) -> Option<VolumeKey> {
     if !clock.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
-    if name.as_bytes()[19] != b'_' {
-        return None;
-    }
-    let tail = &name[20..];
-    let (format, gzipped) = match tail.strip_suffix(".gz") {
-        Some(stem) => (stem, true),
-        None => (tail, false),
+    let (format, gzipped) = match &name[19..] {
+        // The legacy spelling: the clock is the last thing in the name.
+        "" => ("", false),
+        ".gz" => ("", true),
+        rest => {
+            let tail = rest.strip_prefix('_')?;
+            let (format, gzipped) = match tail.strip_suffix(".gz") {
+                Some(stem) => (stem, true),
+                None => (tail, false),
+            };
+            // `V06` / `V03` and nothing else: `..._V06_MDM` is a per-volume
+            // metadata sidecar and `..._V08.001` is a chunk remnant on the
+            // rolling mirror.  Neither is a volume, and both would otherwise
+            // be counted as one and then fail at decode.
+            if format.is_empty() || !format.chars().all(|c| c.is_ascii_alphanumeric()) {
+                return None;
+            }
+            (format, gzipped)
+        }
     };
-    // `V06` / `V03` and nothing else: `..._V06_MDM` is a per-volume
-    // metadata sidecar and `..._V08.001` is a chunk remnant on the rolling
-    // mirror.  Neither is a volume, and both would otherwise be counted as
-    // one and then fail at decode.
-    if format.is_empty() || !format.chars().all(|c| c.is_ascii_alphanumeric()) {
-        return None;
-    }
     let naive = NaiveDateTime::parse_from_str(
         &format!("{stamp}{clock}"),
         "%Y%m%d%H%M%S",
@@ -4819,6 +4831,29 @@ mod tests {
                 false,
                 "2026-07-29T00:02:34Z",
             ),
+            // The legacy (Message-1) era carries no format token: real keys
+            // off `unidata-nexrad-level2`, 1995 through 2008.  These were
+            // refused until 2026-12-18, so no window before 2009 listed a
+            // single volume.
+            (
+                "1999/05/03/KTLX/KTLX19990503_233134.gz",
+                "",
+                true,
+                "1999-05-03T23:31:34Z",
+            ),
+            (
+                "1995/05/03/KTLX/KTLX19950503_000257.gz",
+                "",
+                true,
+                "1995-05-03T00:02:57Z",
+            ),
+            (
+                "2008/05/03/KTLX/KTLX20080503_000232.gz",
+                "",
+                true,
+                "2008-05-03T00:02:32Z",
+            ),
+            ("KTLX19990503_233134", "", false, "1999-05-03T23:31:34Z"),
         ] {
             let parsed = parse_volume_key(key).unwrap_or_else(|| panic!("{key}"));
             assert_eq!(parsed.site, "KTLX", "{key}");
@@ -4844,6 +4879,12 @@ mod tests {
             "2013/05/20/KTLX/KTLX20130520_200356_V06.gz.gz",
             "2013/05/20/KTLX/KTLX20130520_200356_.gz",
             "2013/05/20/KTLX/KTLX20130520_200356_V06.bz2",
+            // Legacy spellings with anything but a bare `.gz` after the clock.
+            "1999/05/03/KTLX/KTLX19990503_233134.gzip",
+            "1999/05/03/KTLX/KTLX19990503_233134.gz.gz",
+            "1999/05/03/KTLX/KTLX19990503_233134.001",
+            "1999/05/03/KTLX/KTLX19990503_233134_",
+            "1999/05/03/KTLX/KTLX19990503_23313",
         ] {
             assert!(parse_volume_key(junk).is_none(), "{junk}");
         }

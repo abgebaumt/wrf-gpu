@@ -558,8 +558,7 @@ def test_externalized_assets_match_the_fetch_contract() -> None:
         root_excludes = [rule for rule in rules if rule.startswith("exclude ")]
         assert root_excludes == [
             # The announcement draft: swept in by `recursive-include docs/public
-            # *.md`, and it carries the project's own attribution text, which the
-            # packet's attribution gate refuses in a public asset (2.9.2 cut).
+            # *.md`; a draft is not documentation and a PyPI asset is permanent.
             "exclude docs/public/ANNOUNCEMENT-DRAFT.md",
         ], (
             "the root MANIFEST.in's `exclude` lines drifted.  Size- and "
@@ -574,8 +573,7 @@ def test_externalized_assets_match_the_fetch_contract() -> None:
         # The one page the public tree keeps and the source archive does not
         # ship, with its reason: the repository is where a draft is worked on
         # (the claim-backing gate and the resolved-scale receipt read it
-        # there); a PyPI asset is permanent, and the packet's attribution gate
-        # refuses the project's own attribution text in one (2.9.2 cut).
+        # there); a PyPI asset is permanent, so a draft never goes in one.
         sdist_only = {"docs/public/ANNOUNCEMENT-DRAFT.md"}
         for rule in root_excludes:
             path = rule.split(None, 1)[1].strip()

@@ -4,7 +4,7 @@ This page is for agents and the people wiring them up.
 
 `arwen-mcp` (also `python -m gpuwm.mcp`) is a stdio [Model Context
 Protocol] server that exposes ArWen's doors as tools, so an LLM agent
--- Claude Code today, a local-LLM harness tomorrow -- can plan, price,
+-- a coding agent today, a local-LLM harness tomorrow -- can plan, price,
 fetch, prep, forecast and render without ever parsing prose.  It is a
 thin shell over the real command line: every tool shells out to
 `python -m gpuwm.cli ...` (verify against the artifact -- the server
@@ -27,8 +27,8 @@ and a floor with no ceiling resolves to whichever SDK is newest -- which
 is by definition the one this server has never run on.  If you pin the
 SDK yourself, pin it inside that range.
 
-Claude Code registration -- put this in the project's `.mcp.json`
-(committed copy: `examples/mcp/claude-code.mcp.json`):
+Registration for an MCP client that reads a project's `.mcp.json` -- put
+this there (committed copy: `examples/mcp/project.mcp.json`):
 
 ```json
 {

@@ -357,7 +357,10 @@ def test_go_executes_the_existing_staged_chain_and_carries_the_manifest(
     assert "declared fallback" in terminal.err
     assert "internal digest" in (out / "launch.log").read_text()
     if with_initial == "recipe":
-        assert observed.pop(0)[0] == "initial-fetch"
+        # The separate analysis is fetched beside the forcing, so either fetch can be seen first; preparation waits for both.
+        names = [item[0] for item in observed]
+        assert names.count("initial-fetch") == 1 and names.index("initial-fetch") < names.index("prepare")
+        observed.pop(names.index("initial-fetch"))
         initial = out / "chain" / "initial-inputs.json"
         assert json.loads(initial.read_text())["source"] == "hrrr-native"
     assert [item[0] for item in observed] == ["fetch", "prepare", "binding",

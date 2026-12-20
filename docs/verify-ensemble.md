@@ -98,8 +98,10 @@ charts.
 
 - MRMS reflectivity: -999 (no coverage) is left out; -99 (covered, no echo) is a real no-event, kept as -30 dBZ.
   QPE below 0 (-3, no coverage) is left out.
-- Fetched baselines and gridded observations are kept on the lattice in `DIR/baseline-cache/` (keyed by source,
-  cycle, window and lattice), so a rerun of the scores reads them instead of the network.
+- Fetched baselines and gridded observations are kept on the lattice in `DIR/baseline-cache/`, one file per valid
+  hour (baselines by source, cycle, member, valid hour and lattice; MRMS and GLM by product, valid hour and lattice),
+  so a rerun over other hours or from another start reads the hours it already has and fetches only the rest. An
+  hour with nothing posted is not kept: the next run asks for it again.
 
 ## The scores
 

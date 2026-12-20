@@ -1105,6 +1105,7 @@ def _initialize_real_case_physics(
         vegfra=vegfra, tmn=soil.deep_soil_temperature,
         xice=soil.xice, snow=soil.snow_water, snow_depth=soil.snow_depth,
         sst=soil_fields.get("SST", soil.tsk),
+        lake_input_skin=soil_fields.get("SKINTEMP"),
         glw=constant_glw_wm2,
         radiation=radiation,
         radiation_start_time=start_time, radiation_latitude=lat,
@@ -1884,6 +1885,7 @@ def prepare_child_case(initialized, child_dc, *, exp: ExperimentConfig,
         ivgtyp=static["LU_INDEX"], isltyp=static["SCT_DOM"],
         vegfra=vegfra, tmn=soil.deep_soil_temperature,
         xice=soil.xice, snow=soil.snow_water, snow_depth=soil.snow_depth,
+        lake_input_skin=initialized.horizontal.fields.get("SKINTEMP"),
         glw=declared_constant_glw(exp),
         radiation=radiation, radiation_start_time=exp.start_time,
         radiation_latitude=lat, radiation_longitude=lon,
@@ -2077,7 +2079,7 @@ def rebuild_child_driver_from_land_state(*, exp: ExperimentConfig,
         vegfra=vegfra, tmn=static["TMN"],
         xice=land.get("xice", 0.0), snow=land.get("snow", 0.0),
         snow_depth=land.get("snowh", 0.0),
-        sst=land.get("tsk"),
+        sst=land.get("tsk"), lake_state_carried=True,
         glw=declared_constant_glw(exp),
         cam_ozone=cam, radiation=radiation, radiation_start_time=exp.start_time,
         radiation_latitude=lat, radiation_longitude=lon,
@@ -3959,6 +3961,26 @@ def restore_nest_lifecycle(model, exp: ExperimentConfig, peek, *,
         _retarget_tree_schedule(
             model, active, float(exp.run_seconds), lbc_interval_s)
     return episodes
+
+
+def settle_restored_nests(model, episodes) -> None:
+    """Hand the nests a resume rebuilt back the radiation cadence the checkpoint carries.
+
+    :func:`restore_nest_lifecycle` materializes each live episode through the
+    spawn seam, whose driver rebuild asks for a radiation call on the first
+    step, as a birth does (``force_radiation_next_step``,
+    :func:`rebuild_child_driver_from_land_state`).  The checkpoint restored
+    after it carries that nest's radiation carriers and the clock of the run
+    that wrote it, so the flag would call radiation one step after the
+    resume instead of on the run's own cadence: a resume at 22:15:30 of a
+    nest born at 22:07:45 (radt 15 min) recomputed its radiation at
+    22:15:35 and every frame after it differed from the unbroken run.  Call
+    after the checkpoint is restored.
+    """
+    for grid_id in episodes:
+        driver = getattr(model.node(int(grid_id)).state, "physics", None)
+        if driver is not None:
+            driver.force_radiation_next_step = False
 
 
 def remark_relocation_fingerprint(model, peek) -> str:
@@ -6636,12 +6658,14 @@ def _run_experiment(exp: ExperimentConfig, data: CaseDataConfig, outdir, *,
         store_direct = single_decision.stream and single_decision.store == "host"
         adaptive_clock = None
         adaptive_fingerprint = None
+        adaptive_components = None
         if dc.run.use_adaptive_time_step or dc.run.dfi_opt:
             from gpuwm.core.clock import resolve_clock
-            from gpuwm.core.model import experiment_fingerprint
+            from gpuwm.core.model import experiment_fingerprint_and_components
             adaptive_clock = resolve_clock(
                 exp, lbc_interval_s=_tree_forcing_cadence_seconds(catalog))
-            adaptive_fingerprint = experiment_fingerprint(exp, catalog)
+            adaptive_fingerprint, adaptive_components = (
+                experiment_fingerprint_and_components(exp, catalog))
         print(resolved_config_report(
             exp, data, forcing_times=times, input_catalog=catalog))
         _preparation_progress(progress_callback, "prepare-case")
@@ -6703,7 +6727,8 @@ def _run_experiment(exp: ExperimentConfig, data: CaseDataConfig, outdir, *,
         adaptive_model = None
         if adaptive_clock is not None:
             adaptive_model = _model_from_prepared_single(
-                exp, prepared, adaptive_clock, adaptive_fingerprint)
+                exp, prepared, adaptive_clock, adaptive_fingerprint,
+                components=adaptive_components)
         if ranks is None:
             builder = (_streaming.store_domain_builder(
                            store_bundle, clock=(None if adaptive_model is None
@@ -6851,8 +6876,14 @@ def _refine_single_streaming_plan(prepared, options, decision, machine,
     return resolved, decide(prepared.cfg, resolved, machine=machine, **pricing)
 
 
-def _model_from_prepared_single(exp, prepared, tick_clock, fingerprint):
-    """Bind one already initialized domain to the existing scheduled executor."""
+def _model_from_prepared_single(exp, prepared, tick_clock, fingerprint,
+                                components=None):
+    """Bind one already initialized domain to the existing scheduled executor.
+
+    ``components`` are the named parts ``fingerprint`` digests
+    (:func:`gpuwm.core.model.experiment_fingerprint_and_components`),
+    published beside it so a checkpoint this model writes is refused by name.
+    """
     from types import MappingProxyType
     from gpuwm.core.clock import build_schedule
     from gpuwm.core.model import (DomainNode, ExperimentState,
@@ -6871,6 +6902,8 @@ def _model_from_prepared_single(exp, prepared, tick_clock, fingerprint):
         root=node, nodes_by_grid_id=MappingProxyType({dc.grid_id: node}),
         schedule=build_schedule(exp, tick_clock), memory_ledger=None,
         experiment_fingerprint=fingerprint)
+    if components is not None:
+        model._experiment_fingerprint_components = components
     model._scratch_arena = None
     model._dycore_state_workspace = None
     if prepared.initialization_receipt is not None:
@@ -6979,6 +7012,7 @@ def _run_built_experiment(exp, data, outdir, model, *, restart=None,
         remark_relocation_fingerprint(model, lifecycle)
         _preparation_progress(progress_callback, "restore-tree-checkpoint")
         restart_info = restore_tree_restart(restart, model)
+        settle_restored_nests(model, lifecycle_episodes)
     if model.root.cfg.run.dfi_opt and restart is None:
         from gpuwm.core.dfi_initialization import initialize_tree
         initialize_tree(model, start_time=exp.start_time, output_directory=outdir)

@@ -2346,6 +2346,16 @@ def initialize_wrfinput_physics(state, restored, cfg, *, radiation=None,
                     f"gpuwm {field} shape {driver.fields[field].shape}")
             driver.fields[field][...] = cp.asarray(
                 value, dtype=driver.fields[field].dtype)
+    lake = getattr(driver, "lake", None)
+    if not warm and lake is not None and lake.column_count:
+        # lakeini runs after the input is read.  The pass above put the file's
+        # own XLAND, IVGTYP and SEAICE back on the lake cells real.exe froze,
+        # so the land model ran their ice beside the lake columns that hold it.
+        from gpuwm.core.lake import hand_frozen_lakes_to_water
+        hand_frozen_lakes_to_water(
+            driver.fields, lake.indices,
+            driver.fields["xice"].reshape(-1)[lake.indices]
+            > cp.float32(lake.xice_threshold), lake.iswater)
     if not warm and int(cfg.sf_sfclay_physics) in (2, 4):
         # WRF module_physics_init.F:1324-1325 seeds these diagnostics
         # from the input winds before the first surface-layer call.

@@ -1883,6 +1883,19 @@ TIME_REVERSED_UPWIND_EDITS = {
         # sign(1.,vel)*vel, so the same sign multiplies it.
         ("fabsf(vel)", "(-fabsf(vel))", 6),
     ),
+    # WRF advect_scalar_pd (moist_adv_opt 1, the positive-definite transport
+    # moist_adv_dfi_opt = 1 selects for the backward pass) carries the same
+    # sign(1,time_step) on its flux3 and flux5 dissipation.  pd_flux5,
+    # pd_flux3, pd_flux5v and pd_flux3h: the exact-C copysignf forms and the
+    # default build's fabsf forms.  The default tier's own unit and the
+    # open-edge corrected step (open_pd_fct) are built on this unit's text and
+    # take the tier from it.  flux_upwind's donor side follows the signed
+    # Courant number (vel*dt) by itself, as WRF's does.
+    "pd_advection": (
+        ("copysignf(1.0f,vel)", "(-copysignf(1.0f,vel))", 1),
+        ("copysignf(1.0f, vel)", "(-copysignf(1.0f, vel))", 4),
+        ("fabsf(vel)", "(-fabsf(vel))", 4),
+    ),
 }
 
 

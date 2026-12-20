@@ -2522,6 +2522,7 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
                                 cpu_bridge=None,
                                 inland_water_search=None,
                                 target_lake=None,
+                                snow_statics=None,
                                 ) -> HorizontalSnapshot:
     """Interpolate every field in ``snapshot`` to mass/U/V Lambert points.
 
@@ -2561,6 +2562,11 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
     for a route that declares no ``water_temperature_statics`` here (GFS
     settles them later): a lake is inland water for the 2 m air
     (:func:`inland_air_reach`) even where it touches the domain's edge.
+
+    ``snow_statics`` (:class:`gpuwm.ingest.snow_placement.SnowStatics`) is
+    the grid's terrain and land ice, for a snapshot whose source has its
+    snow placed by height (``snapshot.snow_placement``).  Every other
+    snapshot ignores it.
     """
     from gpuwm.ingest.preprocess_backend import resolve_preprocess_backend
 
@@ -2608,7 +2614,7 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
                 relative_humidity_convention=relative_humidity_convention,
                 backend=backend, workers=workers, cpu_bridge=cpu_bridge,
                 inland_water_search=inland_water_search,
-                target_lake=target_lake)
+                target_lake=target_lake, snow_statics=snow_statics)
 
     def operand(name, values):
         return (snapshot.operand(name, values)
@@ -3012,6 +3018,29 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
                 out[name + "_SFC"] = surface
             else:
                 out[name + "_SFC"] = out[name][int(np.argmax(snapshot.levels_hpa))]
+
+    if snapshot.snow_placement is not None and "SNOW" in out:
+        from gpuwm.ingest.snow_placement import announce_placement, place_snow_by_height
+        from gpuwm.ingest.soil_contract import MAPPED_SOIL_TEMPERATURE
+        if snow_statics is None:
+            # Without the terrain the snow of one mountain point would stay
+            # spread over every valley round it, in round spots.
+            raise ValueError(
+                f"{snapshot.snow_placement} has its snow placed by height, and this "
+                "route passed no terrain and land ice (snow_statics)")
+        soil_name = MAPPED_SOIL_TEMPERATURE
+        placed, placement_counts = place_snow_by_height(
+            {name: _as_host_float64(out[name]) for name in
+             ("SNOW", "SNOWH", "SKINTEMP", "SOURCE_OROGRAPHY", soil_name) if name in out},
+            {name: source_fields[name] for name in
+             ("SNOW", "LANDSEA", "SKINTEMP", "SOURCE_OROGRAPHY", soil_name)},
+            y=masked_target_coordinates()[0], x=masked_target_coordinates()[1],
+            land=_as_host_bool(target_land), statics=snow_statics, soil_name=soil_name)
+        for name, values in placed.items():
+            out[name] = engine.float32(values.astype(np.float32))
+        if placement_counts:
+            masked_repairs["SNOW"] = {**masked_repairs.get("SNOW", {}), **placement_counts}
+            announce_placement(placement_counts, source=snapshot.snow_placement, shape=mass_lat.shape)
 
     if fractional_recovery:
         signature = (mass_lat.shape, tuple(sorted(fractional_recovery.items())))

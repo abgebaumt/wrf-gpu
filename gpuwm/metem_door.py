@@ -250,6 +250,10 @@ def resolve_metem_run(directory, *, rrtmg_variant=None, lake_state=None, lake_st
         item = metadata[domain.grid_id]
         if (domain.run.nx, domain.run.ny) != (item.nx, item.ny):
             raise ValueError(f'd{domain.grid_id:02d}: namelist dimensions differ from met_em')
+        from gpuwm.config import soil_ingest_precondition
+        unstartable = soil_ingest_precondition(domain.run)
+        if unstartable is not None:
+            raise ValueError(f'd{domain.grid_id:02d}: {unstartable}')
         # At plan review, so `gpuwm check --met-em` and `gpuwm run --met-em`
         # give one answer: the run's land model reads LAI12M only with
         # rdlai2d (gpuwm.metem_forecast.metgrid_soil takes VEGPARM.TBL leaf

@@ -102,11 +102,11 @@ include install.sh install.ps1
 recursive-include docs/public *.md
 # The NCEP suite page the 3.0.14 release note names.
 include docs/ncep-suite.md
-# A draft is not documentation: the announcement draft carries the
-# project's own attribution text, which the packet's attribution gate
-# refuses in a public asset (2.9.2 cut, packet verifier).  It stays
-# under docs/public because the claim-backing gate and the resolved-
-# scale receipt read it there.
+include docs/mcp-server.md
+# A draft is not documentation, and a PyPI asset is permanent: the
+# announcement draft is worked on in the repository.  It stays under
+# docs/public because the claim-backing gate and the resolved-scale
+# receipt read it there.
 exclude docs/public/ANNOUNCEMENT-DRAFT.md
 include docs/public/img/arwen-desktop-2.7.png
 include docs/public/receipts/physics-composition-walk.json
@@ -119,7 +119,8 @@ include docs/adapt-validation-contract.md docs/arbitrary-verified-adapters.md
 include docs/amd-backend.md docs/rocm-license-audit.json
 include docs/ad.md docs/physics-options.md
 include docs/colour-scales.md docs/regional-fast.md docs/storm-scale-fast.md
-include docs/arwen-plus.md
+include docs/arwen-plus.md docs/lake-state-initialization.md
+include docs/soil-texture-downscaling.md
 # The pages the release note and the README send readers to (tests/test_sdist_carries_named_docs.py).
 include docs/receipts/gfs-v17-columns.json
 include docs/receipts/gfs-v17-precipitation-transpose.json
@@ -154,6 +155,7 @@ include docs/mpas-mesh-generation.md
 include docs/native_source_adapters.md docs/nest-lifecycle.md docs/nowcast-frames.md docs/obs-scorecard.md
 include docs/verify-ensemble.md
 include docs/cf-diagnostic-rendering.md
+include docs/kernel_packs.md
 include docs/render-output-layout.md docs/run-output-folders.md docs/run-plan.md
 include docs/scoreboard-nightly.md docs/water-temperature-overlay.md
 recursive-include docs/manual *.md

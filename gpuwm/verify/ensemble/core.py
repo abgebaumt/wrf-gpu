@@ -306,23 +306,13 @@ def run(members_doc: dict, baselines_doc: dict, obs_doc: dict, out: Path, keep_f
     lattice_key = hashlib.sha256(lattice.lat.tobytes() + lattice.lon.tobytes()).hexdigest()[:16]
 
     def fetch(item):
-        # A fetched baseline member is kept on the lattice (npz) so a rerun of the scores reads it, not the network.
+        # Each baseline hour is kept on the lattice by source, cycle, member and valid hour (baselines.hour_path), so
+        # a rerun over other hours or from another start reads the hours it already has and fetches only the rest.
         t0 = time.time()
         bid, source, cyc, number = item
-        want_psfc = "pres_buoy" in point_obs
-        key = hashlib.sha256(json.dumps([source, f"{cyc:%Y%m%d%H}", number, f"{init:%Y%m%d%H}", nl, lattice_key,
-                                         sorted(upper_sites.items()), want_psfc]).encode()).hexdigest()[:24]
-        path = cache_dir / f"{source}-{cyc:%Y%m%d%H}-{number or 0}-{key}.npz"
-        if path.exists():
-            with np.load(path, allow_pickle=False) as z:
-                cubes = {k: z[k] for k in z.files if k not in ("_upper", "_found")}
-                upper = {tuple(json.loads(k)): v for k, v in json.loads(str(z["_upper"])).items()}
-                found = int(z["_found"])
-            return item, (cubes, upper, found), time.time() - t0
-        cubes, upper, found = base_mod.fetch_member(lattice, source, cyc, number, valids, upper_sites, want_psfc=want_psfc)
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        np.savez(path, _upper=np.asarray(json.dumps({json.dumps(list(k)): v for k, v in upper.items()})),
-                 _found=np.asarray(found), **cubes)
+        cubes, upper, found = base_mod.fetch_member(lattice, source, cyc, number, valids, upper_sites,
+                                                    want_psfc="pres_buoy" in point_obs, cache_dir=cache_dir,
+                                                    lattice_key=lattice_key)
         return item, (cubes, upper, found), time.time() - t0
 
     for row in (baselines_doc or {}).get("baselines", []):
@@ -359,29 +349,53 @@ def run(members_doc: dict, baselines_doc: dict, obs_doc: dict, out: Path, keep_f
     mr = obs_doc.get("mrms", {})
     gl = obs_doc.get("glm", {})
 
-    def cached(name, make):
-        # Gridded observations on the lattice are kept beside the baselines so a rerun of the scores reads them.
-        key = hashlib.sha256(json.dumps([name, OBS_CODE, f"{init:%Y%m%d%H}", nl, lattice_key]).encode()).hexdigest()[:24]
-        path = cache_dir / f"obs-{name}-{key}.npz"
-        if path.exists():
-            with np.load(path, allow_pickle=False) as z:
-                return z["grid"], json.loads(str(z["receipt"]))
-        grid, receipt = make()
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        np.savez(path, grid=grid, receipt=np.asarray(json.dumps(receipt)))
-        return grid, receipt
+    def cached(name, make, piece, join):
+        # Gridded observations on the lattice are kept beside the baselines, one file per valid hour (by product,
+        # valid hour and lattice), so a rerun over other hours or from another start reads the hours it has and asks
+        # only for the rest. THE BREAKAGE IT PREVENTS: kept per window (start and hour count), a rerun with one more
+        # hour fetched the whole window again. piece(grid, receipt, k) is hour k's receipt and whether it is kept (an
+        # hour with nothing posted is asked for again next time); join(pieces) is the window's receipt.
+        def path(v):
+            key = hashlib.sha256(json.dumps([name, OBS_CODE, f"{v:%Y%m%d%H}", lattice_key]).encode()).hexdigest()[:24]
+            return cache_dir / f"obs-{name}-v{v:%Y%m%d%H}-{key}.npz"
+        grid = np.full((nl, lattice.ny, lattice.nx), np.nan, np.float32)
+        pieces, missing = [None] * nl, []
+        for n, v in enumerate(valids):
+            if path(v).exists():
+                with np.load(path(v), allow_pickle=False) as z:
+                    grid[n], pieces[n] = z["grid"], json.loads(str(z["receipt"]))
+            else:
+                missing.append(n)
+        if missing:
+            got, receipt = make([valids[n] for n in missing])
+            for k, n in enumerate(missing):
+                grid[n] = got[k]
+                pieces[n], keep = piece(got, receipt, k)
+                if keep:
+                    base_mod.save_npz(path(valids[n]), grid=got[k], receipt=np.asarray(json.dumps(pieces[n])))
+        return grid, join(pieces)
+
+    mrms_piece = lambda grid, keys, k: (keys[k], keys[k] is not None)  # noqa: E731 - the MRMS file read for hour k
+    glm_totals = ("files", "flashes_in_box", "points", "placed")
+
+    def glm_piece(grid, receipt, k):
+        hour = receipt["hours"][k]
+        return ({"files": hour["files"], "flashes_in_box": hour["flashes_in_box"],
+                 "points": hour["flashes_in_box"], "placed": int(np.nansum(grid[k]))}, hour["files"] > 0)
 
     if mr.get("fetch") and "mrms_refc" in want:
-        gridded["mrms_refc"], receipts["mrms_refc"] = cached("mrms_refc", lambda: obs_mod.mrms(
-            lattice, valids, "MergedReflectivityQCComposite_00.50", 300, work))
+        gridded["mrms_refc"], receipts["mrms_refc"] = cached("mrms_refc", lambda vs: obs_mod.mrms(
+            lattice, vs, "MergedReflectivityQCComposite_00.50", 300, work), mrms_piece, list)
     if mr.get("fetch") and "mrms_qpe01h" in want:
-        q, k = cached("mrms_qpe01h", lambda: obs_mod.mrms(lattice, valids, "MultiSensor_QPE_01H_Pass2_00.00", 60, work))
+        q, k = cached("mrms_qpe01h", lambda vs: obs_mod.mrms(lattice, vs, "MultiSensor_QPE_01H_Pass2_00.00", 60, work),
+                      mrms_piece, list)
         q = q.copy()
         q[0] = np.nan  # the hour before the first valid time is outside the window
         gridded["mrms_qpe01h"], receipts["mrms_qpe01h"] = q, k
     if gl.get("fetch") and "glm_flashes" in want:
-        gridded["glm_flashes"], receipts["glm_flashes"] = cached("glm_flashes", lambda: obs_mod.glm(
-            lattice, valids, gl.get("satellite", "goes19"), work))
+        gridded["glm_flashes"], receipts["glm_flashes"] = cached("glm_flashes", lambda vs: obs_mod.glm(
+            lattice, vs, gl.get("satellite", "goes19"), work), glm_piece,
+            lambda pieces: {t: sum(p[t] for p in pieces) for t in glm_totals})
     for name, arr in gridded.items():
         arr.astype(np.float32).tofile(work / f"obs-{name}.f32")
         log(f"gridded obs {name}: {int(np.isfinite(arr).any(axis=(1, 2)).sum())} of {nl} hours")

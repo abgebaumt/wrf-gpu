@@ -1447,6 +1447,17 @@ cover carries terms of its own:
     and Space GmbH 2014-2018 provided under COPERNICUS by the European
     Union and ESA; all rights reserved.
 
+  * gpuwm/data/soil/htessel-soil-class-ifs-9km-0p1.npz and
+    gpuwm/data/soil/htessel-soil-class-era5-0p25.npz (ECMWF's soil class,
+    used to convert the soil water of a start from ECMWF) are the static
+    soil type fields of ERA5-Land (Munoz Sabater J. 2019,
+    doi:10.24381/cds.e2161bac) and ERA5 (Hersbach H. et al. 2020,
+    doi:10.24381/cds.adbb2d47), Copernicus Climate Change Service (C3S)
+    Climate Data Store, licensed CC BY 4.0
+    (https://creativecommons.org/licenses/by/4.0/). Modified: stored as
+    whole class numbers without the source's packing. Neither the European
+    Commission nor ECMWF is responsible for any use of this information.
+
 
 --------------------------------------------------------------------------
 

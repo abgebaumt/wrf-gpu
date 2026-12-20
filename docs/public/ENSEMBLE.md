@@ -101,7 +101,9 @@ a roster file is used as written. Each row names:
 
 - its start: `centre` (the roster's centre start, for the shipped tables an HRRR analysis blended into GFS outside
   HRRR's grid), an `initialSource` row (`rrfs-gfs`, `hrrr-gfs`) or another model's start (`ifs`), at the cycle `C` or
-  6 or 12 h earlier (`C-6`, `C-12`); a row that starts earlier runs on to the same end;
+  6 or 12 h earlier (`C-6`, `C-12`); a row that starts earlier runs on to the same end. EXPERIMENTAL: `"cycle": "C-6",
+  "leadHours": 6` starts with the other rows instead, from that older run's 6 h forecast (0 to 12 h; HRRR, RRFS and
+  REFS members), and the start may be any hour the inside model runs;
 - its physics arm (`hrrr`, `thompson-ysu`, `thompson-myj`, `nssl2m-mynn`, `morrison-ysu`, ...), its lower boundary
   (wetter soil, warmer sea) or stochastic physics;
 - or a perturbation: a plus or minus pattern of the GEFS spread (`eof1` to `eof3`) added to the start and to every

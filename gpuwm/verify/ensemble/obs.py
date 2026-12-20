@@ -298,6 +298,7 @@ def glm(lattice, valids, satellite, work: Path):
     lat0, lat1, lon0, lon1 = lattice.box(0.2)
     rows = []
     files_seen = 0
+    hours = [{"files": 0, "flashes_in_box": 0} for _ in valids]   # per valid hour, for the per-hour cache
 
     def hour_keys(v):
         start = v - timedelta(hours=1)
@@ -326,6 +327,7 @@ def glm(lattice, valids, satellite, work: Path):
     with ThreadPoolExecutor(16) as pool:
         for n, data in pool.map(download, jobs):
             files_seen += 1
+            hours[n]["files"] += 1
             if not data:
                 continue
             with netcdf4_session(), netCDF4.Dataset("glm", memory=data) as d:
@@ -333,10 +335,11 @@ def glm(lattice, valids, satellite, work: Path):
                 lo = np.asarray(d.variables["flash_lon"][:], np.float64)
             keep = (la >= lat0) & (la <= lat1) & (lo >= lon0) & (lo <= lon1)
             rows += [f"{n}\t{a:.5f}\t{b:.5f}" for a, b in zip(la[keep], lo[keep])]
+            hours[n]["flashes_in_box"] += int(keep.sum())
     pts = work / "glm-flashes.tsv"
     pts.write_text("\n".join(rows) + ("\n" if rows else ""))
     grid = work / "glm-counts.f32"
     info = json.loads(native.run("bin", lattice.lat_path, lattice.lon_path, lattice.ny, lattice.nx, len(valids), pts,
                                  grid, lattice.dx_km))
     counts = np.fromfile(grid, "<f4").reshape(len(valids), lattice.ny, lattice.nx)
-    return counts, {"files": files_seen, "flashes_in_box": len(rows), **info}
+    return counts, {"files": files_seen, "flashes_in_box": len(rows), **info, "hours": hours}

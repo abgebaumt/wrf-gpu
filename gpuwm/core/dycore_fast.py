@@ -141,11 +141,21 @@ def fast_div_source(source: str) -> str:
     return re.sub(r"__fdiv_rn\(([^;]+?),\s*12\.0f\)", r"((\1) * 0.0833333358168602f)", out)
 
 
-def unit_source(unit: str) -> str:
-    """The exact source of a fast unit: ``pd_advection_fast`` or ``smag_deform_fast``."""
+def unit_source(unit: str, *, time_reversed: bool = False) -> str:
+    """The exact source of a fast unit: ``pd_advection_fast`` or ``smag_deform_fast``.
+
+    ``time_reversed`` (``pd_advection_fast`` only): the backward tier, built on the
+    ordinary unit's backward text (gpuwm.core.kernels.TIME_REVERSED_UPWIND_EDITS), for a
+    step with dt < 0 (the digital filter's backward pass with moist_adv_dfi_opt = 1)."""
     from gpuwm.core.kernels import module_source
+    if time_reversed and unit != "pd_advection_fast":
+        raise ValueError(f"fast unit {unit!r} has no backward (negative time step) form")
     if unit == "pd_advection_fast":
         base = module_source("pd_advection")
+        if time_reversed:
+            from gpuwm.core.advection import TIME_REVERSED_TIER
+            from gpuwm.core.kernels import time_reversed_upwind
+            base = time_reversed_upwind("pd_advection", base, TIME_REVERSED_TIER)
         rewritten = fast_div_source(base)
         if rewritten.count("0.01666666753590107f)") <= base.count("0.01666666753590107f)"):
             # The ordinary unit's divisions moved: a unit with none rewritten would run the
@@ -164,14 +174,18 @@ def unit_source(unit: str) -> str:
 def get_kernel(unit: str, func: str):
     """``func`` from a fast unit, compiled once per card."""
     import cupy as cp
-    key = (unit, int(cp.cuda.Device().id))
+    from gpuwm.core.advection import integrating_backward
+    # A backward step (dt < 0) takes the unit's backward tier where it has one.
+    reversed_ = unit == "pd_advection_fast" and integrating_backward()
+    key = (unit, int(cp.cuda.Device().id), reversed_)
     module = _UNITS.get(key)
     if module is None:
         with _UNITS_LOCK:
             module = _UNITS.get(key)
             if module is None:
                 from gpuwm.core.kernels import _load_module_preserving_subnormals
-                module = _load_module_preserving_subnormals(unit, unit_source(unit), FAST_UNIT_OPTIONS)
+                module = _load_module_preserving_subnormals(
+                    unit, unit_source(unit, time_reversed=reversed_), FAST_UNIT_OPTIONS)
                 _UNITS[key] = module
     return module.get_function(func)
 

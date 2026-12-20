@@ -366,3 +366,23 @@ def test_as_posted_later_leads_wait_for_the_separate_start(tmp_path, monkeypatch
     finally:
         fetch_routes.LATER_LEADS_AFTER.reset(token)
     assert order.index("analysis down") == 2 and len(order) == len(plan.objects) + 1
+
+
+def test_leads_of_one_archive_object_have_their_own_slots(tmp_path):
+    """THE BREAKAGE THIS PREVENTS (11 to 20 Dec 2026): one GEFS reforecast object holds every lead, the slot's key did
+    not name the lead, and every later lead was linked to the first one's records; each such start was refused."""
+    from types import SimpleNamespace
+
+    from gpuwm import fetch_routes
+
+    plan = SimpleNamespace(source_id="gefs-reforecast", companion_cache=None, supplement=None)
+
+    def slot(lead, member_index):
+        obj = SimpleNamespace(key="GEFSv12/reforecast/2019/2019011500/c00/Days:1-10/weasd_sfc_2019011500_c00.grib2",
+                              url="", record_index=None, member_index=member_index, member_ordinal=0, index_key="x.idx",
+                              lead=lead, role="state")
+        return fetch_routes._box_store_slot(tmp_path, plan, obj)
+
+    assert slot(3, {"format": "wgrib2"}) != slot(6, {"format": "wgrib2"})
+    assert slot(3, {"format": "wgrib2"}) == slot(3, {"format": "wgrib2"})
+    assert slot(3, None) == slot(6, None)                  # an object without members is one lead's already

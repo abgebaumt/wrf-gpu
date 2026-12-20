@@ -549,6 +549,12 @@ impl CfGrid {
         named_duration(&text(var, "long_name"))
     }
 
+    /// The accumulation window of variable `name` in seconds, when the file says it (time bounds, an attribute, or
+    /// the long name); None for a variable that is not there or says no window.
+    pub fn accumulation_window(&self, name: &str) -> Option<u32> {
+        self.accumulation_seconds(&self.file.variable(name)?)
+    }
+
     pub fn field(&self, name: &str, rows: &[ProductRow]) -> Result<(Vec<f32>, ProductRow), String> {
         let var = self
             .file

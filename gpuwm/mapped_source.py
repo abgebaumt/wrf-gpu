@@ -1734,8 +1734,8 @@ def load_mapping(
         derived = isinstance(field.get("derivation"), str) and bool(field["derivation"])
         if not isinstance(field.get("optional", False), bool):
             raise ValueError(f"fields.{name}.optional must be true or false")
-        if field.get("optional") and (source_format != "netcdf" or not direct):
-            raise ValueError(f"fields.{name}.optional requires a directly selected NetCDF field")
+        if field.get("optional") and (source_format not in {"netcdf", "grib2"} or not direct):
+            raise ValueError(f"fields.{name}.optional requires a directly selected NetCDF or GRIB2 field")
         provider = field.get("provider")
         if provider is not None:
             # The third provider shape: the field's canonical contract is
@@ -5725,6 +5725,10 @@ def _apply_landmask_water_missing(
     Cells below the 0.5 land threshold become missing exactly as a
     bitmap would have made them, and the land/water-aware repair chain
     downstream runs unchanged.
+
+    ``landmask_zero_water`` is the other water rule: a water cell holds
+    zero (snow water over the sea), and a land cell with no value is
+    refused by name.
     """
 
     masked_names = sorted(
@@ -5759,15 +5763,23 @@ def _apply_landmask_water_missing(
         for name in present:
             value = result[by_name[name]]
             masked = np.asarray(value.values, dtype=np.float64).copy()
-            if mapping["fields"][name]["missing"]["kind"] == "landmask_zero_water":
-                raise ValueError("landmask_zero_water requires the native mapped engine")
-            masked[..., water] = np.nan
+            zero_water = (mapping["fields"][name]["missing"]["kind"]
+                          == "landmask_zero_water")
+            masked[..., water] = 0.0 if zero_water else np.nan
+            references = value.references
+            if zero_water:
+                if not np.isfinite(masked).all():
+                    raise ValueError(f"{name} has missing land values under "
+                                     "landmask_zero_water")
+                references = (*references,
+                              "missing_policy:landmask_zero_water:"
+                              "land_fraction_threshold_0.5")
             result[by_name[name]] = _DirectValue(
                 name=value.name, valid_time=value.valid_time,
                 member=value.member, source_cycle=value.source_cycle,
                 axes=value.axes, values=masked,
                 missing_count=int(np.isnan(masked).sum()),
-                references=value.references,
+                references=references,
             )
     return result
 
@@ -8307,7 +8319,7 @@ def _admit_frame_land_fraction(frame, source_land):
         ) from None
 
 
-def _regular_snapshot_field_items(frame, pressure, *, soil_land_repair,
+def _regular_snapshot_field_items(frame, pressure, *, snow_water_factor=1.0, soil_land_repair,
                                   initialize_absent_hydrometeors):
     """Yield unchanged join arithmetic while retaining only its active inputs."""
     canonical = frame.fields
@@ -8343,8 +8355,20 @@ def _regular_snapshot_field_items(frame, pressure, *, soil_land_repair,
                   np.asarray(canonical[name].values, dtype=np.float64))
         if name == "air_pressure":
             pressure = None
+        elif name == "snow_water_equivalent" and snow_water_factor != 1.0:
+            values = values * snow_water_factor
         yield legacy, values
         del values
+    if ("snow_density" in canonical and "snow_depth" not in canonical
+            and "snow_water_equivalent" in canonical):
+        # ECMWF publishes snow water and snow density; their quotient is its
+        # own depth.  A source with neither depth nor density is left to
+        # real.exe's 200 kg m-3 (gpuwm/ingest/soil.py).
+        from gpuwm.ingest.snow_placement import snow_depth_from_density
+        if canonical["snow_density"].units != "kg m-3":
+            raise ValueError("snow_density must carry kg m-3")
+        yield "SNOWH", snow_depth_from_density(
+            canonical["snow_water_equivalent"].values, canonical["snow_density"].values)
     from gpuwm.ingest.analyzed_numbers import CANONICAL_NUMBER_FIELDS
     for name, legacy in CANONICAL_NUMBER_FIELDS.items():
         if name in canonical:
@@ -8431,6 +8455,7 @@ def mapped_frames_to_regular_snapshots(
     initialize_absent_hydrometeors: bool = False,
     atmospheric_window=None,
     full_snapshot_factory=None,
+    snow_water_factor: float = 1.0,
 ) -> tuple[Era5Snapshot, ...]:
     """Translate canonical frames to the existing regular-source join ABI.
 
@@ -8459,6 +8484,10 @@ def mapped_frames_to_regular_snapshots(
     (VERTICAL_VELOCITY_LEGACY_NAMES); the initializer turns either into
     the start state's W.  A frame carrying neither leaves W to the
     initializer's zero policy.
+
+    ``snow_water_factor`` multiplies the snow water, and nothing else: 2 for
+    NCEP's global field (gpuwm.ingest.snow_placement.gfs_snow_factor).  A
+    depth the source publishes beside it stays as published.
 
     A canonical field the regular join has no consumer for
     (REGULAR_JOIN_DROPPED_FIELDS, empty today) is not refused.  It is
@@ -8501,7 +8530,8 @@ def mapped_frames_to_regular_snapshots(
         else:
             levels_hpa = np.median(pressure, axis=(1, 2)) / 100.0
         field_items = _regular_snapshot_field_items(
-            frame, pressure, soil_land_repair=soil_land_repair,
+            frame, pressure, snow_water_factor=snow_water_factor,
+            soil_land_repair=soil_land_repair,
             initialize_absent_hydrometeors=initialize_absent_hydrometeors)
         del pressure
         grid_descriptor = frame.header.grid
@@ -8513,13 +8543,17 @@ def mapped_frames_to_regular_snapshots(
             }
         snapshot_class = Era5Snapshot
         snapshot_options = {}
+        from gpuwm.ingest.snow_placement import placed_by_height
+        if ("snow_water_equivalent" in canonical
+                and placed_by_height(frame.header.initialization_policies)):
+            snapshot_options["snow_placement"] = str(frame.header.source_id)
         if atmospheric_window is not None:
             from gpuwm.ingest.atmospheric_window import (
                 ATMOSPHERIC_FIELDS, WindowedAtmosphericSnapshot,
             )
             snapshot_class = WindowedAtmosphericSnapshot
-            snapshot_options = {"window": atmospheric_window,
-                                "full_factory": full_snapshot_factory}
+            snapshot_options.update(window=atmospheric_window,
+                                    full_factory=full_snapshot_factory)
 
             def windowed_items(items):
                 for name, values in items:

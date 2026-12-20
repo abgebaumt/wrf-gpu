@@ -3207,6 +3207,9 @@ tests/test_refl_morrison_melting_switch.py
 # 3.0.8: a fresh install of every GPU extra starts from shipped kernel images; the PyTorch extras pin their own NVRTC
 # (13.2.86, 12.8.93), which no pack held, so their first runs compiled every kernel.
 tests/test_kernel_pack_fresh_resolve.py
+# 3.0.19: 522 shipped kernel rows matched no source of the tree in 3.0.17 and 3.0.18, so their schemes compiled at every
+# first run unseen; every shipped row now has a call in the tree that composes its source.
+tests/test_kernel_pack_sources.py
 # 3.0.8: the whole first-run kernel pack of each fresh-resolve compiler is a pinned release asset fetched on first use
 # beside the bridges bundle (GPUWM_BRIDGE_ASSET_URL_BASE, or a local folder); missing, the shipped images serve.
 tests/test_kernel_images.py
@@ -3886,6 +3889,8 @@ tests/test_coastal_surface_match.py
 tests/test_column_comparison_receipt.py
 tests/test_column_cumulus_optional_species.py
 tests/test_column_mp_theta_carrier.py
+tests/test_microphysics_dry_theta.py
+tests/test_da_moist_theta.py
 tests/test_combo_admission.py
 tests/test_combo_committed_refresh.py
 tests/test_combo_round4_check.py
@@ -4321,6 +4326,7 @@ tests/test_lake_state_provenance.py
 tests/test_lambert.py
 tests/test_land_state.py
 tests/test_land_state_all_sea.py
+tests/test_land_state_soil_class.py
 tests/test_land_terrain_shoreline.py
 tests/test_landuse_vegetation_follows_land_use.py
 tests/test_landusef_rank_init.py
@@ -5140,3 +5146,30 @@ tests/test_udm_refl_numberless_rain.py
 # 3.0.18: WDM6 and WDM7 rain with mass and no drop number (prevents the cell's snow and graupel echo being written
 # as -35 dBZ in the first frame of a start from HRRR).
 tests/test_wdm_refl_numberless_rain.py
+# GPUWM_AD_STAB_PRESET=6h and the Noah-MP and drag holds: each part, its override and its refusal without GPUWM_AD_STABILIZE=1,
+# with every pair an exact transpose and unset as before (prevents a preset or hold that moves the default derivative).
+tests/test_ad_gfs_v17_stabilize_preset_cpu.py
+# 3.0.19: HRRR version 1 cycles (before 2016-08-23 14Z) ask for no cloud, ice or rain numbers (prevents the
+# 2016-01-01 00Z fetch refusing with 150 selectors matching no index record).
+tests/test_hrrr_v1_cycles.py
+# The engine referee leg's table stays in step with the oracle tests it feeds (tools/engine_referee, CPU).
+tests/test_engine_referee.py
+# 3.0.19: the case-file route's named restart components (prevents a refused resume that cannot say which setting or input
+# file moved).
+tests/test_case_route_fingerprint_components.py
+# 3.0.19: the gfs_v17 start's soil water (prevents Noah-MP's first step freezing the analysis's excess liquid and warming
+# frozen soil by kelvins in hour 1).
+tests/test_gfs_v17_soil_liquid.py
+# 3.0.19: roster rows from a run's forecast hour (prevents a member that starts hours before the others when its row asks
+# for the older run's forecast).
+tests/test_roster_lead_hours.py
+# 3.0.19: the strict leg's file list (prevents the tests that grade the strict WRF arithmetic skipping at every gate).
+tests/test_strict_files_manifest.py
+# 3.0.19: snow at the start (prevents a source table that leaves the snow or sea ice its files publish unread, and a
+# start that begins on bare ground without saying so).
+tests/test_snow_by_height.py
+tests/test_source_snow.py
+tests/test_source_tables_bind_published_fields.py
+# 3.0.19: the HRRR suite snow scheme from every start (prevents thin melting snow holding the whole cell near 0 C in a
+# start that is not from HRRR).
+tests/test_hrrr_suite_land_settings.py

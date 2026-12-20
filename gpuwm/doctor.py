@@ -1672,6 +1672,7 @@ _IMPORT_NAME = {
     "nvidia-nvjitlink": "nvidia",
     # The PyTorch front for the adjoints ([torch] and [torch-cu12], experimental, docs/ad-torch.md).
     "torch": "torch",
+    "transformers": "transformers",
     # The kernel-image companions (3.0 size split): the AOT images and
     # the startup subset, imported by the kernel loader when present.
     "gpuwm-kernels": "gpuwm_kernels",
@@ -1967,6 +1968,16 @@ _EXTRA_FACTS: dict[str, _ExtraFacts] = {
                "python -m gpuwm.ad.torch.check"),
         still_works="every forecast door and the native adjoints themselves (gpuwm adjoint-test, "
                     "gpuwm sensitivity, gpuwm.ad.regional)",
+        blocking=False, severity=SEVERITY_DEGRADED, expected_absent=True),
+    # WeatherNext 2 frames through that front (gpuwm.ad.torch.weathernext, experimental): the same PyTorch
+    # plus the Transformers release that runs the model.  Absent is the normal state.
+    "weathernext2": _ExtraFacts(
+        doors=("a WeatherNext 2 frame into an ArWen domain and back beside [gpu-cu13] (docs/ad-torch.md)",),
+        still_works="every forecast door, the native adjoints and the PyTorch front without this model",
+        blocking=False, severity=SEVERITY_DEGRADED, expected_absent=True),
+    "weathernext2-cu12": _ExtraFacts(
+        doors=("a WeatherNext 2 frame into an ArWen domain and back beside [gpu-cu12] (docs/ad-torch.md)",),
+        still_works="every forecast door, the native adjoints and the PyTorch front without this model",
         blocking=False, severity=SEVERITY_DEGRADED, expected_absent=True),
     "gpu-cu12": _ExtraFacts(
         doors=_GPU_DOORS, still_works=_GPU_STILL_WORKS,

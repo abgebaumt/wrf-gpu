@@ -2409,7 +2409,7 @@ class GfsV17HostF32:
             and not will_rad
             and self.state is not None
             and not self._extra_reset_residual
-            and not _should_release_fast_arena_after_step(self._fast_fwd, self.ncol, self.nlev)
+            and not getattr(self, "_arena_released_last_step", True)
         )
         valid = self._clock(float(elapsed), defer_date_upload=can_graph)
         self.radiation_ran = self.radiation_due()
@@ -2448,7 +2448,18 @@ class GfsV17HostF32:
              ob["dqv"], ob["dqc"], ob["dqr"], ob["dqi"], ob["dqs"], ob["dqg"],
              ob["dni"], ob["dnr"], ob["dtke_edmf"], ob["do3mr"]),
         )
-        if _should_release_fast_arena_after_step(self._fast_fwd, self.ncol, self.nlev):
+        _arena = self.binder._fast_arena
+        _release = _should_release_fast_arena_after_step(
+            self._fast_fwd, self.ncol, self.nlev, arena_bytes=0 if _arena is None else _arena.nbytes)
+        self._arena_released_last_step = _release
+        if self._fast_fwd and self.nlev > 64 and not _release and not getattr(self, "_arena_keep_noted", False):
+            self._arena_keep_noted = True
+            import sys
+            print(f"gpuwm: GFS v17 L{self.nlev} fast arena kept across steps "
+                  f"(arena {0 if _arena is None else _arena.nbytes / 2**30:.2f} GiB; the card has the headroom "
+                  f"_l127_arena_fits asks; GPUWM_FAST_ARENA_RELEASE_EVERY_STEP=1 releases it every step)",
+                  file=sys.stderr, flush=True)
+        if _release:
             self._invalidate_graph("arena_release_after_step")
             if self.binder._fast_arena is not None:
                 self.binder._fast_arena.release()
@@ -2872,14 +2883,46 @@ def _persistent_fast_arena_cap_bytes(fast_fwd: bool, ncol: int, nlev: int) -> in
     return None
 
 
-def _should_release_fast_arena_after_step(fast_fwd: bool, ncol: int, nlev: int) -> bool:
-    """Release fast arena after plain steps only on L127 (>64 levels) or explicit env override."""
+# Headroom the card must still have, with the arena held, for the L127 arena to be kept across steps.
+# THE BREAKAGE IT PREVENTS: the per-step release on L127 (since 3.0.9) keeps the fast scratch arena
+# (SharedScratchArena, sized up to 28 % of free memory, at most 16 GiB) from holding memory that the rest of
+# the step (dynamics, history output, the next radiation step's set-up) needs on a card with little room,
+# where an L127 rank would stop with an out-of-memory error. Released every step, it cost 214 cudaFree and
+# 236 cudaMalloc calls per forecast hour (1.77 s/fh at 60 km L127) and stopped the phase-one CUDA graph
+# from being reused. So the arena is kept when, measured after the step with the arena held, the card has
+# free at least the arena's own size and an eighth of the card (12 GiB on a 96 GB card, 4 GiB on 32 GB).
+_L127_KEEP_HEADROOM_FRACTION = 0.125
+_L127_KEEP_HEADROOM_MIN_BYTES = 1 << 30
+
+
+def _l127_arena_fits(arena_bytes: int, free_bytes: int, total_bytes: int) -> bool:
+    """True when free_bytes (device free plus the pool's cached free blocks, arena held) covers the headroom."""
+    need = max(int(arena_bytes), int(int(total_bytes) * _L127_KEEP_HEADROOM_FRACTION), _L127_KEEP_HEADROOM_MIN_BYTES)
+    return int(free_bytes) >= need
+
+
+def _device_headroom_bytes() -> tuple[int, int]:
+    """(free bytes the next allocations can use, total bytes) of the current card: driver free plus pool free."""
+    import cupy as cp
+    free_b, total_b = cp.cuda.runtime.memGetInfo()
+    return int(free_b) + int(cp.get_default_memory_pool().free_bytes()), int(total_b)
+
+
+def _should_release_fast_arena_after_step(fast_fwd: bool, ncol: int, nlev: int, arena_bytes: int = 0) -> bool:
+    """Release the fast arena after a step: forced by GPUWM_FAST_ARENA_RELEASE_EVERY_STEP=1 (L127 or large
+    ranks), and on L127 (>64 levels) only when the card lacks the headroom _l127_arena_fits asks for."""
     if not fast_fwd:
         return False
     raw = os.environ.get("GPUWM_FAST_ARENA_RELEASE_EVERY_STEP", "").strip().lower()
     if raw in _ON_VALS:
         return _should_release_fast_arena(fast_fwd, ncol, nlev)
-    return int(nlev) > 64
+    if int(nlev) <= 64:
+        return False
+    try:
+        free_b, total_b = _device_headroom_bytes()
+    except Exception:  # noqa: BLE001 - no card to measure: keep the 3.0.9 per-step release
+        return True
+    return not _l127_arena_fits(arena_bytes, free_b, total_b)
 
 
 # Partitioned shapes measured by 3.0.9 (a record, not a gate): (nmesh, nlev, min_rank_ncol, max_rank_ncol)

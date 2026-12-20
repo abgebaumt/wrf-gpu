@@ -1,39 +1,39 @@
 {
  "bundles": [
   {
-   "bytes": 78800056,
-   "entries": 6160,
-   "filename": "gpuwm-kernel-images-v3.0.18-026d684e590f2d21.json.xz",
+   "bytes": 85253128,
+   "entries": 6408,
+   "filename": "gpuwm-kernel-images-v3.0.19-026d684e590f2d21.json.xz",
    "identity_sha256": "026d684e590f2d21c84c8b36db0ab61e932ab16f8417dee17f8cbac72e58fa4e",
    "nvrtc_package": "nvidia-cuda-nvrtc==13.4.92",
-   "sha256": "74ad3f5de71bd5b9078a866b6606e96b8d6687091788c8f3a8a3a4861d7bfd68"
+   "sha256": "d13db0cf4f07f1a1e1af8cd294862c499750f01d9afc58e1b9a1a916a1863722"
   },
   {
-   "bytes": 78765220,
-   "entries": 6716,
-   "filename": "gpuwm-kernel-images-v3.0.18-8ea73a3ec712119c.json.xz",
+   "bytes": 85236084,
+   "entries": 6936,
+   "filename": "gpuwm-kernel-images-v3.0.19-8ea73a3ec712119c.json.xz",
    "identity_sha256": "8ea73a3ec712119ca29cf53e92f3cb31e197047910d00c3f132d373066d5ab09",
    "nvrtc_package": "nvidia-cuda-nvrtc-cu12==12.9.86",
-   "sha256": "765a710dbc398899d73fbec03cf18d35913e229bc6d50baa518b1b52333ecaa2"
+   "sha256": "b6fbfdf92b2850111f2f1d724a8cdabcca736697e26a4b04f81f7eb136137173"
   },
   {
-   "bytes": 100652584,
-   "entries": 7548,
-   "filename": "gpuwm-kernel-images-v3.0.18-9fab193ba071b9cf.json.xz",
+   "bytes": 103196820,
+   "entries": 7768,
+   "filename": "gpuwm-kernel-images-v3.0.19-9fab193ba071b9cf.json.xz",
    "identity_sha256": "9fab193ba071b9cf6ad0274e42d782171b387d6ba68cf0027bc7d80c0eb12e04",
    "nvrtc_package": "nvidia-cuda-nvrtc==13.2.86",
-   "sha256": "ce3597dc8cc20909d47076bf68da3a4896259274112d7d1c26ea618e84920781"
+   "sha256": "452ef7631013b23790cc5290ce940eb7f72b7205a08b941a0e7284ccb6208cb2"
   },
   {
-   "bytes": 90867096,
-   "entries": 7732,
-   "filename": "gpuwm-kernel-images-v3.0.18-cbc666714b5e84c7.json.xz",
+   "bytes": 91549096,
+   "entries": 7952,
+   "filename": "gpuwm-kernel-images-v3.0.19-cbc666714b5e84c7.json.xz",
    "identity_sha256": "cbc666714b5e84c7bb02c848197b895aa8a2592ddbfb889317d1395be2593e2b",
    "nvrtc_package": "nvidia-cuda-nvrtc-cu12==12.8.93",
-   "sha256": "c0f387ff87e83dfef2c680de2b710da3f1a3a73516ba86ea08c02fa7e0d5e2a4"
+   "sha256": "2b15821ddcea3c7aec441e7d39f1f1a603a3ba1e19032d47376ab4587d56addd"
   }
  ],
  "note": "Size and SHA-256 of each compiler's whole first-run kernel pack, a release asset beside the bridges bundle, fetched on first use by gpuwm.kernel_images. Written by tools/build_kernel_image_bundles.py from the uploaded bytes.",
- "release": "v3.0.18",
+ "release": "v3.0.19",
  "schema": "gpuwm-kernel-image-pins-v1"
 }

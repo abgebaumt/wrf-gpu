@@ -1970,7 +1970,10 @@ definition and for the measured difference between the two.
 ## Land surface (`sf_surface_physics`)
 
 Pleim-Xiu (`sf_surface_physics = 7`) runs the native two-layer CUDA
-column through the stock WRF namelist and `gpuwm go` doors. WRF's PX
+column from a WRF input file: `gpuwm run --wrfinput DIR` and `gpuwm go
+--wrfinput DIR` with the stock WRF namelist. gpuwm has no soil ingest for
+its two layers, so a forcing source or a met_em directory is refused
+before anything is fetched or prepared. WRF's PX
 module and embedded land-use tables are identical in the pinned 4.6.1
 and 4.7.1 sources. The source and public-domain licence pins live under
 `tools/pxlsm_wrf461_oracle`; the runtime is `gpuwm/core/pxlsm_runtime.py`.
@@ -3906,9 +3909,12 @@ damping, and only water vapour transported. As in WRF, every advection flux
 multiplies its upwind dissipation by the sign of the time step, so that
 dissipation damps in the direction the model integrates; without the sign
 the backward pass went to not-a-number on real 3 km starts.
-`moist_adv_dfi_opt` must be 0, WRF's default, with 2 and 3: its
-positive-definite (1) and monotonic (2) transports do not carry the sign and
-are refused with them by name. A DFL forecast starts at the midpoint of its
+`moist_adv_dfi_opt` may be 0, WRF's default, or 1 with 2 and 3: the
+positive-definite transport (1) carries the sign too, in its fifth- and
+third-order fluxes as WRF's `advect_scalar_pd` does, so its upwind dissipation
+damps backward as well. 2 (monotonic) is refused with them by name: this port's
+moisture transport admits `moist_adv_opt` 0 and 1 and has no monotonic
+transport for the backward pass to take. A DFL forecast starts at the midpoint of its
 window and the
 history clock starts there too, so a 450 s window with hourly history writes
 frames at +3 min 45 s, +1 h 3 min 45 s and so on, and none at the requested end.

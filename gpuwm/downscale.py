@@ -1084,11 +1084,14 @@ def _child_suite_config(parent_config: dict, *, child_dx_m: float,
     # suite is the HRRR-shape RUC suite, and with the parent's inert "wrf"
     # every step-down from a Noah or Noah-MP parent dropped its land skin
     # 3.5-4 K over dry soil on the first RUC step.  A RUC parent hands
-    # down its own form.
-    from gpuwm.physics_source_defaults import authored_ruc_defaults
+    # down its own form.  The child suite's own settings from every start
+    # (its snow scheme) come with it on the same terms.
+    from gpuwm.physics_source_defaults import (authored_ruc_defaults,
+                                               suite_physics_defaults)
 
     if not authored_ruc_defaults(parent_config.get("sf_surface_physics")):
-        for key, value in authored_ruc_defaults(merged.get("sf_surface_physics")).items():
+        for key, value in {**authored_ruc_defaults(merged.get("sf_surface_physics")),
+                           **suite_physics_defaults(profile)}.items():
             if key not in switches:
                 merged[key] = value
     # The suite owns the surface layer, so the parent's MM5-only surface-layer
@@ -2416,6 +2419,8 @@ def _downscale_main(args, reservation: _OutputReservation,
             merged["lbc_hydrometeor_envelope_km"] = 0.0
         elif getattr(args, "edge_hold", None) is not None:
             merged["lbc_hydrometeor_envelope_km"] = args.edge_hold
+        for key, value in _lake_state_settings(args).items():
+            merged[key] = value or ""
         if parent_config.get("use_adaptive_time_step"):
             live = float(parent_config["dt"])
             warn(f"the parent ran the adaptive clock and its checkpoint "
@@ -2508,10 +2513,12 @@ def _downscale_main(args, reservation: _OutputReservation,
     # function the runner's admission calls: a --child-levels ladder
     # beside --child-config lands in the cfg the plan is written from and
     # the price is taken on, so review and run describe one grid.
-    from gpuwm.offline_child import child_edge_config
+    from gpuwm.offline_child import child_edge_config, child_lake_config
     cfg = resolve_child_run_config(child_config, child_levels=args.child_levels)
     cfg = child_edge_config(cfg, child_config, contract.interval_seconds,
                             edge_hold=getattr(args, "edge_hold", None))
+    cfg = child_lake_config(cfg, lake_state=getattr(args, "lake_state", None),
+                            lake_state_path=getattr(args, "lake_state_path", None))
     child_config_sha256 = _verify_child_config_hash(
         child_config, getattr(args, "child_config_sha256", None))
     # The run's root has to take specified boundaries.  Asked HERE, at
@@ -2738,6 +2745,10 @@ def _downscale_main(args, reservation: _OutputReservation,
                      "the Registry's masked land interpolator.")
 
     # The dominant category and tile fractions must describe the same surface.
+    from gpuwm.config import soil_ingest_precondition
+    unstartable = soil_ingest_precondition(cfg)
+    if unstartable is not None:
+        raise OfflineChildContractError(unstartable)
     mosaic_refusal = child_mosaic_refusal(
         cfg, own_geography=bool(static_policy.own),
         surface_from=args.child_surface_from, parent_frame=frames[0],
@@ -2753,6 +2764,10 @@ def _downscale_main(args, reservation: _OutputReservation,
                          if static_policy.own else
                          "the parent's land use (donor cell): its history's "
                          "LANDUSEF, else its checkpoint's tiles"))
+    if cfg.sf_surface_physics:
+        print("gpuwm downscale: " + _lake_state_line(
+            cfg, frames[0], placement, start_time=contract.frames[0].valid_time,
+            restart=restart))
 
     lineage = parent_initial_condition(frames[0])
     if int(lineage.get("GPUWM_INITIAL_FORECAST_LEAD_HOURS", 0)):
@@ -2962,6 +2977,8 @@ def _downscale_main(args, reservation: _OutputReservation,
         child_config=Path(child_config),
         child_transport=edge_summary["child_transport"],
         edge_hold=getattr(args, "edge_hold", None),
+        lake_state=getattr(args, "lake_state", None),
+        lake_state_path=getattr(args, "lake_state_path", None),
         parent_grid_ratio=int(ratio),
         i_parent_start=int(i_start), j_parent_start=int(j_start),
         max_boundary_interval_seconds=float(max_interval),
@@ -3024,6 +3041,35 @@ def _downscale_main(args, reservation: _OutputReservation,
     with memory_gate_override(getattr(args, "no_memory_gate", False)):
         report = offline_child_run.run(namespace)
     return 0 if report["result"] == "PASS" else 1
+
+
+def _lake_state_settings(args) -> dict:
+    """The child config keys ``--lake-state`` sets; a choice with no path clears the parent's."""
+    from gpuwm.ingest.lake_state import lake_state_settings
+    try:
+        return lake_state_settings(getattr(args, "lake_state", None),
+                                   getattr(args, "lake_state_path", None))[0]
+    except ValueError as error:
+        raise OfflineChildContractError(str(error)) from None
+
+
+def _lake_state_line(cfg, frame, placement, *, start_time, restart) -> str:
+    """The review's lake-state line, on the child's own cells."""
+    from gpuwm.ingest.lake_state import plan_sentence
+    if restart is not None:
+        return ("lake state: the child's lakes come from its checkpoint; no lake "
+                "analysis is fetched")
+    if cfg.lake_state_source != "auto":
+        return plan_sentence(cfg, start_time=start_time)
+    from gpuwm.offline_child_geography import ChildGeographyError, child_projected_grid
+    try:
+        cells = child_projected_grid(frame, placement)[0].latlon_mass()
+    except ChildGeographyError:
+        # A parent whose projection its coordinates do not confirm still
+        # makes a child on the parent's terrain; the line then names every
+        # automatic source, each with its extent.
+        return plan_sentence(cfg, start_time=start_time)
+    return plan_sentence(cfg, start_time=start_time, domain=cells)
 
 
 def _flag_terrain(args):
@@ -3175,6 +3221,9 @@ def register_cli(subparsers) -> None:
         help="The edge hold follows the parent frame interval by default. "
              "Override the child envelope in km, including a value in "
              "--child-config. Zero disables the hold.")
+    from gpuwm.ingest.lake_state import add_lake_state_arguments
+    add_lake_state_arguments(parser, prefix="at the child's start, in place of the choice its config holds "
+                             "(a --point child holds its parent's): ")
     from gpuwm.offline_edge import add_transport_argument
     add_transport_argument(parser)
     parser.add_argument("--child-config", type=Path, default=None,

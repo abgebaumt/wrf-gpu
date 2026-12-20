@@ -6711,12 +6711,13 @@ def _native_extras_argument(args) -> tuple[str, ...]:
     """
 
     from gpuwm.ingest.native_extras import requested_extra_fields
-    from gpuwm.preparation_assets import HRRR_START_EXTRAS
+    from gpuwm.preparation_assets import hrrr_start_extras
 
     text = getattr(args, "native_extras", None)
     if text is None:
         return requested_extra_fields(
-            HRRR_START_EXTRAS if getattr(args, "source", None) == "hrrr" else ())
+            hrrr_start_extras(getattr(args, "cycle", None))
+            if getattr(args, "source", None) == "hrrr" else ())
     if text == "none":
         return ()
     return requested_extra_fields(name for name in str(text).split(",") if name)
@@ -9761,6 +9762,9 @@ FETCH_HINT_ROWS = key_rows(
     KeyRow("initial_member", ("string", "integer"), None,
            "EXPERIMENTAL: the ensemble member of initial_source's analysis (a blend row's inside source), "
            "for example m001 of rrfs-ens under refs-gfs; absent is the route's control"),
+    KeyRow("initial_lead_hours", "integer", None,
+           "EXPERIMENTAL: start from initial_source's run this many hours before the start, its forecast valid at the "
+           "start (an HRRR run 6 h older: 6); absent is the newest run's own start"),
     KeyRow("initial_inputs", "string", None,
            "EXPERIMENTAL: a gpuwm-initial-source-v1 inventory of local analysis files for initial_source "
            "(a hex-global export frame), used in place of fetching the analysis; relative to the config"),

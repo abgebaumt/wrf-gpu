@@ -136,6 +136,28 @@ def test_shipped_pack_without_header_binding_declines_request(tmp_path, monkeypa
     assert selected.select('hexcore.test', source, entry['options'], 'sm_120') == (None, reason)
 
 
+def test_an_image_is_served_when_its_source_names_a_header_nvrtc_skipped(tmp_path, monkeypatch):
+    """A header no folder holds was skipped by the compile that made the image: NVRTC stops at one it cannot open.
+
+    THE BREAKAGE (3.0.18, 19 Dec 2026): the Grell-Freitas unit (cu_physics = 3) names <cstdlib> and <stdexcept> inside
+    its host-only block.  Its image was in every whole first-run pack, the loader refused it as an unbound header, and
+    each first run with that scheme compiled it again, about 100 s on a 24 GB compute 8.9 card."""
+    monkeypatch.chdir(tmp_path)
+    source = '#ifdef HOST_WITNESS\n#include <cstdlib>\n#include <stdexcept>\n#endif\nint value;\n'
+    entry = row(); entry.update(source=source, source_sha256=source_hash(source), options=['-std=c++17'])
+    selected = pack(tmp_path, monkeypatch, [entry])
+    assert selected.select('hexcore.test', source, entry['options'], 'sm_120')[1] is None
+    # A folder that holds the header makes it a dependency the row does not bind.
+    (tmp_path / 'cstdlib').write_text('#define VALUE 1\n')
+    assert selected.select('hexcore.test', source, entry['options'], 'sm_120') == (None, 'external_header_dependency')
+    # Outside every include folder: the build machine may have held it, so it stays unbound.
+    outside = source.replace('<stdexcept>', '"../outside.h"')
+    (tmp_path / 'cstdlib').unlink()
+    entry.update(source=outside, source_sha256=source_hash(outside))
+    selected = pack(tmp_path, monkeypatch, [entry])
+    assert selected.select('hexcore.test', outside, entry['options'], 'sm_120') == (None, 'unbound_header_dependency')
+
+
 @pytest.mark.parametrize('primary', ['matching', 'older', 'missing', 'corrupt', 'corrupt-entry'])
 @pytest.mark.parametrize('extension_name', ['gfdleta', 'mskf'])
 def test_extension_on_cold_compiler_family(tmp_path, monkeypatch, primary, extension_name):

@@ -113,7 +113,7 @@ release's assets, holds them all:
 
 | NVRTC | bytes | default doors held whole |
 |---|---|---|
-| 13.4.92 | 23,389,924 | `gpuwm go` from HRRR, `gpuwm go` from GFS, `gpuwm run --wrfinput` and `gpuwm go` on the 518 x 380 x 49 HRRR case |
+| 13.4.92 | 23,775,416 | `gpuwm go` from HRRR, `gpuwm go` from GFS, `gpuwm run --wrfinput` and `gpuwm go` on the 518 x 380 x 49 HRRR case |
 | 13.2.86 | 28,772,600 | `gpuwm go` from HRRR, `gpuwm go` from GFS, `gpuwm run --wrfinput` and `gpuwm go` on the 518 x 380 x 49 HRRR case |
 | 12.9.86 | 26,146,088 | `gpuwm go` from HRRR, `gpuwm go` from GFS, `gpuwm run --wrfinput` and `gpuwm go` on the 518 x 380 x 49 HRRR case |
 | 12.8.93 | 27,469,072 | `gpuwm go` from HRRR, `gpuwm go` from GFS, `gpuwm run --wrfinput` and `gpuwm go` on the 518 x 380 x 49 HRRR case |
@@ -123,7 +123,7 @@ vertical motion and particle numbers. `gpuwm run --wrfinput` is a real 3 km case
 installs on cards of 32 GB and 24 GB (and 16 GB for `gpuwm go` from HRRR and `gpuwm run --wrfinput`), with CuPy 14.2.0
 and 14.3.0. The MYNN boundary layer, the acoustic step, the advection and the boundary relaxation are compiled for the
 number of columns a card takes at once, so a domain of another size still compiles those few kernels at its first run.
-Rows whose source only an earlier tree's kernel unit made leave every pack at each rebuild.
+Rows whose source nothing in the tree composes any more leave every pack: `tools/kernel_pack_sources.py --prune`, below.
 The manifest names the kernel unit of each
 request whose source is a unit's plain source, and the same test fails when the tree's source of a door unit no
 longer makes the listed request: re-record the doors and rebuild every pack that holds the unit (in 3.0.8 the
@@ -157,6 +157,17 @@ the measured identities):
 | `gpu-cu13,torch` (torch 2.15.0) | 13.2.86 | none |
 | `gpu-cu12` | 12.9.86 | `kernel-pack-cuda12.json`, GFDL, MSKF |
 | `gpu-cu12,torch-cu12` (torch 2.10.0+cu128) | 12.8.93 | none |
+
+A row holds the digest of its source, not the source. `tools/kernel_pack_sources.json` names, for each digest the
+shipped packs hold, the call in this tree that composes that source, and `tests/test_kernel_pack_sources.py` runs the
+calls and fails on a row none of them makes, and on a row whose image no pack loaded beside it holds. After a kernel
+source edit, drop the rows it left behind; after a rebuild, name the new sources' calls. Name
+a release's whole packs too (`--pack`): they lose the same sources and take over any image only a dropped row held:
+
+```
+python tools/kernel_pack_sources.py --prune [--pack WHOLE_PACK...]
+python tools/kernel_pack_sources.py --write [--recordings rec-*.json]
+```
 
 Requests whose headers the loader cannot bind, or routes the pack does not
 serve, compile at first use as before. Rebuild in each environment after a

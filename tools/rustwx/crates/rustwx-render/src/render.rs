@@ -52,6 +52,9 @@ pub struct RenderOpts {
     pub colorbar_mode: crate::colormap::LegendMode,
     pub chrome_scale: ChromeScale,
     pub supersample_factor: u32,
+    /// Drawn pixels to one pixel of the output image: 1, or the factor of a supersampled draw (set by the
+    /// supersampling itself), so a limit in output pixels holds at any factor.
+    pub supersampled_by: u32,
     pub supersample_sharpen: bool,
     pub raster_sample_mode: RasterSampleMode,
     pub domain_frame: Option<DomainFrame>,
@@ -257,7 +260,7 @@ impl Default for RenderOpts {
                 over_color: None,
                 mask_below: None,
                 categories: false,
-                equal_bands: false, band_names: Vec::new(),
+                equal_bands: false, band_names: Vec::new(), pointed: [false; 2],
             },
             background: Rgba::WHITE,
             colorbar: true,
@@ -270,6 +273,7 @@ impl Default for RenderOpts {
             colorbar_mode: crate::colormap::LegendMode::Stepped,
             chrome_scale: ChromeScale::default(),
             supersample_factor: 1,
+            supersampled_by: 1,
             supersample_sharpen: true,
             raster_sample_mode: RasterSampleMode::default(),
             domain_frame: None,
@@ -1527,6 +1531,23 @@ fn label_top_left(
     }
 }
 
+/// Where a digit centred on a number's decimal point starts, from the label's left edge.
+///
+/// A halo follows the ink, so it leaves a hole above a decimal point: the contour under the label showed through it
+/// and 142.5 read as 142:5.  The halo of a digit standing on the point closes the hole.  None for other text.
+fn digit_over_the_point(text_value: &str, scale: u32, size_factor: f32, bold: bool) -> Option<i32> {
+    text_value.parse::<f64>().ok()?;
+    let point = text_value.find('.')?;
+    let width = |value: &str| {
+        if bold {
+            text::text_width_bold_with_factor(value, scale, size_factor) as i32
+        } else {
+            text::text_width_with_factor(value, scale, size_factor) as i32
+        }
+    };
+    Some((width(&text_value[..point]) + width(&text_value[..=point]) - width("1")) / 2)
+}
+
 fn draw_text_halo(
     img: &mut RgbaImage,
     text_value: &str,
@@ -1541,6 +1562,13 @@ fn draw_text_halo(
 ) {
     let halo_width_px = halo_width_px as i32;
     if halo_color.a > 0 && halo_width_px > 0 {
+        if let Some(digit_x) = digit_over_the_point(text_value, scale, size_factor, bold) {
+            for dy in -halo_width_px..=halo_width_px {
+                for dx in -halo_width_px..=halo_width_px {
+                    draw_styled_text(img, "1", x + digit_x + dx, y + dy, halo_color, scale, size_factor, bold);
+                }
+            }
+        }
         for dy in -halo_width_px..=halo_width_px {
             for dx in -halo_width_px..=halo_width_px {
                 if dx == 0 && dy == 0 {
@@ -2495,6 +2523,7 @@ fn scale_render_opts_for_supersample(opts: &RenderOpts, factor: u32) -> RenderOp
         streamline.width = streamline.width.max(1).saturating_mul(factor);
     }
     scaled.supersample_factor = 1;
+    scaled.supersampled_by = factor;
     scaled
 }
 
@@ -5899,15 +5928,31 @@ fn draw_variable_layers(
         rasterize::keep_lone_subpixel_values(&mut map_img, data, ny, nx, projected_pixels, &opts.cmap);
     }
     let rasterize_ms = rasterize_start.elapsed().as_millis();
-    let projection_clip_mask =
-        if opts.inverse_projected_grid.is_some() && opts.cmap.mask_below.is_none()
-            // An explicit geographic viewport includes context outside a sparse
-            // weather footprint (for example a moving storm's wind swath).
-            && !matches!(opts.domain_frame, Some(frame) if matches!(frame.source, DomainFrameSource::MapViewport)) {
-            build_alpha_clip_mask(&map_img)
-        } else {
-            None
-        };
+    // An explicit geographic viewport includes context outside a sparse
+    // weather footprint (for example a moving storm's wind swath).
+    let map_viewport_frame = matches!(opts.domain_frame, Some(frame) if matches!(frame.source, DomainFrameSource::MapViewport));
+    let projection_clip_mask = match (opts.inverse_projected_grid.as_ref(), opts.map_extent.as_ref()) {
+        _ if map_viewport_frame => None,
+        (Some(_), _) if opts.cmap.mask_below.is_none() => build_alpha_clip_mask(&map_img),
+        // A field that leaves its low values blank (rain, snow, reflectivity) takes the edge from where the grid
+        // is, not from where it rained. THE BREAKAGE THIS PREVENTS: the whole-globe ensemble rain maps of 15 Dec
+        // 2026 (global-120km-rain-3h-p90) had a rectangle round the canvas and no globe outline, where the wind
+        // map of the same run beside them had the globe's edge.
+        (Some(inverse), Some(extent)) => build_alpha_clip_mask(&rasterize::rasterize_inverse_projected_footprint(
+            ny,
+            nx,
+            &inverse.lat_deg,
+            &inverse.lon_deg,
+            inverse.projector,
+            inverse.clip_bounds,
+            extent,
+            &opts.cmap,
+            opts.raster_sample_mode,
+            layout.map_w,
+            layout.map_h,
+        )),
+        _ => None,
+    };
     let raster_frame_clip_mask = if matches!(
         opts.domain_frame,
         Some(frame) if frame.clear_outside && matches!(frame.source, DomainFrameSource::RasterAlpha)
@@ -6008,14 +6053,14 @@ fn draw_variable_layers(
 
     let linework_start = Instant::now();
     if let Some(ref extent) = opts.map_extent {
-        draw_projected_lines(
-            img,
-            layout,
-            extent,
+        let lines = crate::admin1_density::thin_dense_admin1(
             &opts.projected_lines,
-            opts.presentation,
-            draw_clip_mask,
+            extent,
+            layout.map_w,
+            layout.map_h,
+            opts.supersampled_by,
         );
+        draw_projected_lines(img, layout, extent, &lines, opts.presentation, draw_clip_mask);
     }
     let linework_ms = linework_start.elapsed().as_millis();
 
@@ -6463,15 +6508,22 @@ fn draw_chrome_and_colorbar(
         );
         let levels = colorbar_levels_for_ticks(&opts.cmap);
         let ticks = legend_ticks(&opts.cmap, opts.cbar_tick_step);
+        let (bar_x, bar_y, bar_w, bar_h) = colorbar::draw_pointed_ends(
+            img,
+            &opts.cmap,
+            (cbar_x, cbar_y, cbar_w, layout.cbar_h),
+            matches!(colorbar_orientation, ColorbarOrientation::VerticalRight),
+            opts.presentation.colorbar,
+        );
         match colorbar_orientation {
             ColorbarOrientation::HorizontalBottom => {
                 colorbar::draw_colorbar(
                     img,
                     &opts.cmap,
-                    cbar_x,
-                    cbar_y,
-                    cbar_w,
-                    layout.cbar_h,
+                    bar_x,
+                    bar_y,
+                    bar_w,
+                    bar_h,
                     opts.colorbar_mode,
                     opts.presentation.colorbar,
                 );
@@ -6486,21 +6538,21 @@ fn draw_chrome_and_colorbar(
                             .collect();
                         colorbar::draw_colorbar_ticks(
                             img,
-                            cbar_x,
-                            cbar_y,
-                            cbar_w,
+                            bar_x,
+                            bar_y,
+                            bar_w,
                             &tick_positions,
                             opts.presentation.colorbar.tick_color,
                         );
-                        let tick_y = cbar_y.saturating_sub(layout.label_gap) as i32;
+                        let tick_y = bar_y.saturating_sub(layout.label_gap) as i32;
                         let label_color = opts.presentation.colorbar.label_color;
                         for (_, lx, label) in filter_tick_labels_at(
                             &ticks,
                             &tick_positions,
-                            cbar_x,
-                            cbar_w,
-                            cbar_x,
-                            cbar_x.saturating_add(cbar_w),
+                            bar_x,
+                            bar_w,
+                            bar_x,
+                            bar_x.saturating_add(bar_w),
                             img.width(),
                             layout.text_scale,
                         ) {
@@ -6521,10 +6573,10 @@ fn draw_chrome_and_colorbar(
                 colorbar::draw_vertical_colorbar(
                     img,
                     &opts.cmap,
-                    cbar_x,
-                    cbar_y,
-                    cbar_w,
-                    layout.cbar_h,
+                    bar_x,
+                    bar_y,
+                    bar_w,
+                    bar_h,
                     opts.colorbar_mode,
                     opts.presentation.colorbar,
                 );
@@ -6539,25 +6591,25 @@ fn draw_chrome_and_colorbar(
                             .collect();
                         colorbar::draw_vertical_colorbar_ticks(
                             img,
-                            cbar_x,
-                            cbar_y,
-                            cbar_w,
-                            layout.cbar_h,
+                            bar_x,
+                            bar_y,
+                            bar_w,
+                            bar_h,
                             &tick_positions,
                             opts.presentation.colorbar.tick_color,
                         );
                         let label_color = opts.presentation.colorbar.label_color;
-                        let label_x = cbar_x
-                            .saturating_add(cbar_w)
+                        let label_x = bar_x
+                            .saturating_add(bar_w)
                             .saturating_add(6u32.saturating_mul(layout.text_scale.max(1)))
                             as i32;
                         for (_, ly, label) in filter_vertical_tick_labels_at(
                             &ticks,
                             &tick_positions,
-                            cbar_y,
-                            layout.cbar_h,
-                            cbar_y,
-                            cbar_y.saturating_add(layout.cbar_h),
+                            bar_y,
+                            bar_h,
+                            bar_y,
+                            bar_y.saturating_add(bar_h),
                             img.height(),
                             layout.text_scale,
                         ) {

@@ -1,5 +1,229 @@
 # Changelog
 
+## 3.0.19 (2026-12-20)
+
+New:
+- Experimental: a roster row of `gpuwm ensemble` may start from an older run's forecast hour. `"cycle": "C-6",
+  "leadHours": 6` starts that member with the other rows, from the 6 h forecast of the run 6 h older (0 to 12 h; HRRR,
+  RRFS and REFS members), where it ran on from the older start before. The paired start may be any hour the inside model
+  runs. A roster with no `leadHours` is unchanged. docs/public/ENSEMBLE.md.
+- Experimental, opt-in: a six-hour stabilisation preset for the gfs_v17 derivative, `GPUWM_AD_STAB_PRESET=6h` (Python
+  `AdStabilizationPolicy.from_preset("6h")`; `gpuwm-hex --ad-preset 6h`, which refused on every earlier gpuwm). It sets
+  the long-window stabilisation, Noah-MP's held frozen-soil phase change, the held orographic drag and weaker damping
+  of the precipitation species together; each part has its own setting. `GPUWM_AD_STAB_NOAHMP_HELD_PHASE_CHANGE=1` and
+  `GPUWM_AD_STAB_DRAG_HELD_ORO=1` also work alone under `GPUWM_AD_STABILIZE=1` and are refused by name without it. The
+  tangent and adjoint stay an exact transpose pair of the held and damped model, which is not the exact derivative. The
+  longest window run with it is 2 steps (60 km, 360 s steps), so it has not been shown to hold over 6 h. Unset, every
+  derivative and forecast is as before. docs/adjoint.md.
+- Experimental, opt-in: `gpuwm.ad.torch.weathernext` maps a WeatherNext 2 frame (13 pressure levels, 0.25 deg) onto an
+  ArWen regional start and back inside the autograd graph, so a loss on the engine's window reaches the frame through
+  the native adjoint. Extras `[weathernext2]` and `[weathernext2-cu12]` add Transformers 5.26 to the PyTorch front.
+  docs/ad-torch.md, "WeatherNext 2 frames".
+
+Fixed:
+- **Starts from ECMWF open data, the NCEP ensembles and the AI models carry the snow on the ground.** They began on bare
+  ground and did not say so: `ecmwf-open-data` (0.25 and 0.1 degree), `ecmwf-ens`, `aifs`, `gefs` (the version 11
+  archives and the reforecast too), `gdas`, `aigfs`, `aigefs` and `20crv3-cf`. Where it reaches, the US snow analysis
+  filled it in. It was so since each source arrived, 2.5.0 at the earliest. Starts from `gdas`, `aigfs`, `aigefs` and
+  `20crv3-cf` also had no sea ice. **Run forecasts from these sources over snow outside the US, or near sea ice,
+  again.** IFS publishes snow from 20 Nov 2025 12Z; an older cycle and AIFS take the GFS analysis's, AIGFS and AIGEFS
+  take snow and sea ice from GDAS, and the rest read their own files. Snow is placed by height. NCEP's snow water is
+  doubled, as WPS doubles it. **HAFS starts and Earth-2 starts on GFS land had half of it in earlier releases, and now
+  begin with twice as much: run winter forecasts from them again.** A start without snow or sea ice says so; the 20CRv3
+  member files still start bare. Starts from GFS, HRRR, RRFS and ERA5 read the snow they read before.
+  docs/public/SOURCES.md. A WeatherNext 2 start from a cycle of 20 Nov 2025 12Z to 11 Feb 2026 06Z now prepares; it
+  stopped with "donor lacks requested snow_water_equivalent". Mean absolute 2 m temperature error at stations: IFS, 19
+  Dec 2026 12Z, 3 km, RUC, at 00Z without snow, with it, and with HRRR's snow scheme as shipped: southern Quebec and
+  Ontario (61 stations) 4.36, 4.29 and 3.29 F; southern Norway and Sweden (49) 1.74, 2.25 and 1.98 F, so **the error
+  still grows there**. Of the observed snow area, 79 and 77 % starts with 10 mm of snow water or more, in place of 3 and
+  0 %. GDAS, 18 Dec 2026 12Z, 12 km, Noah, Norway to Latvia: 9,560 of 11,438 land cells start with snow, none before;
+  with undoubled water the error after 3 h falls from 6.7 to 5.6 F (76 stations).
+- **The HRRR suite runs HRRR's snow scheme in RUC (`ruc_snow = "wrf_45"`) from every start;** only HRRR starts did. WRF
+  4.6.1's cools thin melting snow far more than its cover explains: a GFS start over southern Norway and Sweden, same
+  hours, errs by 3.03 F with it and by 2.41 with HRRR's. A file written earlier is unchanged; `ruc_snow = "wrf_461"` in
+  `[shared]` brings the old scheme back. docs/public/CONFIGURATION.md.
+- A GEFS reforecast start prepares again. Since 3.0.15 the download store gave every lead the first lead's records, and
+  preparation stopped with "duplicate air_temperature GRIB level".
+- **A start from ECMWF (IFS, ENS, AIFS, ERA5) reads ECMWF's soil water against ECMWF's own soil class.** The conversion
+  to Noah's and RUC's soils guessed that class from the run's own soil texture, and above field capacity it ran on past
+  the target's saturation. On a 1 km Gulf Coast start (19 Dec 2026 06Z, RUC) 1,603 of 10,083 land cells began with a
+  saturated top level; none does now, and the mean top level is 0.283 in place of 0.343. The class comes from two small
+  maps in the package (ERA5-Land and ERA5 static fields, CC BY 4.0); a start from met_em files uses ERA5's. Mean 2 m
+  temperature and dew point error against stations before and after, HRRR's soil switched off: New Mexico 31 May 2026
+  21Z (26 stations) -1.4 to -0.5 F and +0.3 to -2.2 F; central France 7 Jul 2026 12Z (45) +0.3 to -0.2 F and -2.6 to
+  -1.7 F; Iowa and Illinois 28 Jul 2026 20Z (62) +4.2 to +4.5 F and -3.2 to -3.6 F. **It corrects the soil water and
+  does not cure the cold afternoon near Pensacola** (19 Dec 2026 18Z, 13 stations): -4.9 to -5.0 F and +6.5 to +6.7 F.
+  Starts from GFS, HRRR and RRFS convert to the same bytes as before, and a RUC run over the US that takes HRRR's soil
+  still does. docs/soil-texture-downscaling.md.
+- **A lake the analysis has frozen runs as ice.** The Great Lakes analysis (NOAA GLSEA) is bound by default at a start
+  from met_em, HRRR, RRFS, GFS or ERA5 input and in `gpuwm downscale`. Its ice fraction was written to `SEAICE` after
+  the land, water and ice categories were fixed, so a frozen lake ran as open water. In a 3 km start of 15 Feb 2014 00Z
+  over the lakes (294 x 296 cells, ERA5 without sea ice, RUC), 15,886 lake cells showed ice and ran as water. Of them,
+  the 15,681 at least half frozen now run as ice: an hour in, their mean skin is 266.2 K in place of 273.2, and their
+  mean sensible heat flux -2 W/m2 in place of 87. The categories, the skin and the ice column follow the analysis as
+  real.exe sets a sea-ice cell: a lake at or above the ice threshold (0.5; 0.02 with `fractional_seaice = 1`) runs as
+  ice, and one below it as open water at the analysis's water temperature, also where the input had ice. `SEAICE` is
+  what the physics ran: 1 or 0, or the fraction under `fractional_seaice = 1`. With the lake model on, the lake columns
+  hold the ice as before, and a frozen lake read from a wrfinput file is no longer run as land ice beside its lake
+  column. SSiB reads the land use a restart restored; it kept the one of the rebuilt start. `--lake-state forcing` and
+  a domain no lake analysis reaches are unchanged. docs/lake-state-initialization.md.
+- **A tiled run with RTE-RRTMGP is the whole run on every door.** In 2.5.1 to 3.0.18 a whole domain under `gpuwm run
+  --met-em` or `--wrfinput`, and every domain of a nested tree, solved the longwave with another rounding of the Planck
+  source than a tile or a single domain from a configuration file did, so `--tiles on` was not the whole run: on a 3 km
+  Great Lakes start (294 x 296 x 49, Thompson, MYNN, RUC) 87 of 191 history variables differed one minute in, from a
+  last bit in the longwave heating. Every road now runs the one paired solve the tiles ran. Whole and tiled are the same
+  bytes in every history variable: that start for 6 h, and a 3 km HRRR start with the HRRR suite for 6 h. Tiled runs and
+  single domains from a configuration file are unchanged; the whole-domain WRF-input runs and nested trees named above
+  differ from 3.0.18's by that rounding. Only RTE-RRTMGP was affected: legacy RRTMG is unchanged. For those runs the
+  radiation call is also shorter: 136 ms in place of 172 by night and 371 in place of 408 by day (294 x 296 x 49, a 16
+  GB card of compute capability 12.0), at the same peak card memory. The tiled gate compared two runs that both lacked
+  the whole domain's radiation workspace, so it could not see this; it now gives the whole run that workspace, and has
+  rows for RUC and for MYNN with RUC. docs/public/TILES.md, "What was compared", lists the suites compared from a real
+  start.
+- **`[tiles]` claims the host memory the suite holds.** Every suite with a boundary layer and radiation was priced at
+  one figure (233.3 B/cell; 279.5 with MYNN or Noah-MP). Suites that hold more prepared their whole start and then
+  stopped with "store needs 1.18 GiB but budget_bytes is 1.14 GiB": P3 with RUC and a cumulus scheme, and MYJ with
+  Kain-Fritsch, at 294 x 296 x 49, and on larger domains Morrison and NSSL with Kain-Fritsch among others. The plan now
+  counts the suite's own arrays by name. `[devices]` counts CAM radiation's absorptivities, which it left out (224
+  B/cell at 49 levels), and the second name of K-epsilon's three transported scalars (12 B/cell).
+- **Tiles the host cannot hold are refused before anything is prepared.** `gpuwm run --met-em` and `--wrfinput` asked
+  the tile planner in the forecast stage, after the whole start was interpolated and written. They ask it first, also
+  for the tiles a run falls back to when the card cannot hold it whole, and the refusal names the store's size and what
+  the host may pin. `gpuwm run CONFIG` and `gpuwm go` asked before the download already.
+- Pleim-Xiu land (`sf_surface_physics = 7`) from a forcing source or met_em files is refused before the download, with
+  the way to run it. It starts only from a WRF input file, and the other starts stopped in the soil step of preparation.
+- **CAMMGMP (`mp_physics = 11`), Morrison with CESM aerosols (`40`) and NTU (`56`) no longer heat the air on every step
+  under moist theta.** With `use_theta_m = 1`, 2.9.12 to 3.0.18 handed the three schemes moist theta as dry theta and
+  counted the difference as heating. On a 3 km Great Lakes start with no cloud (294 x 296 x 49) the lowest level warmed
+  3.5 K in the first minute, with CAMMGMP and with NTU, and the air beside the boundary lost 2 to 4 hPa. Scheme 40 has
+  the same fault by the code and by a one-column test; no forecast was run to measure it. **Forecasts made with any of
+  the three and moist theta should be run again.** Moist theta is what `gpuwm run --met-em`, `gpuwm run --wrfinput` and
+  `gpuwm import-namelist` take from a WRF 4 namelist that leaves `use_theta_m` out, and what a hand-written
+  `use_theta_m = 1` sets. A configuration written by hand without the key is dry and was right.
+- Under `use_theta_m = 1` the same releases also gave moist theta, about 3 K too warm at 10 g/kg of vapour, to: radar
+  latent heating and latent heat nudging (which also lost the step's vapour change), observation nudging
+  (`obs_nudge_opt = 1`), surface analysis nudging (`grid_sfdda`), the `.TH` profiles of station output (`tslist`) and
+  the surface temperature behind assimilated surface pressure. All take dry theta now, as WRF does.
+- An analysis put into a forecast that carries moist theta (`gpuwm run --wrfinput` with an analysis bundle and a WRF 4
+  namelist) moves dry theta by the analysis's own increment, at once or over the window. Its dry increments were added
+  to moist theta, so each g/kg of vapour added also cooled the air 0.48 K. While a window ran, the physics' theta rate
+  also lost its moist conversion. Vapour perturbations of such a state no longer move its temperature.
+- `gpuwm-prepared-tree-forecast` refuses `ARWEN_PLUS=1` by name, as the other doors do. It turned the switch on and did
+  not check the run against what the fused kernels hold (one domain, dry theta).
+- The mean sea-level pressure of `mean_diag` and the `T` and `THM` of trajectories took the model's theta perturbation
+  as if its base were 300 K. It is 300 K on a WRF input start; on met_em and GRIB starts it is a profile (about 290 K at
+  the ground), so both were off by the difference. They add the run's own base.
+- CAMMGMP (`mp_physics = 11`) and UW shallow convection (`shcu_physics = 2`) read the selected boundary layer's own TKE.
+  With GBM (`bl_pbl_physics = 12`) they stopped at the first step, and with QNSE (4) and K-epsilon (17) they read zero.
+- `[tiles]` runs Betts-Miller-Janjic (`cu_physics = 2`). A tile could not rebuild the scheme's adapter, so
+  such a run prepared its whole start and stopped at the first tile.
+- A contour label with a decimal reads right; 142.5 read "142:5".
+- With `--quivers` and `--curved-quivers`, an arrow that would touch another is left out.
+- Native-mesh difference maps (`meshdiff:`) are filled from the colours of their bar under every plot style.
+- The bar of run-difference, mesh-difference and native-mesh maps is pointed at an end that a value on the map lies
+  past, in the colour such a value is drawn in. A mesh map cut with bounds takes its range from the cells it shows, and
+  a mesh difference prints its largest difference. `meshdiff:FIELD@R` runs the bar from -R to R as given; it rounded R
+  up to 1, 2 or 5. A row of `--diff-table` with `"fixed": true` keeps its bar in every frame.
+- A run-difference map of a frame between whole hours takes its bar and its title from the difference table, as a
+  whole-hour frame does.
+- A map of a variable by its name reads in plain units: values from 0.01 to 10,000 are not scaled, and a pressure stored
+  in Pa is drawn in hPa.
+- `gpuwm downscale` takes `--lake-state` and `--lake-state-path`, as `gpuwm run` and `gpuwm go` do, prints the choice
+  at review and records it in `report.json`. A child binds its lakes at its own start and had no way to keep its
+  parent's. `--restart` no longer fetches a lake analysis the checkpoint then overwrites.
+- **A gfs_v17 start no longer warms frozen soil by kelvins in its first hour.** The start kept the analysis's liquid
+  soil water, which GFS v16's Noah computes with Koren's supercooled-water form and which holds more liquid in frozen
+  soil than Noah-MP's own limit (iopt_frz 1). Noah-MP's first step froze the excess, and its latent heat warmed the
+  soil toward 0 C: on the 60 km globe from GFS 16 Dec 2026 12Z, 5,676 snow-covered cells' top layer warmed by 5 K or
+  more in hour 1 (mean 261.5 to 267.8 K) and the 1 m layer by up to 7 K, while their skin stayed at 250.6 K.  The
+  start now splits each layer's water by Noah-MP's rule at the analysed temperature, keeping temperature and total
+  water. `GPUWM_GFS_V17_SOIL_LIQUID=source`, and strict numerics, keep the analysis's own split, as ccpp's cold
+  start does; under `GPUWM_GFS_V17_NOAHMP_OPTIONS=FRZ=2` (Koren's form) frozen soil keeps the analysis's liquid.
+  docs/gfs-v17.md.
+- `gpuwm sim --restart` on a prepared tree resumes from a checkpoint written after a nest was born. It was refused as a
+  partial domain set (`expected [1], found [1, 2]`). A born split nest still refuses by name.
+- A `gpuwm run` checkpoint that will not resume says what moved. The case-file route stored only its experiment
+  fingerprint's digest, so its refusal read "experiment fingerprint mismatch". Its checkpoints now carry the named
+  components the prepared routes store (`experiment_identity`, `input_catalog`), and the refusal names the component,
+  then each setting by domain and key or each input file by its catalog name and digest. The digest is unchanged, so
+  earlier checkpoints resume as before. A checkpoint written by this release may also resume with an output-only
+  diagnostic switch changed, as the restart contract and the prepared routes allow; the case route refused that.
+- The experimental `gpuwm run --edge-hold` takes a WRF input whose cloud, rain, ice, snow or graupel cross the edge. The
+  first boundary record gpuwm writes for a carried hydrometeor now equals the start at the boundary rows, so the run is
+  no longer refused with a line such as "QRAIN north ... 1 of 73500 points differ" (a 300 x 264 x 49 HRRR start of 6 May
+  2024 21Z). The start file and the later records are unchanged.
+- `dfi_opt = 2` (DDFI) and `3` (TDFI) take `moist_adv_dfi_opt = 1`, the positive-definite moisture transport, which
+  they refused. `moist_adv_dfi_opt = 2` (monotonic) stays refused by name. docs/public/PHYSICS.md,
+  "Digital-filter initialization".
+- **A run with lake columns writes finite lake history outside the lakes.** `T_LAKE_SFC` and `T_GRND2D` were NaN at
+  every cell outside a lake in every history frame (60,414 of 67,160 cells of a 292 x 230 HRRR-route frame), so
+  `T_GRND2D` differed from WRF's and every finite-value check on the history failed. `T_GRND2D` now holds WRF's value
+  there (0: WRF's lake model writes only lake cells, and WRF and real.exe start the array at 0). `T_LAKE_SFC`, which
+  has no WRF counterpart, holds its declared `missing_value` (9.96921e36, NetCDF's default float fill), which
+  netCDF4, xarray and the Rust readers mask.
+- **HRRR cycles before 23 Aug 2016 (HRRR version 1) can be fetched.** `gpuwm fetch --source hrrr --cycle
+  2016-01-01T00` refused in both modes: `--mode idx-subset` with "index line 614 has 5 colon-delimited fields,
+  expected at least 6" (every index line of that era has an empty forecast field, which the strict check stripped
+  with the trailing colon), and by default with "150 of 765 --var-pattern selectors matched no index record" (the
+  cloud, ice and rain numbers QNC, QNI and QNR, which version 1 never published). The strict check now removes only
+  the one closing colon, and a start from a cycle before 2016-08-23 14Z asks for no numbers and says so, as WRF
+  started from that cycle would have none.
+- `--transport ncei-0p5` and `ncei-1p0` declare only the GFS cycles NCEI keeps online (its trees listed 18 Dec 2026):
+  0.5 degree from 2019-08-01 to 2020-05-15 (NCEI's historical tree, now a door), 2022-11-11 to 2023-11-26 and from
+  2025-12-13; 1.0 degree from 2019-05-16 to 2020-05-15 and 2022-11-11 to 2023-11-29. They said 2006 and 2005 on, so a
+  2012 or 2024 start was asked of NCEI, reported missing for every lead and offered NCEI as another door. Such a start
+  is now refused before any host is asked, with the doors that hold it (GDEX from 2015-01-15, ERA5). The GFS
+  calendar starts at 2015-01-15.
+- NEXRAD Level-II volumes from before 2009 decode. They carry the legacy Message 1 radial, which `rw_nexrad` stepped
+  over, so every volume from 1991 through 2008 was refused as "no Message-31 radial" and could not be drawn, packed or
+  gridded (KTLX, 3 May 1999). The decoder now reads Message 1 (reflectivity, velocity and width, one-degree radials),
+  and `rw_nexrad list` lists those years. The antenna height comes from the site table.
+- The radar check no longer scores the sea far from a radar as observed clear air. MRMS writes no echo out to
+  460 km from a radar, where its lowest beam is above a shallow shower, and the composite-reflectivity check
+  counted every such cell as an observation. The check now asks `rw_mrms decode --radar-range-km 230`, which
+  masks cells farther than 230 km from every operational WSR-88D. On a 12 h Hawaii forecast (399 x 319 cells at
+  3 km, 2026-12-01 12Z to 2 December 00Z) 46,068 cells an hour are scored in place of 104,567; they hold 95 % of
+  the observed 20 dBZ cells.  The check's maps draw the edge of the observed area as a dashed
+  line on every panel, with its share of the domain, so echo the radars cannot judge is not read as a miss.
+- `gpuwm verify-ensemble` fetches outlast a line that resets connections: each request is tried seven times,
+  2, 4, 8, 16, 32 and 64 s apart (about two minutes), where four tries 12 s apart gave up. A 404 is
+  still a missing file at once.
+- `gpuwm verify-ensemble` keeps each fetched baseline hour, and each MRMS and GLM hour, by valid hour instead of by
+  the whole window, so a rerun over more hours or from another start reads the hours it already has and fetches only
+  the rest.  Scores are unchanged.
+- **The observation panel of a comparison sheet names the observation and its own time.** `rw_wrfbatch --cf ...
+  --observation` titled the observation panel with the caller's row title, so a woof-nam sheet read "MRMS | refc |
+  Composite reflectivity  init 2024-05-21 00Z  valid 2024-05-21 12Z (+12h)": the model's start and lead over the
+  radar. It now reads "MRMS | refc | Composite reflectivity  observed 2024-05-21 12:00Z", the quantity's plain name
+  from the built-in table and the observation's own valid time, and its subtitle names that time; the model panel
+  keeps the caller's line. The receipt records each panel's title (`titles`).
+- Maps of rain, snow and other fields that leave low values blank show the globe's edge.
+- Ensemble maps of lightning threat 1 and 2 use the lightning colours, scale and titles of threat 3. They were drawn on
+  a 0 to 100 scale, on which threat 1 showed nothing. Threat 3's maps are unchanged.
+- Hub-height wind maps name the model that made the run; they said "WRF" on every run.
+- The cloud levels sheet of a run that wrote no cloud fraction says "cloud water or ice: yes/no" once, in its title, and
+  names its panels "Low cloud", "Middle cloud" and "High cloud"; each panel carried the whole phrase and the middle one
+  ran to two lines. A sheet with cloud fractions is unchanged.
+- State and province lines are drawn where they lie at least 6 pixels apart on the map as drawn, judged in 8 x 8 tiles:
+  a continental view of Europe on a small panel was buried under every country's departement, province and county
+  lines. Full-size CONUS and single-country maps draw every line as before; coasts, lakes, national borders and
+  counties are untouched.
+- gfs_v17 in fast mode above 64 levels keeps its scratch memory between steps when the card has room for it, instead of
+  freeing and allocating it every step: 10.0 s a forecast hour against 10.6 on the 60 km globe at 127 levels (one 96 GB
+  compute 12.0 card, hours 2 to 3 of a 3 h run), with every output variable the same bytes.
+- The MCP server page (`docs/mcp-server.md`) ships in the source distribution, and its example configuration is
+  `examples/mcp/project.mcp.json`. Developer run scripts and notes that named home machines and private folders are
+  kept out of the public tree (RELEASE-EXCLUDE.txt).
+- The Grell-Freitas cumulus scheme's first run uses the kernel image the wheels ship for it. The loader refused that
+  image because the scheme's source names two C++ headers behind a switch no forecast sets, so every first run with it
+  compiled the kernel. With an empty kernel cache, a one-hour 3 km HRRR run (200 x 160 x 49, WDM6 with Grell-Freitas,
+  24 GB compute 8.9 card) reached its first step after 23 and 24 s, against 165 and 207 s with 3.0.18, two runs each.
+- The wheels no longer carry kernel images that nothing in gpuwm asks for: 522 rows of two packs were built from kernel
+  sources that have changed since, so no run could use them. The packs a run downloads at its first use now hold the
+  schemes that compiled there in 3.0.17 and 3.0.18: WDM6, WDM7, UDM, RCON, ISHMAEL, Deng, GRIMS, NSCV shallow
+  convection and the fractional sea ice, University of Arizona snow and mosaic forms of Noah. A test names any image in
+  the wheels whose source this version cannot compose (docs/kernel_packs.md).
+
 ## 3.0.18 (2026-12-19)
 
 New:
@@ -180,8 +404,12 @@ Fixed:
   request at the request NVRTC is given, and binds its shipped kernel images to the NVRTC build instead of the CuPy
   release, so one pack serves CuPy 14.2 and 14.3. `gpuwm doctor` names an install whose kernel compiler it cannot name
   (`kernel compiler identity`).
-- A first run on a compute 12.0 card compiles nothing again: 3.0.17's first-run images held the 3.0.16 Thompson
-  module, so every first run compiled its new source once (12-25 s on a 32 GB compute 12.0 card).
+- A first run on a compute 12.0 card compiles nothing again where the first-run images cover it: the `gpuwm domain`
+  default suite on a 3 km domain started from HRRR, GFS or a WRF input file, on the domain sizes the images were
+  recorded at (150 x 150, 200 x 160 and 518 x 380 columns, 49 levels; another size compiles the few kernels built for a
+  column count). 3.0.17's first-run images held the 3.0.16 Thompson module, so every first run compiled its new source
+  once (12-25 s on a 32 GB compute 12.0 card). A scheme without an image, UDM, WDM6, WDM7 and RCON among them, compiles
+  at its first use, as in 3.0.17.
 - A run's kernel compiles stay inside half of the host memory free when they start. The pool planned 1 GB a worker,
   but the largest kernels take up to 4,312 MiB, so a first run on many cores could run out. Large kernels now take
   turns, and a compile process that dies no longer ends the forecast. `GPUWM_KERNEL_PLAN_MEMORY_MIB` lowers the limit.
@@ -3981,7 +4209,7 @@ Fixed:
 - A 2.6.5 checkpoint cannot be resumed by 2.7.0. The restart identity compares the run configuration key by key and 2.7.0 added thirteen fields (eta_levels and the twelve adaptive-time-step controls), and the member inventory now requires fields/ustm on every MM5 surface-layer run and held/gf_rthblten plus held/gf_rqvblten on every Grell-Freitas and New Tiedtke run. 2.7.0 writes restart format 6. Format-5 checkpoints, including earlier 2.7.0 previews, are refused with a compatibility explanation. Start a fresh run from the original configuration and inputs; checkpoint migration is not included in this release.
 - Preparation rebuilds a prepared cache written by 2.6.5 for a native-HRRR or other condensate-carrying source, because this release prepares those sources differently; the superseded output is preserved.
 - A namelist that omits input_from_file, or gives it a short per-domain column, keeps WRF's Registry default of .true. for the omitted entries on import-namelist, run --wrfinput and run --met-em. Explicit values retain their normal validation.
-- use_theta_m = 1 in an imported namelist is no longer refused on the met_em and wrfinput doors. It is emitted as 0 because those doors construct the dry-theta state themselves. The import report explicitly identifies this as a reasoned substitution, without claiming equivalence to WRF's moist-theta integration.
+- use_theta_m = 1 in an imported namelist is no longer refused on the met_em and wrfinput doors. 2.7.0 to 2.9.11 emitted it as 0, because those doors constructed the dry-theta state themselves, and the import report named this as a reasoned substitution, without claiming equivalence to WRF's moist-theta integration. 2.9.12 and later keep the 1 and carry moist theta.
 
 ## 2.6.5 (2026-09-02)
 

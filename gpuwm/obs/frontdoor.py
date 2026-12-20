@@ -225,7 +225,7 @@ MRMS = FrontDoor(
     abi_marker=(
         "gpuwm-obs.mrms-fetch.v1\tproduct\twindow\tbucket\tfiles\tbytes\t"
         "sha256\tgpuwm-obs.obs-grid.v1\tcomposite_reflectivity\tdBZ\t"
-        "precipitation_accumulation\tmm\taccumulation_seconds"),
+        "precipitation_accumulation\tmm\taccumulation_seconds\tradar_range_km"),
 )
 
 #: The Stage-IV precipitation front door.

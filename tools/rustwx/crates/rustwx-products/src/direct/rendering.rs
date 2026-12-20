@@ -112,6 +112,7 @@ pub(crate) fn empty_note_for_recipe(recipe: &PlotRecipe, selector: FieldSelector
         CanonicalField::SnowfallLiquidEquivalent | CanonicalField::SnowLiquidAccumulation => {
             return Some("No snowfall accumulated in this window".into());
         }
+        CanonicalField::SnowDepth => return Some("No snow on the ground".into()),
         CanonicalField::IcePelletsAccumulation => return Some("No sleet since the start".into()),
         CanonicalField::FreezingRainAccumulation => return Some("No freezing rain since the start".into()),
         CanonicalField::RainAccumulation => return Some("No rain (above freezing) since the start".into()),

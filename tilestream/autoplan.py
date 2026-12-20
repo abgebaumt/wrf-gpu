@@ -229,6 +229,7 @@ that configured ``host_budget_bytes`` precisely to say what the budget was.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import os
 import sys
 from typing import Any, NamedTuple, Sequence
@@ -663,6 +664,45 @@ def output_carrier_bytes_per_cell(cfg) -> float:
     return carried / cells if carried and cells else 0.0
 
 
+@lru_cache(maxsize=64)
+def _itemized_store_bytes(cfg) -> int:
+    from math import prod
+    from gpuwm.core.device_inventory import state_array_shapes
+    from gpuwm.core.devices_memory import inventory_shapes
+    from gpuwm.core.output_diagnostics import PERSISTENT
+    from gpuwm.core.physics_inventory import terrain_drag_array_shapes
+    from gpuwm.state_serialization_contract import (
+        STATE_DERIVED_SETUP_ARRAYS, STATE_SETUP_ARRAYS)
+    state = state_array_shapes(cfg)
+    output = {f"scratch/{slot}" for slot in PERSISTENT}
+    shapes = {key: shape for key, shape in inventory_shapes(cfg).items()
+              if key not in output}
+    # The acoustic omega a tile hands to the next one, and the geography the
+    # store keeps beside its carriers.
+    for name in ("ww_pp", *STATE_SETUP_ARRAYS, *STATE_DERIVED_SETUP_ARRAYS):
+        if len(state.get(name, ())) >= 2:
+            shapes[f"state/{name}"] = state[name]
+    shapes.update(terrain_drag_array_shapes(cfg))
+    return 4 * sum(prod(shape) for shape in shapes.values())
+
+
+def itemized_store_bytes(cfg) -> int:
+    """Host bytes one whole-domain store of ``cfg`` holds, counted by name.
+
+    The carriers of :func:`gpuwm.core.devices_memory.inventory_shapes`, the
+    acoustic omega and the geography. The operational output carriers are
+    :func:`output_carrier_bytes_per_cell`'s, and are left to it.
+
+    Breakage this prevents: the ladder of measured rungs has one store price
+    for every suite with a boundary layer and radiation, 233.3 B/cell, and
+    the dearest suites hold more. P3 with RUC needs 289 and MYJ with
+    Kain-Fritsch 297, so ``[tiles]`` stopped both after preparation with
+    "store needs 1.18 GiB but budget_bytes is 1.14 GiB" (294 x 296 x 49,
+    2026-12-20).
+    """
+    return _itemized_store_bytes(cfg)
+
+
 def footprint_for(cfg, *, rung: str | None = None, radiation_context=None,
                   follower_slots=()) -> Footprint:
     """The :class:`Footprint` to plan ``cfg`` with."""
@@ -672,6 +712,14 @@ def footprint_for(cfg, *, rung: str | None = None, radiation_context=None,
     from dataclasses import replace
     from gpuwm.core.cfl_inventory import WRF_CFL_BYTES, wrf_cfl_recording_requested
     fp = FOOTPRINTS[key]
+    cells = int(cfg.nx) * int(cfg.ny) * int(cfg.nz)
+    if rung is None and cells > 0:
+        # A rung's store figure is one suite's. Never price a store under
+        # what this suite's own arrays add up to.
+        itemized = itemized_store_bytes(cfg) / cells
+        if itemized > fp.store_bytes_per_cell:
+            fp = replace(fp, store_bytes_per_cell=itemized,
+                         source=fp.source + "; store itemized by carrier")
     if follower_slots:
         # One independent FP32 horizontal window in each tile buffer and in
         # the canonical full-domain store. Window cells include nz; tracker

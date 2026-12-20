@@ -7161,6 +7161,105 @@ def _install_bound_writer(header) -> str | None:
             else None)
 
 
+#: How many differences of one kind a refusal names before "and N more".
+_NAMED_DIFFERENCE_LIMIT = 6
+_NO_VALUE = object()
+
+
+def _short(value) -> str:
+    if value is _NO_VALUE:
+        return "absent"
+    text = json.dumps(value, sort_keys=True, default=str)
+    return text if len(text) <= 40 else text[:37] + "..."
+
+
+def _leaf_differences(before, after, path=""):
+    """``(path, before, after)`` for each leaf two identity payloads differ in."""
+
+    if isinstance(before, Mapping) and isinstance(after, Mapping):
+        for key in sorted(set(before) | set(after), key=str):
+            yield from _leaf_differences(
+                before.get(key, _NO_VALUE), after.get(key, _NO_VALUE),
+                f"{path}.{key}" if path else str(key))
+    elif (isinstance(before, list) and isinstance(after, list)
+            and len(before) == len(after)):
+        for index, (one, two) in enumerate(zip(before, after)):
+            grid_id = one.get("grid_id") if isinstance(one, Mapping) else None
+            label = (f"d{grid_id:02d}" if isinstance(grid_id, int)
+                     else str(index))
+            yield from _leaf_differences(one, two, f"{path}[{label}]")
+    elif before != after:
+        yield path, before, after
+
+
+def _catalog_differences(before, after) -> list[str]:
+    """The input-catalog entries that differ, each file by its catalog name."""
+
+    def files(catalog):
+        entries = catalog.get("files") if isinstance(catalog, Mapping) else None
+        return {(str(entry.get("role")), str(entry.get("path"))): entry
+                for entry in (entries or ()) if isinstance(entry, Mapping)}
+
+    words = []
+    old, new = files(before), files(after)
+    for role, path in sorted(set(old) | set(new)):
+        one, two = old.get((role, path)), new.get((role, path))
+        if one is None:
+            words.append(f"{path} ({role}) is new")
+        elif two is None:
+            words.append(f"{path} ({role}) is gone")
+        elif one.get("sha256") != two.get("sha256"):
+            words.append(f"{path} ({role}) sha256 {str(one.get('sha256'))[:12]} "
+                         f"-> {str(two.get('sha256'))[:12]}")
+        elif one != two:
+            words.append(f"{path} ({role}) record "
+                         + ", ".join(sorted(key for key in set(one) | set(two)
+                                            if one.get(key) != two.get(key))))
+    for key in sorted((set(before) | set(after)) - {"files", "input_catalog_sha256"}):
+        if before.get(key, _NO_VALUE) != after.get(key, _NO_VALUE):
+            words.append(f"{key} {_short(before.get(key, _NO_VALUE))} -> "
+                         f"{_short(after.get(key, _NO_VALUE))}")
+    return words
+
+
+def _named_list(what: str, words: list[str]) -> str:
+    if not words:
+        return ""
+    shown = "; ".join(words[:_NAMED_DIFFERENCE_LIMIT])
+    more = len(words) - _NAMED_DIFFERENCE_LIMIT
+    return (f"  {what}: {shown}"
+            + (f"; and {more} more" if more > 0 else "") + ".")
+
+
+def _named_component_detail(stored, live, differing) -> str:
+    """WHAT moved inside the named components, for the refusal's first lines.
+
+    The component names say which part of a run's identity moved; this says
+    which setting or which input file.  Breakage it prevents: a resume
+    refused as "input_catalog differs" over a run that reads hundreds of
+    files, with nothing to say whether a forcing file, a packaged table or
+    a GEOG index was rewritten (the 4 Dec 2026 two-card ERA5 tree, whose
+    shared static cache was rewritten between its write and its resume).
+    """
+
+    try:
+        detail = ""
+        if "experiment_identity" in differing:
+            detail += _named_list("Settings that differ", [
+                f"{path} {_short(one)} -> {_short(two)}"
+                for path, one, two in _leaf_differences(
+                    stored.get("experiment_identity"),
+                    live.get("experiment_identity"))])
+        if ("input_catalog" in differing
+                and isinstance(stored.get("input_catalog"), Mapping)
+                and isinstance(live.get("input_catalog"), Mapping)):
+            detail += _named_list("Inputs that differ", _catalog_differences(
+                stored["input_catalog"], live["input_catalog"]))
+        return detail
+    except (AttributeError, TypeError, ValueError):
+        return ""  # this message runs inside a refusal: never a second failure
+
+
 def tree_fingerprint_mismatch_reason(gid: int, header, model) -> str:
     """Name what actually differs, and what a restart is allowed to change.
 
@@ -7197,6 +7296,7 @@ def tree_fingerprint_mismatch_reason(gid: int, header, model) -> str:
                 if stored.get(name, _moved_absent)
                 != live.get(name, _moved_absent))
             detail = (f"  These components differ: {', '.join(changed)}."
+                      + _named_component_detail(stored, live, changed)
                       if changed else
                       "  Every named component matches, so the digest "
                       "itself moved: the checkpoint predates this "
@@ -7227,8 +7327,9 @@ def tree_fingerprint_mismatch_reason(gid: int, header, model) -> str:
                 "matches; the checkpoint predates this restart-identity "
                 "format and must be rerun from the start)")
     named = ", ".join(differing)
+    detail = _named_component_detail(stored, live, differing)
     reason = (
-        f"{prefix}: {named} differ(s) from the checkpoint.  A restart "
+        f"{prefix}: {named} differ(s) from the checkpoint.{detail}  A restart "
         "may change the forecast length, the output/restart cadence, "
         "each domain's history window (history_begin_s, history_end_s) "
         "and the output-only diagnostic switches "

@@ -46,8 +46,11 @@ def test_shared_loader_is_pinned_after_qualified_port_merges():
     # Re-pinned for 3.0.18: the loader builds vert_interp's opt-in ground-floor tier and, above 256 levels, the column
     # arrays in a device workspace; a run that asks for neither compiles the same text, and the legacy word replays read
     # 0 differing words between af085969d8 and 55ceebf568 in all three families (source-extension.json).
+    # Re-pinned for 3.0.19: the loader builds the positive-definite advection unit's backward (dt < 0) tier in memory
+    # (cc4f8e254a); the legacy word replays read 0 differing words between 55ceebf568 and b333ab0387 in all three
+    # families (source-extension.json).
     root = Path(__file__).resolve().parents[1]
-    assert hashlib.sha256((root / "gpuwm/core/kernels/__init__.py").read_bytes()).hexdigest() == "2dbf5ed497e0bb16beb08ca3fc8e76982a335152dc5cbb4dd92d1f01c57c6472"
+    assert hashlib.sha256((root / "gpuwm/core/kernels/__init__.py").read_bytes()).hexdigest() == "d8768a6eec1586eddc64caa05dbcb5b44f4108d557f04efb176c765f9b8b541a"
 
 
 def test_fast_transcendentals_leave_the_strict_replay_image_unchanged(monkeypatch):

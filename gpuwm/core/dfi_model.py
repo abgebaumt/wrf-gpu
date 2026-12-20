@@ -81,6 +81,7 @@ class DfiPhysicsInitialization:
         # Reuse declared radiation geometry; the clock remains relative
         # to the original analysis, so solar time is not frozen/reset.
         inputs['cumulus'] = None
+        inputs['lake_state_carried'] = True
         self.restore_base(cfg)
         state.domain_start_offset = float(epoch)
         state._dfi_physics_epoch = float(epoch)

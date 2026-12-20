@@ -1565,6 +1565,18 @@
                 "format": "grib2",
                 "discipline": 0,
                 "category": 1,
+                "parameter": 254,
+                "level_type": 1,
+                "center": 98,
+                "subcenter": 0,
+                "master_table_version": 34,
+                "local_table_version": 1,
+                "scale": 1000.0
+              },
+              {
+                "format": "grib2",
+                "discipline": 0,
+                "category": 1,
                 "parameter": 60,
                 "level_type": 1
               }

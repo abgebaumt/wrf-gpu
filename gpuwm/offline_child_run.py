@@ -1587,6 +1587,9 @@ def _initialize_child_physics(child, cfg, initial, surface, start_time, *,
         snow=fields["SNOW"],
         snow_depth=fields.get("SNOWH", np.zeros_like(fields["SNOW"])),
         pblh=fields.get("PBLH", 0.0),
+        # The parent's running land state, not a source's: lake ice the parent
+        # ran keeps the skin and the column it had reached.
+        lake_state_carried=True,
         radiation=radiation, radiation_start_time=start_time,
         radiation_latitude=lat, radiation_longitude=lon,
         **gsfc_setup,
@@ -3339,9 +3342,11 @@ def _run(args: argparse.Namespace,
             max_boundary_interval_seconds=max(args.max_boundary_interval_seconds,
                                               getattr(args, "history_interval_seconds", 0)),
             physics_binding=binding)
-    from gpuwm.offline_child import child_edge_config, serve_child_edge
+    from gpuwm.offline_child import child_edge_config, child_lake_config, serve_child_edge
     cfg = child_edge_config(cfg, args.child_config, contract.interval_seconds,
                             edge_hold=getattr(args, "edge_hold", None))
+    cfg = child_lake_config(cfg, lake_state=getattr(args, "lake_state", None),
+                            lake_state_path=getattr(args, "lake_state_path", None))
     parent_file_receipts = [
         _file_receipt(frame.path) for frame in contract.frames]
     dims = contract.frames[0].dimensions
@@ -3759,19 +3764,22 @@ def _run(args: argparse.Namespace,
         gsfc_grid = (geography.grid if geography is not None else
                      child_projected_grid(contract.frames[0].path, placement)[0])
         gsfc_setup["radiation_center_lat"] = float(gsfc_grid.cen_lat)
-    driver = _initialize_child_physics(child, cfg, initial, surface,
-                                       initial.valid_time,
-                                       **gsfc_setup,
-                                       **({"mosaic_landuse": mosaic_landuse}
-                                          if mosaic_landuse is not None
-                                          else {}),
-                                       **({"terrain_drag_static": land_geography.fields}
-                                          if land_geography is not None and
-                                          (cfg.topo_wind or cfg.gwd_opt
-                                           or cfg.mosaic_lu or cfg.mosaic_soil
-                                           or cfg.sf_lake_physics
-                                           or cfg.usemonalb
-                                           or cfg.rdlai2d) else {}))
+    from gpuwm.ingest.lake_state import lakes_restored_from
+    # A restart restores its lakes over this driver, so it asks for no analysis.
+    with lakes_restored_from(None if child_restart is None else "the checkpoint"):
+        driver = _initialize_child_physics(child, cfg, initial, surface,
+                                           initial.valid_time,
+                                           **gsfc_setup,
+                                           **({"mosaic_landuse": mosaic_landuse}
+                                              if mosaic_landuse is not None
+                                              else {}),
+                                           **({"terrain_drag_static": land_geography.fields}
+                                              if land_geography is not None and
+                                              (cfg.topo_wind or cfg.gwd_opt
+                                               or cfg.mosaic_lu or cfg.mosaic_soil
+                                               or cfg.sf_lake_physics
+                                               or cfg.usemonalb
+                                               or cfg.rdlai2d) else {}))
     ozone_routing = _child_ozone_routing(driver)
     # A WARM START (gpuwm.offline_child_warm): an earlier child of this one,
     # at a nearby placement, carries what it integrated over the ground both
@@ -3813,6 +3821,8 @@ def _run(args: argparse.Namespace,
                 f"child: {error}.  The child's boundary tables are part of "
                 "that setup, so a parent file that changed since the child "
                 "stopped is refused here too") from None
+        from gpuwm.ingest.lake_state import mark_restored
+        mark_restored([driver], checkpoint=child_restart.path)
         seek_child_clock(clock, child_restart.step)
         if (clock.ticks != child_restart.step * clock.spec.step_ticks
                 or float(child.elapsed_seconds) != float(clock.elapsed_seconds)):
@@ -4321,6 +4331,8 @@ def _run(args: argparse.Namespace,
         report["restart"] = dict(
             child_restart.receipt(),
             frames_kept=[str(path) for path in restart_frames])
+    if getattr(driver, "lake_initialization_receipt", None) is not None:
+        report["lake_initialization"] = dict(driver.lake_initialization_receipt)
     _publish_report(report, outdir)
     _log("complete", **report)
     return report

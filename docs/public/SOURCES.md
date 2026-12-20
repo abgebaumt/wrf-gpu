@@ -144,6 +144,49 @@ cells outside the target on every side for the interpolation stencil, the
 surface-fallback halo and the donor search, so it refuses domains that the
 bare grid rectangle would accept.
 
+## Snow and sea ice at the start
+
+A start takes the snow on the ground and the sea ice its source publishes. Where the US
+snow analysis (SNODAS) reaches, it has the last word on the snow.
+
+| source | snow on the ground | sea ice |
+|---|---|---|
+| GFS, HRRR, HRRR Alaska, RAP, RRFS, REFS, NAM, HRDPS, ICON-D2, ICON global | its own water and depth | its own |
+| GDAS, GEFS (current and version 11) | its own water and depth | its own |
+| GEFS reforecast | its own water | NCEP Reanalysis 1, the day of the start |
+| ECMWF IFS and ensemble, open data | its own water from 20 Nov 2025 12Z and its own density from 11 Feb 2026 12Z; before November 2025, the GFS analysis's water | the GFS analysis's |
+| AIFS | the GFS analysis's water | the GFS analysis's |
+| AIGFS, AIGEFS | the GDAS analysis's water and depth | the GDAS analysis's |
+| ERA5 | its own water | its own |
+| GDPS, RDPS | its own depth | its own |
+| ICON-EU | its own water and depth | none |
+| NARR | its own water and depth | none |
+| 20CRv3, ensemble-mean NetCDF (`20crv3-cf`) | its own water | its own |
+| 20CRv3, member files (`20crv3`) | none read | its own |
+
+NCEP's global files (GFS, GDAS, GEFS and its reforecast) publish too little snow water, and WPS doubles it. So does every
+start that reads it or borrows it: AIFS, AIGFS, AIGEFS, HAFS, older IFS cycles and Earth-2 starts on GFS land too. Against
+SNODAS over the US at 06Z, means over the points with more than 1 mm:
+
+| file | days, points | SNODAS | as published | error as published | error doubled |
+|---|---|---|---|---|---|
+| GFS and GDAS analysis | 10 days of 2024 to 2026, 41,900 | 64.6 mm | 15.0 mm | 51.3 mm | 45.8 mm |
+| GEFS control | the same 10 days, 10,779 | 66.5 mm | 15.4 mm | 52.4 mm | 46.0 mm |
+| GEFS version 11 control | 5 days of 2019 and 2020, 2,126 | 96.5 mm | 21.0 mm | 77.0 mm | 63.3 mm |
+| GEFS reforecast, 6 h | 5 days of 2018 and 2019, 31,567 | 85.4 mm | 17.6 mm | 70.2 mm | 61.2 mm |
+
+The errors are mean absolute ones. A depth that such a file gives is kept, so the snow lies at about 210 kg/m3 on average from
+GDAS and 270 from GEFS. `[ingest] gfs_snow_convention = "raw"` keeps the published water on every one of these routes.
+`gpuwm source-intermediate` writes the water as published.
+
+Where a source gives water and no depth, the depth is the water at 200 kg/m3, as real.exe has it. GDAS, GEFS,
+the reforecast, the ECMWF and AI sources and 20CRv3 place their snow by height on warm ground, so that one glacier point
+does not spread snow over the valleys round it. Between points with and without snow a cell keeps the averaged snow only as
+far as its height allows: none at or below the highest bare point, all of it from the lowest snowy point up.
+
+A start whose source has no snow or no sea ice says so in its first lines (`warning: snow: the ground begins bare`,
+`warning: sea ice: the sea begins without ice`).
+
 ## Which sources `gpuwm fetch` downloads
 
 Every row in the table above except `era5-l137` and `20crv3` (see

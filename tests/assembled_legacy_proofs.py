@@ -3,7 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 
-SOURCE_EXTENSION_SHA = 'ef479b16fba59c48117cda8f15b7fb68930df4e812c62bf053abac289c7ddc8a'
+SOURCE_EXTENSION_SHA = '09e34da3b74407399595da2a9f364f3e3b79ce8cbfdfbd0f6bae7ce8c8e67900'
 DIFFUSION_CACHE_EXTENSION_SHA = "071484224b066b7ed3084585a1db2adc25043c9c09797bf85ed1b71c8e4f736c"
 
 PROOF_SHAS = {
@@ -288,7 +288,14 @@ def _source_extension(root, name, before, after, schema=None):
         # (833e166e5b) moved the loader and acoustic.py, and CuPy 14.3 support (6debea146c) moved nvrtc_ptx_cache.py:
         # base af085969d8 (the tip of the previous seal) against 55ceebf568, compute 12.0 card, NVRTC 13.4, GPUWM_NUMERICS=strict, zero differing words in all
         # three families; both re-earned as moved sources; no pin changes. Previously 745ad008de.
-        assert replay["base"] == "af085969d8ede2574060c921b5e2d1a38fae33ba"
+        # Re-measured for 3.0.19 after the backward positive-definite advection tier (cc4f8e254a) moved the loader: base
+        # 55ceebf568 (the tip of the previous seal) against b333ab0387, compute 12.0 card, NVRTC 13.4,
+        # GPUWM_NUMERICS=strict, zero differing words in all three families; no pin changes. Previously af085969d8.
+        # Re-measured for 3.0.19 after 15b9d3fb4c let dycore.step take a forcing window that holds no physics rates under
+        # use_theta_m: base b333ab0387 (the tip of the previous seal) against cdd00f176d, compute 12.0 card, NVRTC 13.4,
+        # GPUWM_NUMERICS=strict, zero differing words in all three families; dycore.py re-earned as a moved source; no pin
+        # changes. Previously 55ceebf568.
+        assert replay["base"] == "b333ab0387aff0013b2ff71d107b15be634e1139"
         assert replay["measurements"] == measured["measurements"]
         assert replay["numerics"] == "strict"
         assert replay["generator"] == "tools/assembled_legacy_replay.py"

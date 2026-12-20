@@ -17,8 +17,10 @@ ArWen used to have nothing to say.
 `[tiles]` turns on the out-of-core mode: **the whole domain lives in
 pinned host RAM and one tile of it at a time is cycled through the GPU**.
 The forecast is not an approximation of the resident one — it is bit-exact
-against it, carrier by carrier, at every physics rung, on a real Lambert
-projection with real terrain and specified lateral boundaries.
+against it, carrier by carrier, at every physics rung of the gate, on a real
+Lambert projection with real terrain and specified lateral boundaries.
+[What was compared](#what-was-compared) lists the suites whose whole and tiled
+forecasts were run from a real start and compared.
 
 That holds when both start from the same preparation. Preparation on the
 CPU and on the card give slightly different start states (about 5e-4 K in
@@ -96,10 +98,12 @@ That combination is a refusal naming the key. To pin a tiling, say
 ## What it does not change
 
 * **The answer.**  A streamed domain and a resident one produce identical
-  bytes.  Held by `tilestream/test_gate.py` (51 physics cases, 14 rungs, every
+  bytes.  Held by `tilestream/test_gate.py` (57 physics cases, 16 rungs, every
   negative control), `tilestream/test_join.py` (a real forecast
   configuration, 229 carriers), `tests/test_tiled_first_step_gpu.py` (each
-  P3 scheme from a run's first step, and its first history frame) and
+  P3 scheme, and RUC and MYNN with either radiation, from a run's first step,
+  and its first history frame), `tools/tiles_door_legs.py` `LEG=C` (RUC and MYNN
+  through `gpuwm run --met-em`, whole and tiled) and
   `tests/test_tiled_hail_size_gpu.py` (Thompson graupel-hail, `mp_physics = 38`:
   its three hail-size rows, `GRAUPEL_MVD`, `GRAUPEL_MVD_MAX` and
   `GRAUPEL_DENSITY`, carried by the tiles and published as a resident run
@@ -122,6 +126,36 @@ That combination is a refusal naming the key. To pin a tiling, say
   HRRR-started Noah-MP run streamed in 96 x 96 tiles writes the resident
   run's history, every field the same bytes at 1, 2 and 3 h, before this
   fix and after it.
+
+## What was compared
+
+Each row is one real start run twice, whole and with `--tiles on`, on one card, and every variable of every history frame compared
+byte for byte.  All are 3 km with 49 levels.  Nothing differed in any of them.
+
+| door | start | suite | length |
+|------|-------|-------|--------|
+| `gpuwm run --met-em` | Great Lakes, 15 Feb 2014 00Z, ERA5, 294 x 296 | Thompson (8), MYNN, RUC, RTE-RRTMGP | 6 h, 7 frames |
+| `gpuwm go` | 41.5N 94W, 21 May 2024 15Z, HRRR | the HRRR suite: Thompson aerosol (28), MYNN, RUC, legacy RRTMG | 6 h, 7 frames |
+| `gpuwm go` | the same | the same with RTE-RRTMGP | 1 h; two slabs of `[devices]` equal as well |
+| `gpuwm run --met-em` | the Great Lakes start, by night and with the clock moved to 15Z | Thompson, MYNN, RUC, with RTE-RRTMGP and with legacy RRTMG | 2 min |
+| `gpuwm run --met-em` | the 15Z start | one run each with RTE-RRTMGP: WSM6, YSU, Noah, Kain-Fritsch; Thompson, Shin-Hong, RUC; Thompson, MYNN, Noah-MP; NSSL (18), MYNN, Noah-MP, Grell-Freitas; P3 (50), YSU, RUC, cumulus 16; Morrison, MYJ, Noah, Betts-Miller-Janjic; Morrison, MYJ, Noah, Kain-Fritsch; Thompson, MYNN, Noah, lake model | 2 min |
+| `gpuwm run --met-em` | the 15Z start | Thompson aerosol (28), MYNN, RUC, legacy RRTMG | 2 min |
+| `gpuwm run --met-em` | the Great Lakes start | CAMMGMP (11), GBM (12), Noah, UW shallow convection, RTE-RRTMGP | 2 min |
+| `gpuwm run CONFIG` | the Great Lakes start | Thompson, MYNN, RUC, RTE-RRTMGP, whole against two slabs of `[devices]` on one card | 2 min |
+
+The two-minute runs take eight steps with radiation on every fourth and the
+land surface on every one.  A suite not in the table rests on the engine gates
+above, which start from a sounding.
+
+From 2.5.1 through 3.0.18 the `gpuwm run --met-em` rows with RTE-RRTMGP did not
+hold.  A whole domain under `gpuwm run --met-em` or `--wrfinput`, and every
+domain of a nested tree, solved the RTE-RRTMGP longwave with another rounding of
+the Planck source than a tile or a single domain from a configuration file did.
+On the Great Lakes start 87 of 191 history variables differed one minute in
+(last-bit differences in the longwave heating, which grow as any other does).
+Since 3.0.19 every road runs the one solve the tiles ran, so a tiled run is
+unchanged and those whole-domain runs differ from 3.0.18's.  Legacy RRTMG was
+the same on every road.
 
 ## The safety gate has to be told where the domain is
 
@@ -154,7 +188,19 @@ attribution mode that attributes nothing is worse than none.
 ## What it costs
 
 Host RAM, and it is the binding constraint at every capacity limit measured.
-A single store is 32.3 B/cell dry and 279.5 B/cell at the full carrier set;
+A single store is 32.3 B/cell dry and, with full physics, what the suite's own
+arrays add up to, and never less than 233.3: 233 to 420 B/cell at 49 levels for
+most suites.  CAM radiation, whose absorptivities are kept between calls, takes
+456, CAM deep convection 519, the FAST_SBM bins 803 and BEP+BEM urban 2,019.
+The planner counts those arrays by name for the configured suite
+(`tests/test_tiled_store_price_gpu.py` holds it to the store of every shipped
+profile and every registry option).  Through 3.0.18
+it used one figure for every suite with a boundary layer and radiation (233.3,
+or 279.5 with MYNN or Noah-MP), and the dearer suites prepared a whole start
+and then stopped with "store needs 1.18 GiB but budget_bytes is 1.14 GiB".
+Every door asks before it fetches or prepares anything, and a store the host
+cannot hold is refused there with its size and what may be pinned.
+The dry figure
 against a measured 44.14 GiB pinned ceiling that is 5476² × 49 dry.  The
 planner refuses with `resource="host"` rather than sizing a pinned store from
 someone else's memory, and inside a container it will refuse to guess at all

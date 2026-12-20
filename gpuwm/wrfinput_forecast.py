@@ -409,9 +409,39 @@ def wrfinput_urban_columns(run) -> dict[int, int] | None:
     return counts or None
 
 
+def admit_wrf_forecast(run, exp):
+    """The forecast stage's tile admission, asked before this door prepares.
+
+    real.exe's boundary file runs as water vapour alone; --edge-hold reads the
+    hydrometeor tables the file declares (:func:`read_wrfbdy`).
+    """
+    from gpuwm.prepared_domain_tree_forecast import admit_tiles_before_preparing
+    species = ()
+    if getattr(run, 'edge_hold', None) is not None:
+        from gpuwm import netcdf_bridge
+        from gpuwm.boundary_fields import BOUNDARY_HYDROMETEOR_MASSES
+        from gpuwm.ingest.wrfinput import _linear_export_fields, active_moisture_map
+        from gpuwm.wrf_direct import WRFBDY_HYDROMETEOR_ATTRIBUTE as attribute
+        with netcdf_bridge.open_dataset(run.wrfbdy_path) as dataset:
+            statement = (dataset.getncattr(attribute)
+                         if attribute in dataset.ncattrs() else '')
+        carried = _linear_export_fields(statement, {
+            state: wrf for wrf, state in active_moisture_map(exp.root.run).items()})
+        species = tuple(name for name in BOUNDARY_HYDROMETEOR_MASSES if name in carried)
+    admit_tiles_before_preparing(
+        exp, door='wrfinput', initialization_type=WrfInitialization,
+        boundary_interval_seconds=run.coverage.forcing_interval_seconds,
+        forcing_intervals=len(run.coverage.times), boundary_species=species,
+        urban_columns=wrfinput_urban_columns(run))
+
+
 def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
-                    soil_source=None, boundary_pair_file=None) -> WrfTreeInputs:
+                    soil_source=None, boundary_pair_file=None,
+                    admit_forecast=None) -> WrfTreeInputs:
     """Validate the complete CPU handoff and bind the exact input bytes.
+
+    ``admit_forecast(run, exp)`` is the forecast door's own question about
+    memory, asked of the resolved experiment before anything is read.
 
     ``boundary_pair_file`` (the analysis door's IAU start) is the WRF-form state the boundary's
     first record is the coupling of, when it is not the run's wrfinput: the analysis the IAU
@@ -440,6 +470,8 @@ def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
     exp = build_experiment(tomllib.loads(config), source=str(run.namelist_input))
     if config_declares_follow_source(exp):
         raise ConfigurationRefused('moving nests require terrain and land-surface coverage for their future positions; this WRF directory contains only the initial footprints. Supply a prepared statics corridor through native preparation')
+    if admit_forecast is not None:
+        admit_forecast(run, exp)
     grids = tuple(grids_from_projection_config(exp))
     warm = getattr(run, 'restart_paths', None) is not None
     paths = {'adapter_code': Path(__file__).resolve(),
@@ -1323,6 +1355,7 @@ def run_wrf_forecast(directory, outdir, *, run_seconds=None, restart=None,
         if marks is not None:
             marks.mark('prepare_start')
         inputs = prepare_wrf_run(run, worker_output/'input', run_seconds=run_seconds,
+                                 admit_forecast=admit_wrf_forecast,
                                  **({} if soil_source is None else {'soil_source': soil_source}),
                                  **({} if plan_document is None or not plan_document.get('boundary_pair_file')
                                     else {'boundary_pair_file': plan_document['boundary_pair_file']}))

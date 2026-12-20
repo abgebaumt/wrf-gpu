@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -328,3 +329,134 @@ def test_sounding_sites_come_from_the_table_and_an_unknown_one_is_refused(tmp_pa
     assert out["t500"] == [(init, "KOUN", pytest.approx(260.65))]
     with pytest.raises(ValueError, match="KGRB"):
         obs.read_raob([raob], [init], {"KOUN": (35.18, -97.44)})
+
+
+def _rerun_case(tmp_path, monkeypatch, hours, cache, gridded=False):
+    """One scorer run: a member extract, three ASOS stations, an HRRR baseline and (gridded) MRMS and GLM, with every
+    network read replaced by a stand-in that records what it was asked for."""
+    from gpuwm.verify.ensemble import core, grib, obs as obs_mod
+    asked = {"baseline": [], "mrms": [], "glm": []}
+    lat, lon = np.meshgrid(np.linspace(34, 36, 40), np.linspace(-99, -96, 40), indexing="ij")
+    init = datetime(2026, 5, 20, 6)
+    times = [init + timedelta(hours=h) for h in range(6)]
+    t2 = np.stack([270 + h + 0.01 * lat for h in range(6)])
+    member = tmp_path / "m.npz"
+    np.savez(member, lat=lat, lon=lon, land=np.ones_like(lat), times=np.array([f"{t:%Y-%m-%d_%H}" for t in times]),
+             t2=t2, td2=t2 - 5, ws10=np.full_like(t2, 3.0), refc=np.zeros_like(t2), rain=np.zeros_like(t2))
+    with open(tmp_path / "asos.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["station", "valid", "lon", "lat", "elevation", "tmpf", "dwpf", "drct", "sknt", "gust"])
+        for h in range(6):
+            for s, (j, i) in enumerate(((10, 10), (20, 25), (25, 15))):
+                k = (t2[h, j, i] + 0.3 - 273.15) * 9 / 5 + 32
+                w.writerow([f"S{s}", f"{init + timedelta(hours=h, minutes=5):%Y-%m-%d %H:%M}", lon[j, i], lat[j, i],
+                            300, f"{k:.3f}", f"{k - 9:.3f}", 180, 6, "M"])
+
+    def fetch(url, patterns):
+        lead = int(url.rsplit("wrfsfcf", 1)[1][:2])
+        asked["baseline"].append(lead)
+        return {name: f"{name}|{lead}".encode() for name in patterns}
+
+    plane = np.linspace(0.0, 1.0, 1799 * 1059)
+
+    def decode_many(messages):
+        rows = []
+        for m in messages:
+            name, lead = m.decode().split("|")
+            base = {"t2": 271.0, "td2": 265.0, "u10": 3.0, "v10": -2.0, "gust": 9.0, "refc": 10.0, "ltg3": 0.0,
+                    "rain1h": 0.5}.get(name, 1.0)
+            rows.append((base + int(lead) + plane, {"nx": "1799", "ny": "1059"}))
+        return rows
+
+    def mrms(lattice, valids, product, tolerance_s, work):
+        asked["mrms"].append([f"{v:%H}" for v in valids])
+        out = np.stack([np.full((lattice.ny, lattice.nx), 20.0 + v.hour, np.float32) for v in valids])
+        return out, [f"{product}/{v:%Y%m%d-%H}" for v in valids]
+
+    def glm(lattice, valids, satellite, work):
+        asked["glm"].append([f"{v:%H}" for v in valids])
+        out = np.zeros((len(valids), lattice.ny, lattice.nx), np.float32)
+        out[:, 5, 5] = [v.hour for v in valids]
+        hours = [{"files": 180, "flashes_in_box": v.hour + 2} for v in valids]
+        return out, {"files": 180 * len(valids), "flashes_in_box": sum(h["flashes_in_box"] for h in hours),
+                     "points": sum(h["flashes_in_box"] for h in hours), "placed": int(out.sum()), "hours": hours}
+
+    monkeypatch.setattr(grib, "fetch", fetch)
+    monkeypatch.setattr(grib, "decode_many", decode_many)
+    monkeypatch.setattr(obs_mod, "mrms", mrms)
+    monkeypatch.setattr(obs_mod, "glm", glm)
+    members = {"name": "synthetic", "init": "2026-05-20T06", "hours": hours,
+               "members": [{"id": "a", "engine": "regional", "kind": "npz-extract", "path": str(member)}]}
+    obs = {"asos": {"csv": [str(tmp_path / "asos.csv")]}, "edgeCells": 2, "stationMaxKm": 10,
+           "baselineCache": str(cache)}
+    if gridded:
+        obs.update({"mrms": {"fetch": True}, "glm": {"fetch": True}})
+    base = {"baselines": [{"id": "HRRR", "kind": "hrrr", "cycle": "2026-05-20T06"}]}
+    doc = core.run(members, base, obs, tmp_path / f"out-{hours}-{Path(cache).name}", log=lambda s: None)
+    return doc, asked
+
+
+def test_a_rerun_over_more_hours_fetches_only_the_baseline_hours_it_lacks(tmp_path, monkeypatch):
+    """roster-run defect 6 (11 Dec 2026): the baseline cache was keyed by the window (start and hour count), so a rerun
+    over one more hour fetched every hour of every baseline member again. Each baseline hour is kept by source, cycle,
+    member and valid hour: the rerun fetches the new hour only, and scores as a run from an empty cache does."""
+    cache = tmp_path / "cache"
+    _, first = _rerun_case(tmp_path, monkeypatch, 2, cache)
+    assert sorted(first["baseline"]) == [0, 1, 2]
+    again, second = _rerun_case(tmp_path, monkeypatch, 3, cache)
+    assert second["baseline"] == [3]
+    fresh, third = _rerun_case(tmp_path, monkeypatch, 3, tmp_path / "empty")
+    assert sorted(third["baseline"]) == [0, 1, 2, 3]
+    assert again["groups"]["HRRR"] == fresh["groups"]["HRRR"]
+    assert again["baselines"][0]["hours_on_window"] == fresh["baselines"][0]["hours_on_window"] == 4
+
+
+def test_a_rerun_over_more_hours_reads_the_gridded_observation_hours_it_has(tmp_path, monkeypatch):
+    """The same defect for the gridded observations: MRMS and GLM were kept per window. They are kept per valid hour,
+    the rerun asks only for the new hour, and the grids and receipts equal a run from an empty cache."""
+    cache = tmp_path / "cache"
+    _rerun_case(tmp_path, monkeypatch, 2, cache, gridded=True)
+    again, asked = _rerun_case(tmp_path, monkeypatch, 3, cache, gridded=True)
+    assert asked["mrms"] == [["09"], ["09"]] and asked["glm"] == [["09"]]
+    fresh, _ = _rerun_case(tmp_path, monkeypatch, 3, tmp_path / "empty", gridded=True)
+    assert again["observations"]["gridded"] == fresh["observations"]["gridded"]
+    assert fresh["observations"]["gridded"]["glm_flashes"] == {"files": 720, "flashes_in_box": 38, "points": 38,
+                                                               "placed": 30}
+    for name in ("refc_35dbz", "rain1h_1mm"):
+        assert again["groups"]["HRRR"]["events"].get(name) == fresh["groups"]["HRRR"]["events"].get(name)
+
+
+def test_a_fetch_outlasts_a_line_that_resets_its_connections_six_times(monkeypatch):
+    # The breakage (Cape roster case 1 at real size, 18 Dec 2026): S3 reset one byte range's connection four times in
+    # a row and the 65-minute scoring run ended; the four tries were 2, 4 and 6 s apart.
+    import urllib.request
+    from gpuwm.verify.ensemble import grib
+
+    calls, waits = [], []
+
+    class Body:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return b"grib"
+
+    def urlopen(req, timeout=None):
+        calls.append(req.full_url)
+        if len(calls) <= 6:
+            raise ConnectionResetError(104, "Connection reset by peer")
+        return Body()
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(grib.time, "sleep", waits.append)
+    assert grib.get("https://example.invalid/a.grib2") == b"grib"
+    assert len(calls) == 7 and waits == [2.0, 4.0, 8.0, 16.0, 32.0, 64.0]
+    calls.clear(), waits.clear()
+
+    def missing(req, timeout=None):
+        calls.append(req.full_url)
+        raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+    monkeypatch.setattr(urllib.request, "urlopen", missing)
+    assert grib.get("https://example.invalid/b.grib2") is None and len(calls) == 1 and not waits

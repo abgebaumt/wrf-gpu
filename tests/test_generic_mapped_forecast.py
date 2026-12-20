@@ -225,7 +225,8 @@ def test_every_mapped_domain_binds_the_same_composition_and_its_own_grid(tmp_pat
         runner._validate_source_identity(identity=identity, **kwargs)
 
 
-@pytest.mark.parametrize("mutation", [None, "policy", "overlay", "incomplete", "extra", "config-pin"])
+@pytest.mark.parametrize("mutation", [None, "gfs-snow", "policy", "overlay", "incomplete", "extra", "config-pin",
+                                      "other-gfs-snow"])
 def test_mapped_preparation_case_identity_binds_current_pinned_authority(tmp_path, mutation):
     from gpuwm.case_data import preparation_case_policy
     config = tmp_path / "case.toml"
@@ -248,13 +249,16 @@ def test_mapped_preparation_case_identity_binds_current_pinned_authority(tmp_pat
         identity.pop("water_temperature_overlay")
     elif mutation == "extra":
         identity["unrecognized"] = True
+    elif mutation in ("gfs-snow", "other-gfs-snow"):
+        # A start on NCEP's snow water binds how it was read; a config that asks for the other reading is refused.
+        identity["gfs_snow_convention"] = "wps" if mutation == "gfs-snow" else "raw"
     elif mutation == "config-pin":
         pin = "f"*64
     kwargs = dict(source="mapped", identity=identity, manifest_sha256="d"*64,
                   manifest_files={}, proof={}, layout="mapped-direct-v1",
                   mapped_authority=authority, experiment_config=config,
                   experiment_config_sha256=pin)
-    if mutation is None:
+    if mutation in (None, "gfs-snow"):
         assert runner._validate_source_identity(**kwargs) is identity
     else:
         with pytest.raises(ValueError):

@@ -677,6 +677,24 @@ def has_child_edge_setting(path):
     return any("lbc_hydrometeor_envelope_km" in raw.get(t, {}) for t in _RUN_CONFIG_TABLES)
 
 
+def child_lake_config(cfg, *, lake_state=None, lake_state_path=None):
+    """The child's config with the door's ``--lake-state`` choice, or as it was.
+
+    A child binds its lakes at its own start like any cold start, and takes
+    the choice its config holds (a derived child's is its parent's) unless the
+    flag names another.  Plan review and the runner call this one function.
+    """
+    from dataclasses import replace
+
+    from gpuwm.ingest.lake_state import lake_state_settings
+
+    try:
+        settings, _ = lake_state_settings(lake_state, lake_state_path)
+    except ValueError as error:
+        raise OfflineChildContractError(str(error)) from None
+    return replace(cfg, **{key: value or "" for key, value in settings.items()}) if settings else cfg
+
+
 def child_edge_config(cfg, path, seconds, *, edge_hold=None):
     """Resolve an omitted key against the actual archive, preserving numeric overrides."""
     from dataclasses import replace

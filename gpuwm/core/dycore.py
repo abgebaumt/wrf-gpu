@@ -5379,7 +5379,7 @@ def step(state: DomainState, cfg: RunConfig, *, acoustic: bool = True,
     if cfg.gsd_diagnostics:
         from gpuwm.core.gsd_diagnostics import update_helicity
         update_helicity(state, cfg, history_due=refl_10cm_due)
-    if cfg.use_theta_m and physics_tendencies is not None:
+    if cfg.use_theta_m and physics_tendencies is not None and physics_tendencies.rtheta is not None:
         from gpuwm.core.theta_m_physics import convert_physics_theta_tendency
         # The composed result can alias held dry PBL rates across calls.
         from copy import copy

@@ -559,8 +559,48 @@ def _added_values(run):
     return added
 
 
+#: The one card every estimate of the admission test prices, whatever card
+#: the host holds and whatever an earlier test left in the process: an RTX
+#: 5090's device probe (the gpuwm.core.device_probe payload).
+_PINNED_PROBE = {
+    "free_bytes": 30 * 1024 ** 3, "total_bytes": 34_190_917_632,
+    "profile": {"name": "NVIDIA GeForce RTX 5090", "multiprocessor_count": 170,
+                "max_threads_per_multiprocessor": 1536,
+                "registers_per_multiprocessor": 65536, "warp_size": 32,
+                "default_stack_limit_bytes": 1024,
+                "compile_platform": ["120", "13.4.92"], "backend": "cuda"}}
+
+
+@pytest.fixture
+def _pinned_card(monkeypatch):
+    """The admission test's card: the device probe and the MYNN card terms
+    answer from :data:`_PINNED_PROBE`, never from the host's card.
+
+    Breakage it prevents: unpinned, the supervised reservation priced the
+    card the host's probe read (the door's machine) and every in-process
+    estimate priced the MYNN width from the card's free memory at that
+    moment (``probe_mynn_card``), while the test compared them with a
+    machine-free estimate.  The three cases passed on the CPU legs, where
+    no card answers, and failed on a card: alone on an RTX 4090 (5.31 GB
+    against 6.31 GB) and after another card test on an RTX 5090 (6.31 GB
+    against 5.65 GB; three 3.0.16 lanes met it).
+    """
+    from gpuwm.core import preflight as pf
+    from gpuwm.core.mynn_pbl_scratch import card_from_device_probe, card_supplied
+    from gpuwm.core.streaming import planner_machine
+
+    monkeypatch.setattr(pf, "device_memory_probe_subprocess",
+                        lambda **_kwargs: dict(_PINNED_PROBE))
+    profile = pf.profile_from_device_probe(_PINNED_PROBE)
+    machine = planner_machine(vram_bytes=_PINNED_PROBE["total_bytes"],
+                              name=profile.name, device_profile=profile)
+    with card_supplied(card_from_device_probe(_PINNED_PROBE)):
+        yield machine
+
+
 @pytest.mark.parametrize("source", ["hrrr", "hrrr-prs", "mapping"])
-def test_the_admission_prices_the_tables_the_source_publishes(source):
+def test_the_admission_prices_the_tables_the_source_publishes(source,
+                                                              _pinned_card):
     """Every run door's admission carries the source's hydrometeor tables.
 
     The tiles admission (cold_tree_streaming_decision,
@@ -569,7 +609,9 @@ def test_the_admission_prices_the_tables_the_source_publishes(source):
     price from ``admission_estimate``; left without the source it priced a
     HRRR-forced root on water vapour tables alone while the review
     (``estimate_phases``) carried the hydrometeors, so the door weighed a
-    smaller forecast than the run holds.
+    smaller forecast than the run holds.  Every estimate here prices the
+    one pinned card (``_pinned_card``), so the answer is the same on any
+    host and in any process.
     """
     from gpuwm.core import preflight as pf
     from gpuwm.core import streaming as st
@@ -601,8 +643,13 @@ def test_the_admission_prices_the_tables_the_source_publishes(source):
     assert _forcing_tables(review) == _forcing_tables(carrying)
     single = st.cold_single_domain_admission(exp, source=source)
     assert single.peak_envelope_bytes == carrying.peak_envelope_bytes
+    # The supervised reservation prices the card its probe reads as the
+    # door's machine (the pinned card here) and carries the same tables.
+    on_card = pf.admission_estimate(exp, source=source, machine=_pinned_card)
+    assert (_forcing_tables(on_card) - _forcing_tables(
+        pf.admission_estimate(exp, machine=_pinned_card)) == added)
     assert (priced_reservation_bytes(exp, source=source)
-            == carrying.peak_envelope_bytes)
+            == on_card.peak_envelope_bytes)
     chained = boundary_stream.chained_admission(
         experiment=exp, backend="cuda", device_bytes=0,
         card=(1 << 40, 0), source=source)

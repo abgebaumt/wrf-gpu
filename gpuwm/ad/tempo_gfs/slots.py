@@ -254,10 +254,12 @@ class MpTempo(SlotTwin):
             out[SPECIES_TENDENCY[k]] = (dvn - dorig[k]) / S["dtp"]
         w_mp, w_sfc = self._stab_weights(tgrs, calls, final)
         if w_mp is not None:
-            out[Q_TEND] = out[Q_TEND] * w_mp
+            pol = self.stabilize_policy
+            out[Q_TEND] = out[Q_TEND] * (w_mp if pol.gain("qv") == 1.0 else pol.gain("qv") * w_mp)
             out[T_TEND] = out[T_TEND] * w_mp
             for k in SPECIES:
-                out[SPECIES_TENDENCY[k]] = out[SPECIES_TENDENCY[k]] * w_mp
+                g = pol.gain(k)
+                out[SPECIES_TENDENCY[k]] = out[SPECIES_TENDENCY[k]] * (w_mp if g == 1.0 else g * w_mp)
             for p_k in dinc:
                 dinc[p_k] = dinc[p_k] * w_sfc
             if dff is not None:
@@ -297,9 +299,10 @@ class MpTempo(SlotTwin):
         a_q = a(Q_TEND).copy()
         w_mp, w_sfc = self._stab_weights(tgrs, calls, final)
         if w_mp is not None:
+            pol = self.stabilize_policy
             a_T = a_T * w_mp
-            a_q = a_q * w_mp
-            a_sp = {k: v * w_mp for k, v in a_sp.items()}
+            a_q = a_q * (w_mp if pol.gain("qv") == 1.0 else pol.gain("qv") * w_mp)
+            a_sp = {k: v * (w_mp if pol.gain(k) == 1.0 else pol.gain(k) * w_mp) for k, v in a_sp.items()}
             a_sr = a_sr * w_sfc
             a_acc = {k: v * w_sfc for k, v in a_acc.items()}
         # the overwritten outputs carry no adjoint past the slot

@@ -260,7 +260,7 @@ def _start(roster, row):
             raise RosterRefusal(
                 f"row {row['id']}: a lagged analysis start (initialSource with cycleLagHours) reads an analysis "
                 "source at a forecast lead, which the initial-source route does not take in this build; "
-                "name the earlier cycle's own run as a source row, or run the row as its own run at its cycle")
+                "name the earlier run in cycle and its forecast hour in leadHours")
         return "initial", start
     return "own", start
 
@@ -277,6 +277,7 @@ def _boundary(roster, row, kind, start):
     if boundary["source"] != start["source"]:
         raise RosterRefusal(f"row {row['id']}: a model's own start ({start['source']}) takes that model's own "
                             f"edges, not {boundary['source']}; name the analysis with initialSource to pair them")
+    # The run that made the start: cycle itself (a leadHours start reads that run's forecast), or cycleLagHours before it.
     lag = int(start.get("cycleLagHours") or 0)
     if roster.time(boundary["cycle"]) != roster.time(start["cycle"]) - timedelta(hours=lag):
         raise RosterRefusal(f"row {row['id']}: its edges come from the run that made its start "
@@ -285,14 +286,16 @@ def _boundary(roster, row, kind, start):
 
 
 def row_start_time(roster, row):
+    """When the row's member starts (its run's cycle plus ``leadHours``)."""
     kind, start = _start(roster, row)
-    return roster.time(start["cycle"])
+    return roster.start_time(start)
 
 
 def _fetch(roster, row, base_fetch, hours, anomaly_path, expanded_dir, raw, experiment, *, rows_dir=None):
     kind, start = _start(roster, row)
     boundary = _boundary(roster, row, kind, start)
-    start_time = roster.time(start["cycle"])
+    start_time = roster.start_time(start)
+    lead = int(start.get("leadHours") or 0)
     if kind == "initial":
         boundary_time = roster.time(boundary["cycle"])
         lag = int((start_time - boundary_time).total_seconds() // 3600)
@@ -301,7 +304,7 @@ def _fetch(roster, row, base_fetch, hours, anomaly_path, expanded_dir, raw, expe
         fetch = {key: value for key, value in base_fetch.items()
                  if key not in ("member", "anomaly", "boundary_cycle_offset_hours", "boundary_lead_offset_hours",
                                 "boundary_cycle_fixed", "initial_source", "forecast_start_hour",
-                                "initial_member", "initial_inputs")}
+                                "initial_member", "initial_lead_hours", "initial_inputs")}
         fetch.update(source=boundary["source"], cycle=start_time.strftime("%Y-%m-%dT%H"), hours=int(hours),
                      initial_source=start["initialSource"], boundary_cycle_fixed=True)
         if start.get("member") is not None:
@@ -315,6 +318,10 @@ def _fetch(roster, row, base_fetch, hours, anomaly_path, expanded_dir, raw, expe
                 raise RosterRefusal(f"row {row['id']}: edges from {boundary['source']} come from one of its "
                                     "members; name it in start.member (m001-m005)")
             fetch["member"] = str(start["member"])
+        if "leadHours" in start:
+            # The start is the named run's forecast valid at the member's start, not the analysis of that hour. It is
+            # part of the member's [fetch], so of its downloads, its preparation and its restart identity.
+            fetch["initial_lead_hours"] = lead
         if start.get("analysis") is not None:
             # A start read from local files (a gpuwm-hex export of an analysis run): absolute, as the
             # member's config is written again in its own folder.
@@ -325,7 +332,7 @@ def _fetch(roster, row, base_fetch, hours, anomaly_path, expanded_dir, raw, expe
     else:
         from gpuwm.ensemble.recipe_door import _crop_box
         from gpuwm.source_adapters import get_source_adapter
-        lag = int(start.get("cycleLagHours") or 0)
+        lag = int(start.get("cycleLagHours") or 0) or lead
         cycle = start_time - timedelta(hours=lag)
         adapter = get_source_adapter(start["source"])
         cadence = adapter.forcing_interval_seconds

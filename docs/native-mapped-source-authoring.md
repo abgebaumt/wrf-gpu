@@ -375,7 +375,8 @@ frames' value for that run, with a warning; it never stops a preparation.
   before the start, at most 36 h old, replaces the frames' snow water and depth
   with the mean of the analysis pixels in the cell. Cells outside it keep the
   frames' snow. `GPUWM_SNOW_ANALYSIS=off` keeps the frames' snow everywhere.
-- **Soil moisture** (`gpuwm/data/soil/land-state.v1.json`). The frames carry
+- **Soil moisture** (`gpuwm/data/soil/land-state.v1.json`;
+  [how it is converted](soil-texture-downscaling.md#soil-water-from-another-land-model)). The frames carry
   hex's Noah soil (0-10-40-100-200 cm). For a RUC land surface
   (`sf_surface_physics = 3`, in the suite `gpuwm domain` emits for this source
   when the finest grid is convection-permitting, such as 3 km) each layer is

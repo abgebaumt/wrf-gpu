@@ -58,6 +58,39 @@ def analyzed_aerosol_fetch_hints(experiment, fetch_hints):
 #: had no vertical motion anywhere.
 HRRR_START_EXTRAS = ("OMEGA", "QNC", "QNI", "QNR")
 
+#: The cloud, ice and rain numbers of HRRR_START_EXTRAS, and the first cycle
+#: whose native files carry them.  HRRR version 1 published none: the
+#: wrfnat indexes of 2014 to 2016 have no NCONCD, NCCICE or SPNCR up to
+#: 23 Aug 2016 11Z and have them from 14Z.  THE BREAKAGE THIS PREVENTS
+#: (2016-01-01 00Z, 15 Dec 2026): a default fetch of a version-1 cycle asked
+#: for the numbers, 150 selectors matched nothing, and the fetch refused.
+HRRR_NUMBERS = ("QNC", "QNI", "QNR")
+HRRR_NUMBERS_FROM = "2016-08-23T14"
+
+
+def _cycle_hour(cycle) -> str | None:
+    """``cycle`` as ``YYYY-MM-DDTHH`` (UTC), or None when it names no hour ("latest", None)."""
+    from datetime import datetime, timezone
+
+    if isinstance(cycle, datetime):
+        if cycle.tzinfo is not None:
+            cycle = cycle.astimezone(timezone.utc)
+        return cycle.strftime("%Y-%m-%dT%H")
+    text = str(cycle or "").strip()
+    if len(text) >= 13 and text[4] == "-" and text[10] in "T ":
+        return text[:10] + "T" + text[11:13]
+    return None
+
+
+def hrrr_start_extras(cycle=None) -> tuple[str, ...]:
+    """HRRR_START_EXTRAS that HRRR publishes for ``cycle``: without the
+    numbers before HRRR_NUMBERS_FROM (HRRR version 1); all of them for a
+    cycle not named."""
+    hour = _cycle_hour(cycle)
+    if hour is not None and hour < HRRR_NUMBERS_FROM:
+        return tuple(name for name in HRRR_START_EXTRAS if name not in HRRR_NUMBERS)
+    return HRRR_START_EXTRAS
+
 
 def hrrr_start_fetch_hints(fetch_hints):
     """``fetch_hints`` with the HRRR start's own extras selected too.
@@ -72,7 +105,7 @@ def hrrr_start_fetch_hints(fetch_hints):
 
     if candidate_route_chain(fetch_hints["source"]) != "prepared:hrrr":
         return fetch_hints
-    return {**fetch_hints, "native_extras": ",".join(HRRR_START_EXTRAS)}
+    return {**fetch_hints, "native_extras": ",".join(hrrr_start_extras(fetch_hints.get("cycle")))}
 
 
 def hrrr_start_decoder_extras(series, posting=None) -> tuple[str, ...]:
@@ -99,20 +132,25 @@ def hrrr_start_decoder_extras(series, posting=None) -> tuple[str, ...]:
     if series is None:
         return ()
     fetched = ()
+    record = {}
     try:
         if posting is not None:
             from gpuwm.ingest.boundary_stream import (
                 POSTING_SCHEDULE_NAME, read_replaced_json)
-            fetched = read_replaced_json(
-                Path(posting) / POSTING_SCHEDULE_NAME).get("native_extras") or ()
+            record = read_replaced_json(Path(posting) / POSTING_SCHEDULE_NAME)
         else:
             first = Path(series).read_text().splitlines()[0].split("\t")[1]
             manifest = Path(first).parent / "fetch-manifest.json"
-            fetched = json.loads(manifest.read_text()).get("native_extras") or ()
-    except (OSError, IndexError, ValueError):
+            record = json.loads(manifest.read_text())
+        fetched = record.get("native_extras") or ()
+    except (OSError, IndexError, ValueError, AttributeError):
         pass
     extras = tuple(name for name in HRRR_START_EXTRAS if name in fetched)
-    if len(extras) < len(HRRR_START_EXTRAS):
+    published = hrrr_start_extras(record.get("cycle") if isinstance(record, dict) else None)
+    if published != HRRR_START_EXTRAS and set(extras) == set(published):
+        print("HRRR start: HRRR version 1 (cycles before 23 Aug 2016 14Z) published no cloud, ice or rain numbers; "
+              "the start has none, as WRF started from it would", file=sys.stderr)
+    elif len(extras) < len(HRRR_START_EXTRAS):
         lacking = ", ".join(name for name in HRRR_START_EXTRAS if name not in extras)
         print(f"HRRR start: the files were fetched without {lacking}. Without OMEGA the start has no vertical motion; "
               "without QNC, QNI and QNR it has no cloud, ice or rain numbers. gpuwm fetch brings them "

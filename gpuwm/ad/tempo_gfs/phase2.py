@@ -376,7 +376,8 @@ class TempoPhase2:
         if w_mp is not None:
             from gpuwm.ad.gfs_v17.stabilize import apply_phase2_damping_tl
             dq0 = {k: cp.asarray(dspecies[k], dtype=cp.float64) for k in SPECIES}
-            raw_out = apply_phase2_damping_tl(dth0, dq0, raw_out, w_mp, rec.get("stab_w_sfc"))
+            raw_out = apply_phase2_damping_tl(dth0, dq0, raw_out, w_mp, rec.get("stab_w_sfc"),
+                                              gains=dict(pol.species_gains) if pol is not None else None)
         if ad_mode == "damped":
             dw_mp, dw_sfc = self._resolve_ad_damping_weights(rec)
             w_f = cp.asarray(dw_mp, dtype=cp.float32)
@@ -441,7 +442,8 @@ class TempoPhase2:
         if w_mp is not None:
             from gpuwm.ad.gfs_v17.stabilize import apply_phase2_damping_ad_split
             at, aq, asurface, at_byp, aq_byp = apply_phase2_damping_ad_split(
-                atheta, {k: aspecies[k] for k in SPECIES}, asurface, w_mp, rec.get("stab_w_sfc")
+                atheta, {k: aspecies[k] for k in SPECIES}, asurface, w_mp, rec.get("stab_w_sfc"),
+                gains=dict(pol.species_gains) if pol is not None else None,
             )
         else:
             at = cp.asarray(atheta, dtype=cp.float64)

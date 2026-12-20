@@ -40,9 +40,10 @@ def _layout_offsets(layout):
 #: WRF's 3-D T_LAKE3D and LAKE_ICEFRAC3D a map can show, with no WRF
 #: Registry counterpart.  Without them a frozen lake reads as open water in
 #: the history: lakeini hands every lake cell from SEAICE to the lake
-#: column (xice = 0), so SEAICE never shows lake ice.  Outside LAKEMASK the
-#: two temperatures are NaN (missing; 0 K stretched every map's scale from 0
-#: to 280 K) and the other fields are 0.
+#: column (xice = 0), so SEAICE never shows lake ice.  Outside LAKEMASK
+#: every field is finite: T_GRND2D, LAKEDEPTH2D, H2OSNO2D and SNOWDP2D hold
+#: WRF's own value there, T_LAKE_SFC its declared missing value
+#: (:data:`LAKE_MISSING`), and the ice reductions 0.
 LAKE_HISTORY = {
     "LAKE_ICEFRAC": ("lake ice fraction of the top lake layer (WRF LAKE_ICEFRAC3D level 1); "
                      "no WRF Registry counterpart", "1"),
@@ -55,7 +56,16 @@ LAKE_HISTORY = {
     "H2OSNO2D": ("snow water on the lake (WRF H2OSNO2D)", "kg m-2"),
     "SNOWDP2D": ("snow depth on the lake (WRF SNOWDP2D)", "m"),
 }
-LAKE_TEMPERATURES = ("T_LAKE_SFC", "T_GRND2D")
+#: The value T_LAKE_SFC carries outside the lakes, declared on the history
+#: variable as its ``missing_value`` (NetCDF's default float fill,
+#: NC_FILL_FLOAT), so a reader masks it and a map's scale is the lakes' own.
+#: The breakage it prevents: these cells were NaN up to 3.0.18 (60,414 of
+#: 67,160 cells of a 292 x 230 HRRR-route Ohio frame, every frame), which
+#: tripped every finite-value check on the history; 0 K before that
+#: stretched every map's scale from 0 to 280 K.
+LAKE_MISSING_VALUE = 9.969209968386869e36
+#: History fields with a declared missing value, and the value.
+LAKE_MISSING = {"T_LAKE_SFC": LAKE_MISSING_VALUE}
 
 
 def layer_sum(xp, terms):
@@ -125,10 +135,14 @@ def lake_history_fields(fields, xp=None) -> dict:
         "H2OSNO2D": word(columns, state, "h2osno2d"),
         "SNOWDP2D": word(columns, state, "snowdp2d"),
     }
-    # A temperature outside a lake is not 0 K: it is missing (NaN), so a map's
-    # scale is the lakes' own.  Ice, depth and snow are 0 there.
-    missing = xp.float32(xp.nan)
-    return {name: xp.where(lake, value, missing if name in LAKE_TEMPERATURES else zero).astype(xp.float32)
+    # Outside a lake: T_GRND2D, depth and snow are WRF's own arrays, which
+    # lakeini and the lake step write only at lake cells (module_sf_lake.F
+    # lakeini:5083-5270, lake:397), so elsewhere they keep the value WRF
+    # allocates them with and real.exe writes to wrfinput, 0
+    # (tools/gen_allocs.c initial_data_value).  T_LAKE_SFC has no WRF
+    # counterpart: its declared missing value.  The ice reductions are 0.
+    outside = {name: xp.float32(LAKE_MISSING.get(name, 0.0)) for name in values}
+    return {name: xp.where(lake, value, outside[name]).astype(xp.float32)
             for name, value in values.items()}
 
 #: 8-byte arena slots one lake column thread holds at most; must equal
@@ -211,6 +225,8 @@ class LakeModel:
     #: (0.5, or 0.02 under fractional_seaice = 1); lakeini and lake read
     #: the same value the land-surface seam runs.
     xice_threshold: float = 0.5
+    #: The land-use table's water category, which lakeini gives a frozen lake.
+    iswater: int = 17
 
     @property
     def column_count(self) -> int:
@@ -301,6 +317,16 @@ class LakeModel:
                     "its state and fluxes were not committed")
 
 
+def hand_frozen_lakes_to_water(fields, indices, frozen, iswater) -> None:
+    """lakeini:5040-5046: a frozen lake cell leaves the sea-ice branch for the lake columns."""
+    import cupy as cp
+
+    for name, value in (("ivgtyp", int(iswater)), ("xland", 2.0), ("xice", 0.0)):
+        if name in fields:
+            target = fields[name].reshape(-1)
+            target[indices] = cp.where(frozen, value, target[indices])
+
+
 def initialize_lake(
         fields, *, latitude, lake_depth=None, lake_depth_flag=None,
         use_lakedepth=LAKE_DEFAULT_USE_DEPTH,
@@ -383,7 +409,7 @@ def initialize_lake(
         fields["lake_static"] = cp.zeros((LAKE_STATIC_WORDS, *shape), cp.float32)
         fields["lake_latitude"] = lat
     owner = LakeModel(None, None, None, None, None, None, None,
-                      xice_threshold=threshold)
+                      xice_threshold=threshold, iswater=int(iswater))
     owner.refresh_columns(fields)
     if n and not all(present):
         seed = cp.empty((5, n), cp.float32)
@@ -439,9 +465,5 @@ def initialize_lake(
         # makes the same handover at :1452-1461, ``xice > xice_threshold``),
         # so under fractional_seaice = 1 a lake cell above 0.02 leaves the
         # sea-ice seam exactly as the lake kernel above saw it leave.
-        frozen = seed[4] > cp.float32(threshold)
-        for name, value in (("ivgtyp", int(iswater)), ("xland", 2.0), ("xice", 0.0)):
-            if name in fields:
-                target = fields[name].reshape(-1)
-                target[indices] = cp.where(frozen, value, target[indices])
+        hand_frozen_lakes_to_water(fields, indices, seed[4] > cp.float32(threshold), iswater)
     return owner

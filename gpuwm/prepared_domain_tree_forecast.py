@@ -1071,7 +1071,97 @@ def _plan_restart_identity(plan) -> dict[str, object]:
 cold_tree_streaming_decision = streaming.cold_tree_streaming_decision
 
 
-def _external_door_streams(exp, initialization, refusal, *, store_direct=False):
+def _changing_ground_grid_ids(exp) -> frozenset[int]:
+    """Domains whose ground is not the one they start on: movers, spawn nests
+    and the subtrees of both. Their BEP+BEM price keeps every column urban."""
+    from gpuwm.static.corridor import relocating_subtree_grid_ids
+
+    spawned = frozenset(int(dc.grid_id) for dc in exp.domains
+                        if getattr(dc, "spawn", None) is not None)
+    moving = set(relocating_subtree_grid_ids(exp))
+    if spawned:
+        moving.update(relocating_subtree_grid_ids(exp, moving_roots=spawned))
+    return frozenset(moving)
+
+
+def admit_tiles_before_preparing(exp, *, door, initialization_type,
+                                 boundary_interval_seconds, forcing_intervals,
+                                 boundary_species=(), urban_columns=None):
+    """Refuse, before an external door prepares, tiles this machine cannot hold.
+
+    Breakage this prevents: the met_em and WRF-input doors asked the planner
+    in the forecast stage, so a suite whose store does not fit the host's
+    memory was interpolated, written and then stopped.
+
+    The same two questions :func:`run_prepared_tree` asks, on the
+    configuration and the door's own boundary inventory: the configured
+    ``[tiles]``, or, where nothing configures a mode and the card cannot hold
+    the forecast resident, the tiles the door would fall back to. The answer
+    is not carried: the forecast stage decides again on the prepared
+    geography. ``urban_columns`` is the door's own count of BEP+BEM's urban
+    columns, off the land cover it will prepare; a domain without one keeps the
+    every-column bound, as in that stage. A refusal is a ``ValueError`` with
+    the planner's sizes.
+    """
+    from types import SimpleNamespace
+
+    from tilestream.autoplan import CannotPlan
+    from gpuwm.boundary_fields import source_boundary_species
+    from gpuwm.core.preflight import estimate_experiment
+    from gpuwm.core.resident_admission import (ResidentMemoryRefused,
+                                               admit_resident_retrying)
+    from gpuwm.experiment import delayed_domain_ids
+
+    moving = _changing_ground_grid_ids(exp) if urban_columns else ()
+    urban_columns = {grid_id: count for grid_id, count in (urban_columns or {}).items()
+                     if grid_id not in moving} or None
+    species = tuple(boundary_species)
+
+    def plan(tiled):
+        cold_tree_streaming_decision(
+            tiled, streaming.cold_tree_admission_nodes(tiled),
+            machine=streaming.cold_planning_machine(tiled), source=species,
+            urban_columns=urban_columns)
+
+    what = "this forecast, held resident on the card"
+    try:
+        options = getattr(exp, "tiles", None) or streaming.OFF
+        if options.enabled or any(getattr(dc, "tiles", None) is not None
+                                  for dc in exp.domains):
+            plan(exp)
+            return
+
+        def admit(machine):
+            return streaming.admit_resident_road(
+                exp, None, machine=machine, what=what,
+                estimate=(None if machine is None else estimate_experiment(
+                    exp, forcing_interval_seconds=boundary_interval_seconds,
+                    forcing_intervals=forcing_intervals,
+                    profile=getattr(machine, "device_profile", None),
+                    boundary_species=source_boundary_species(species),
+                    urban_columns=urban_columns)))
+
+        try:
+            admit_resident_retrying(
+                admit, streaming.cold_admission_machine(options=options),
+                lambda: streaming.cold_admission_machine(options=options),
+                what=what, log=lambda text: print(f"{door}: {text}", flush=True))
+        except ResidentMemoryRefused as refusal:
+            tiled = _external_door_streams(
+                exp, SimpleNamespace(), refusal, say=lambda *_, **__: None,
+                store_direct=bool(
+                    callable(getattr(initialization_type, "store_physics", None))
+                    and delayed_domain_ids(exp)))
+            if tiled is None:
+                raise
+            plan(tiled)
+    except (CannotPlan, streaming.StreamingRefused, ResidentMemoryRefused) as error:
+        raise ValueError(
+            f"{door}: refused before anything was prepared. {error}") from error
+
+
+def _external_door_streams(exp, initialization, refusal, *, store_direct=False,
+                           say=print):
     """``exp`` with [tiles] mode = 'auto', when only the card refused it resident.
 
     Breakage this closes (X12): the WRF-input door (``gpuwm run --wrfinput``,
@@ -1118,7 +1208,7 @@ def _external_door_streams(exp, initialization, refusal, *, store_direct=False):
                               for dc in exp.domains):
         return None
     if store_direct:
-        print(f"prepared tree: the resident forecast does not fit this card "
+        say(f"prepared tree: the resident forecast does not fit this card "
               f"({int(refusal.need_bytes) / 2**30:.2f} GiB envelope against "
               f"{int(refusal.free_bytes) / 2**30:.2f} GiB free), so it streams "
               "through host memory: [tiles] mode = 'auto' (identical output)", flush=True)
@@ -1144,7 +1234,7 @@ def _external_door_streams(exp, initialization, refusal, *, store_direct=False):
               f", and {door_held / 2**30:.2f} GiB the door holds beside it: "
               + ", ".join(f"{name} {value / 2**30:.2f} GiB"
                           for name, value in door_terms.items()))
-    print(f"prepared tree: the resident forecast does not fit this card "
+    say(f"prepared tree: the resident forecast does not fit this card "
           f"({int(refusal.need_bytes) / 2**30:.2f} GiB envelope against "
           f"{int(refusal.free_bytes) / 2**30:.2f} GiB free), so it streams "
           "through host memory: [tiles] mode = 'auto' (identical output), "
@@ -2200,6 +2290,10 @@ def preflight_prepared_tree(
     if devices is not None:
         from gpuwm.core.devices import override_device_count
         exp = replace(exp, devices=override_device_count(exp.devices, devices))
+    # main() turned ARWEN_PLUS=1 on; what it does not run is refused here by name, as at the other doors.
+    # Unchecked, its fused TEMPO read the moist theta of a use_theta_m = 1 tree as dry theta.
+    from gpuwm.core import arwen_plus
+    arwen_plus.validate_experiment(exp)
     from gpuwm.simulated_radar_config import apply_execution_options
     exp = apply_execution_options(exp, simulated_radar)
     if exp.simulated_radar.enabled:
@@ -3256,14 +3350,9 @@ def tree_urban_columns(inputs) -> dict[int, int] | None:
     """
     from gpuwm.core.urban_state import (bem_workspace_counted,
                                         prepared_urban_columns)
-    from gpuwm.static.corridor import relocating_subtree_grid_ids
 
     exp = inputs.experiment
-    spawned = frozenset(int(dc.grid_id) for dc in exp.domains
-                        if getattr(dc, "spawn", None) is not None)
-    moving = set(relocating_subtree_grid_ids(exp))
-    if spawned:
-        moving.update(relocating_subtree_grid_ids(exp, moving_roots=spawned))
+    moving = _changing_ground_grid_ids(exp)
     runs = {int(dc.grid_id): dc.run for dc in exp.domains}
     counts: dict[int, int] = {}
     for bundle in inputs.domains:
@@ -4730,6 +4819,9 @@ def run_prepared_tree(
         for grid_id, node in nodes.items():
             allocate_held_tendencies(node.state, node.cfg.run, selected(exp, grid_id))
     restart_info = None
+    # {grid_id: output episode} of the nests a resume rebuilt because the
+    # checkpoint was written after their birth; empty on every other run.
+    restored_episodes: dict[int, int] = {}
     if restart is not None:
         checkpoint = validate_manifest_checkpoint(Path(restart))
         # The lifecycle peek, before anything is reconstructed: one JSON
@@ -4738,6 +4830,31 @@ def run_prepared_tree(
         # run the same way the case-data route validates it.
         lifecycle = read_tree_lifecycle_header(checkpoint, model)
         checkpoint = lifecycle.root_path
+        # REBUILD THE NESTS THE CHECKPOINT HAD BORN, before anything is
+        # read against its member set.  The tree above is the one the
+        # config starts with, so a dormant slot that fired before the
+        # checkpoint was written is not in it, and the member set below
+        # refused the resume as partial ("expected [1], found [1, 2]").
+        # The case-data route rebuilds it the same way, through the same
+        # seam a leg boundary uses (runtime.restore_nest_lifecycle): the
+        # runner seeded from the block, each live episode materialized at
+        # its fired placement, the schedule re-aimed over the restored set.
+        # A born SPLIT nest is refused above, before any of this.
+        if lifecycle.block is not None and spawn_runner is not None:
+            restored_episodes = runtime.restore_nest_lifecycle(
+                model, exp, lifecycle, spawn_runner=spawn_runner,
+                lbc_interval_s=float(inputs.boundary_interval_seconds))
+        if restored_episodes:
+            nodes.update(model.nodes_by_grid_id)
+            # A follow target that was dormant at build time now exists;
+            # its runner is wired over the restored tree, as at a birth.
+            if inputs.statics_corridor is not None:
+                relocation_runner = runtime.build_prepared_tree_relocation_runners(
+                    exp, statics_corridor=inputs.statics_corridor, model=model,
+                    outdir=outdir, radiation_workspace=radiation_workspace)
+            runtime.publish_lifecycle_runners(
+                model, spawn_runner=spawn_runner,
+                relocation_runner=relocation_runner)
         # PUT THE NEST BACK WHERE IT WAS, before restoring into it.  The
         # tree above was built from the config, so a nest that moved
         # during the checkpointed run is sitting on its ORIGINAL ground
@@ -4807,7 +4924,8 @@ def run_prepared_tree(
             # cooldown anchors.  The `continuity` fallback below carries
             # two of those four and is what a checkpoint written before
             # the lifecycle block existed has instead.
-            seeded = runtime.restore_nest_followers(model, lifecycle)
+            seeded = runtime.restore_nest_followers(
+                model, lifecycle, spawn_runner=spawn_runner)
             if relocation_runner is not None and seeded:
                 relocation_runner.receipts.append({
                     "event": "follower-state-restored",
@@ -4854,11 +4972,15 @@ def run_prepared_tree(
         restart_info = restore_tree_restart(
             checkpoint, model,
             sealed_forcing_extension=sealed_forcing_extension)
+        runtime.settle_restored_nests(model, restored_episodes)
         model._resumed = True
         # The lakes now hold the checkpoint's fields, not the analysis
         # bound when each driver was built (item 5 review).
         from gpuwm.ingest.lake_state import mark_restored
-        mark_restored(drivers.values(), checkpoint=checkpoint)
+        mark_restored([*drivers.values(), *(
+            driver for gid in sorted(restored_episodes)
+            if (driver := getattr(nodes[gid].state, "physics", None)) is not None)],
+            checkpoint=checkpoint)
     elif getattr(initialization, "warm_start_clocks", None):
         # A WRF warm start (gpuwm.wrfinput_forecast.WrfRestartInitialization):
         # the state and physics were restored from the wrfrst files above,
@@ -4954,6 +5076,10 @@ def run_prepared_tree(
             history_selection=exp.output,
             simulated_radar=exp.simulated_radar, radar_output_dir=outdir,
             restored_checkpoint=restart is not None,
+            # A domain resumed mid-episode-2 writes d0N/episode-002/ from its
+            # first frame; passed only on a resume that rebuilt born nests.
+            **({"episodes_by_grid_id": restored_episodes}
+               if restored_episodes else {}),
         )
         if io_mode == "history"
         else None
@@ -5245,6 +5371,14 @@ def run_prepared_tree(
                 "has no streamed-domain builder on the prepared tree route; give "
                 "the slot a smaller size_km or the card more room")
         return None
+
+    if restored_episodes:
+        # A nest rebuilt by the resume joined the tree after its stepper
+        # mapping could see it: adjudicated as a birth adjudicates it.
+        steppers = runtime._adjudicate_newborn_steppers(
+            steppers, model,
+            [gid for gid in restored_episodes if gid not in (steppers or {})],
+            _newborn_stepper)
 
     def execute_leg(active_experiment):
         try:

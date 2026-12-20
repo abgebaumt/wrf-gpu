@@ -165,7 +165,11 @@ ROUTE_TABLE_SHA256 = (
     # Moved by feat/wn2-arwen: every ecmwf-open-data oper-fc row and the
     # ecmwf-ens member row also take sd, the snow water equivalent the Earth-2
     # IFS donor binds.
-    "723b963419b106276f3a620cb90b7d63bbd043c9ee5347b71eb38559583684ee"
+    # Moved by fix/ifs-snow: the ECMWF open-data rows take the files' snow
+    # water and snow density, and the GFS f000 that lends sea ice lends snow
+    # water too, to AIFS single and to IFS cycles before 2025-11-20 12Z.
+    # The GEFS halves take the snow water and depth that GEFS publishes.
+    "04f6004091e6493abc78f87968c03ccfc5e434369e796849fa49f4bd8066349f"
 )
 
 #: Sources whose acquisition predates the route table and keeps its own
@@ -3462,7 +3466,8 @@ def _box_store_slot(store: Path | None, plan: FetchPlan, obj) -> Path | None:
 
     Keyed by the source, the object's host-independent key and every part of
     the selection that decides its bytes (the record declaration, an archive
-    member and its ordinal).  A further supplement that rides an explicit
+    member, its ordinal and its lead: one GEFS reforecast object holds every
+    lead, and a key without it gave each lead the first one's records).  A further supplement that rides an explicit
     ``--companion-cache`` keeps that cache.
     """
 
@@ -3471,7 +3476,8 @@ def _box_store_slot(store: Path | None, plan: FetchPlan, obj) -> Path | None:
     return fetch_store.object_slot(
         store, source=plan.source_id, key=str(obj.key or obj.url),
         selection={"records": obj.record_index, "member_index": obj.member_index,
-                   "member_ordinal": obj.member_ordinal, "index_key": obj.index_key})
+                   "member_ordinal": obj.member_ordinal, "index_key": obj.index_key,
+                   **({"lead": obj.lead} if obj.member_index is not None else {})})
 
 
 def _store_keyed(obj, entry: Mapping[str, object]) -> bool:

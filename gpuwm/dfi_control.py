@@ -22,22 +22,25 @@ SELECTOR_NAMES = {1:'DFL',2:'DDFI',3:'TDFI'}
 def backward_moisture_refusal(selector, moist_adv_dfi_opt):
     """Why a backward filter cannot move water vapour with ``moist_adv_dfi_opt``; None when it can.
 
-    Breakage this closes: the backward pass of dfi_opt 2 and 3 transports
-    only water vapour, with ``moist_adv_dfi_opt``'s scheme.  The
-    positive-definite (1) and monotonic (2) transports do not carry the sign
-    of the time step that the ordinary transport (0) carries, so going
-    backward their upwind dissipation would amplify grid-scale noise in the
-    vapour instead of damping it.
+    The backward pass of dfi_opt 2 and 3 transports only water vapour, with
+    ``moist_adv_dfi_opt``'s scheme.  0 (the ordinary transport) and 1 (the
+    positive-definite transport, WRF advect_scalar_pd) run it with WRF's sign
+    of the time step on their upwind dissipation (gpuwm.core.kernels
+    TIME_REVERSED_UPWIND_EDITS: the advection and pd_advection units).
+    Breakage this closes: 2 asks for WRF's monotonic transport
+    (advect_scalar_mono), which no moisture transport of this port runs
+    (moist_adv_opt admits 0 and 1); the backward pass would have moved the
+    vapour with the ordinary transport under the monotonic one's name.
     """
-    if selector not in (2,3) or moist_adv_dfi_opt == 0:
+    if selector not in (2,3) or moist_adv_dfi_opt in (0,1):
         return None
-    scheme = {1:'positive-definite',2:'monotonic'}.get(moist_adv_dfi_opt,'selected')
+    scheme = {2:'monotonic'}.get(moist_adv_dfi_opt,'selected')
     return (f'moist_adv_dfi_opt = {moist_adv_dfi_opt} with dfi_opt = {selector} '
             f'({SELECTOR_NAMES[selector]}) is not supported: the backward '
             f'integration would move water vapour with the {scheme} transport, '
-            'which does not carry the sign of the time step and so amplifies '
-            'grid-scale noise going backward. Set moist_adv_dfi_opt = 0 '
-            "(WRF's default), or dfi_opt = 1 (DFL), which integrates forward only")
+            "which this port's moisture transport does not run (moist_adv_opt "
+            'admits 0 and 1). Set moist_adv_dfi_opt = 0 (WRF\'s default) or 1 '
+            '(positive-definite), or dfi_opt = 1 (DFL), which integrates forward only')
 
 
 def validate_dfi(cfg):
@@ -186,7 +189,7 @@ def registry_parameters():
     # preparation binds, and a shorter one refused each 3.0.15 preparation.
     rows['dfi_opt']['enum'] = list(SUPPORTED_SELECTORS)
     rows['dfi_opt']['warnings'] = ['2 (DDFI) and 3 (TDFI) begin with a backward '
-        'integration; with them moist_adv_dfi_opt must be 0, and its 1 and 2 are '
+        'integration; with them moist_adv_dfi_opt must be 0 or 1, and its 2 is '
         'refused by name.']
     rows['dfi_savehydmeteors']['enum'] = [0,1]
     rows['dfi_nfilter']['enum'] = list(range(9))

@@ -108,6 +108,23 @@ def inventory_shapes(cfg):
     shapes.update({"scratch/" + key: shape
                    for key, shape in pf.scratch_slot_registry(cfg).items()
                    if key in SERIALIZED_SCRATCH_SLOTS or key == "refl_10cm"})
+    if int(cfg.bl_pbl_physics) == 17:
+        # K-epsilon's fields name the transported scalars a second time, and
+        # a store and a seam hold each name's copy.
+        from gpuwm.core.physics_inventory import pbl_advected_scalars
+        shapes.update({f"driver/fields/{name}": (cfg.nz, cfg.ny, cfg.nx)
+                       for name in pbl_advected_scalars(cfg)})
+    from gpuwm.config import radiation_scheme_ids
+    if 3 in radiation_scheme_ids(cfg):
+        # CAM keeps its absorptivities between longwave calls, 224 B/cell at
+        # 49 levels, and its clock as two double planes (four words).
+        from gpuwm.core.cam3_memory import RETAINED_FIELDS, allocation_shapes
+        held = allocation_shapes(cfg.nz, cfg.ny, cfg.nx)
+        shapes.update({
+            f"radiation/owned/0/{name}":
+                (held[f"cam3/retained/{name}"][1][1], cfg.ny, cfg.nx)
+            for name in sorted(RETAINED_FIELDS)})
+        shapes["radiation/owned/0/absorption_clock"] = (4, cfg.ny, cfg.nx)
     return {key: shape for key, shape in shapes.items()
             if len(shape) >= 2 and shape[-2] in (cfg.ny, cfg.ny + 1)
             and shape[-1] in (cfg.nx, cfg.nx + 1)}
